@@ -1,6 +1,6 @@
-error[E1009]: not yet implemented (milestone M15): `extern`/`export` functions
+error[E1009]: not yet implemented (milestone M6): `impl` blocks and methods
  --> input.levy:1:1
   |
-1 | extern fn foo() {}
+1 | impl Foo {
   | ^
   |

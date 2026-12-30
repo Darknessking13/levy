@@ -553,3 +553,12 @@ defaults where they conflict.
   combines M14's `-pthread` with M15's deduplicated library flags and single
   `-lm`. `IrFunction` carries both `is_thread` and `linkage`; codegen's FFI type
   identifier covers the M14 queue/thread variants exhaustively.
+
+## Post-M15 fixture retarget (separate commit)
+
+M15 implements `extern`/`export`, so the M14 preparatory retarget of
+`tests/diagnostics/not_implemented` (which expected E1009 for `extern fn`) no
+longer exercised an unimplemented feature. A separate follow-up commit retargets
+the diagnostic snapshot to an unsupported M6 `impl` block (`impl Foo { ... }`)
+with the same E1009 shape, preserving the regression without weakening or
+skipping it.

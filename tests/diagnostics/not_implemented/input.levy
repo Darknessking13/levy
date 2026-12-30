@@ -1,3 +1,5 @@
-extern fn foo() {}
+impl Foo {
+    fn bar() {}
+}
 
 fn main() {}
