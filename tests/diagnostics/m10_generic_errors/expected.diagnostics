@@ -1,0 +1,27 @@
+error[E1006]: cannot infer generic parameter `T`; supply it explicitly with `.[...]`
+ --> input.levy:18:13
+   |
+18 |     let x = unused();
+   |             ^
+   |
+
+error[E1004]: type mismatch: expected `i32`, found `bool`
+ --> input.levy:19:21
+   |
+19 |     let y = same(1, true);
+   |                     ^
+   |
+
+error[E1006]: function `same` expects 1 generic argument(s), found 2
+ --> input.levy:20:13
+   |
+20 |     let z = same.[i32, u8](1, 2);
+   |             ^
+   |
+
+error[E1004]: callable argument type mismatch: expected `fn(i32) -> bool`, found `fn(i32) -> i32`
+ --> input.levy:21:23
+   |
+21 |     let w = apply_hof(wrong_cb);
+   |                       ^
+   |

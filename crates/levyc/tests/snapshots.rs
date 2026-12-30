@@ -99,6 +99,26 @@ fn not_implemented_diagnostic() {
     check_diagnostic_snapshot("tests/diagnostics/not_implemented");
 }
 
+#[test]
+fn m10_escape_closure_diagnostic() {
+    check_diagnostic_snapshot("tests/diagnostics/m10_escape_closure");
+}
+
+#[test]
+fn m10_generic_errors_diagnostic() {
+    check_diagnostic_snapshot("tests/diagnostics/m10_generic_errors");
+}
+
+#[test]
+fn m10_escape_contexts_diagnostic() {
+    check_diagnostic_snapshot("tests/diagnostics/m10_escape_contexts");
+}
+
+#[test]
+fn m10_const_errors_diagnostic() {
+    check_diagnostic_snapshot("tests/diagnostics/m10_const_errors");
+}
+
 fn run_fixture(rel: &str) -> std::process::Output {
     levyc()
         .arg("run")
@@ -132,6 +152,120 @@ fn run_aggregates_fixture() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_m10_generics_fixture() {
+    let rel = "tests/run/m10_generics";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_m10_const_generics_fixture() {
+    let rel = "tests/run/m10_const_generics";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_m10_closures_fixture() {
+    let rel = "tests/run/m10_closures";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn m10_monomorphized_ir_names() {
+    let rel = "tests/run/m10_generics";
+    let (stdout, err, ok) = run_emit(rel, "--emit-ir");
+    assert!(ok, "stderr: {}", err);
+    for needle in [
+        "levy_fn_m0_id_i32_",
+        "levy_fn_m0_opt_or_i32_",
+        "levy_fn_m0_map_i32_i32_fn_i32_i32_",
+        "levy_fn_m0_count_down_i32_",
+    ] {
+        assert!(stdout.contains(needle), "missing monomorphized IR name `{}` in:\n{}", needle, stdout);
+    }
+}
+
+#[test]
+fn m10_sanitized_with_multiple_c_compilers() {
+    let rt = root().join("runtime");
+    for rel in [
+        "tests/run/m10_generics",
+        "tests/run/m10_const_generics",
+        "tests/run/m10_closures",
+    ] {
+        let tag = rel.rsplit('/').next().unwrap();
+        let out = levyc()
+            .arg("check")
+            .arg(format!("{}/input.levy", rel))
+            .arg("--emit-c")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}: {}", rel, String::from_utf8_lossy(&out.stderr));
+        let c_path = format!("/tmp/opencode/levy-test-{}-{}.c", tag, std::process::id());
+        std::fs::write(&c_path, &out.stdout).unwrap();
+        let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+        let mut ran = 0usize;
+        let mut last_err = String::new();
+        for cc in ["gcc", "clang"] {
+            if Command::new(cc).arg("--version").output().is_err() {
+                continue;
+            }
+            let exe = format!("/tmp/opencode/levy-test-{}-{}-{}", tag, std::process::id(), cc);
+            let comp = Command::new(cc)
+                .args([
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=all",
+                    "-I",
+                ])
+                .arg(&rt)
+                .arg(&c_path)
+                .arg(rt.join("levy_rt.c"))
+                .arg(rt.join("levy_contract.c"))
+                .args(["-lm", "-o", &exe])
+                .output()
+                .unwrap();
+            if !comp.status.success() {
+                last_err = format!(
+                    "{} {} rejected generated C:\n{}",
+                    cc,
+                    rel,
+                    String::from_utf8_lossy(&comp.stderr)
+                );
+                continue;
+            }
+            let run = Command::new(&exe).output().unwrap();
+            if !run.status.success() {
+                last_err = format!(
+                    "{} {} sanitized run failed:\n{}",
+                    cc,
+                    rel,
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                let _ = std::fs::remove_file(&exe);
+                continue;
+            }
+            assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "{} {}", cc, rel);
+            let _ = std::fs::remove_file(&exe);
+            ran += 1;
+        }
+        let _ = std::fs::remove_file(&c_path);
+        assert!(ran >= 1, "no C compiler succeeded for {}: {}", rel, last_err);
+    }
 }
 
 #[test]

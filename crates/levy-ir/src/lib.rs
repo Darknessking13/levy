@@ -753,9 +753,9 @@ pub const RET_DST_STACK: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum AggKey {
-    Struct(u32),
+    Struct(u32, String),
     Tuple(Vec<IrType>),
-    Enum(u32, bool),
+    Enum(u32, bool, String),
     Array(IrType, u64),
     Bounded(IrType, u64),
     Slice(IrType, bool),
@@ -824,6 +824,9 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
     for i in 0..defs {
         let def = checked.def(levy_sema::types::DefId(i as u32)).clone();
         let DefKind::Fn(fn_info) = def.kind else { continue };
+        if !def.generics.is_empty() {
+            continue;
+        }
         if fn_info.body.is_none() {
             continue;
         }
@@ -866,7 +869,7 @@ impl<'a> Lower<'a> {
 
     fn type_edges(&self, ty: &Ty, out: &mut Vec<levy_sema::types::DefId>) {
         match ty.strip_refined() {
-            Ty::Struct(id) | Ty::Enum { def: id, .. } => out.push(*id),
+            Ty::Struct { def: id, .. } | Ty::Enum { def: id, .. } => out.push(*id),
             Ty::Tuple(elems) => {
                 for e in elems {
                     self.type_edges(e, out);
@@ -1043,7 +1046,7 @@ impl<'a> Lower<'a> {
     fn unsupported_type(&mut self, ty: &Ty, span: Span) {
         let name = self.checked.ty_string(ty);
         let ms = match ty.strip_refined() {
-            Ty::Struct(_) | Ty::Enum { .. } | Ty::Tuple(_) => "M6",
+            Ty::Struct { .. } | Ty::Enum { .. } | Ty::Tuple(_) => "M6",
             Ty::ArraySeq { .. } => "M8",
             Ty::Array { .. } | Ty::Slice { .. } => "M7",
             Ty::Optional(_) | Ty::ErrorUnion(..) => "M9",
@@ -1058,8 +1061,8 @@ impl<'a> Lower<'a> {
             return Some(t);
         }
         match ty.strip_refined() {
-            Ty::Struct(def) => self.intern_struct(*def, span),
-            Ty::Enum { def, var_mode } => self.intern_enum(*def, *var_mode, span),
+            Ty::Struct { def, args } => self.intern_struct(*def, args, span),
+            Ty::Enum { def, var_mode, args } => self.intern_enum(*def, *var_mode, args, span),
             Ty::Tuple(elems) => {
                 let mut tys = Vec::new();
                 for e in elems {
@@ -1069,13 +1072,15 @@ impl<'a> Lower<'a> {
             }
             Ty::Array { elem, len } => {
                 let et = self.ir_type(elem, span)?;
-                self.intern_array(et, *len, span)
+                let n = len.as_i64().unwrap_or(0).max(0) as u64;
+                self.intern_array(et, n, span)
             }
             Ty::ArraySeq { elem, kind } => {
                 let et = self.ir_type(elem, span)?;
                 match kind {
                     levy_sema::types::SeqKindTy::Bounded(Some(cap)) => {
-                        self.intern_bounded(et, *cap, span)
+                        let capv = cap.as_i64().unwrap_or(0).max(0) as u64;
+                        self.intern_bounded(et, capv, span)
                     }
                     levy_sema::types::SeqKindTy::Frozen => {
                         self.intern_dyn(et, DynSeqKind::Frozen, span)
@@ -1116,8 +1121,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn intern_struct(&mut self, def_id: levy_sema::types::DefId, span: Span) -> Option<IrType> {
-        let key = AggKey::Struct(def_id.0);
+    fn intern_struct(&mut self, def_id: levy_sema::types::DefId, args: &[levy_sema::types::GenericArg], span: Span) -> Option<IrType> {
+        let key = AggKey::Struct(def_id.0, format!("{:?}", args));
         if let Some(&id) = self.agg_keys.get(&key) {
             return Some(IrType::Agg(id));
         }
@@ -1148,7 +1153,7 @@ impl<'a> Lower<'a> {
             },
         });
         let mut field_tys = Vec::new();
-        for f in &info.fields {
+        for f in &levy_sema::types::fields_with_args(&info.fields, def_id, args) {
             let Some(ity) = self.ir_type(&f.ty, f.span) else {
                 self.building.remove(&key);
                 return None;
@@ -1211,13 +1216,14 @@ impl<'a> Lower<'a> {
         &mut self,
         def_id: levy_sema::types::DefId,
         var_mode: bool,
+        args: &[levy_sema::types::GenericArg],
         span: Span,
     ) -> Option<IrType> {
         if var_mode {
             self.not_impl("M7", "variable-mode enums (`Enum..`) in generated code", span);
             return None;
         }
-        let key = AggKey::Enum(def_id.0, var_mode);
+        let key = AggKey::Enum(def_id.0, var_mode, format!("{:?}", args));
         if let Some(&id) = self.agg_keys.get(&key) {
             return Some(IrType::Agg(id));
         }
@@ -1253,7 +1259,8 @@ impl<'a> Lower<'a> {
         let payload_offset = tag_size;
         let mut variants = Vec::new();
         let mut max_payload = 0u64;
-        for v in &info.variants {
+        let variants_sub = levy_sema::types::variants_with_args(&info.variants, def_id, args);
+        for v in &variants_sub {
             let mut field_tys: Vec<(String, IrType)> = Vec::new();
             match &v.kind {
                 levy_sema::types::VariantKindInfo::Unit => {}
@@ -1838,6 +1845,11 @@ impl<'a> Lower<'a> {
     }
 
     fn const_int(&self, module: usize, node: levy_ast::NodeId) -> Option<i64> {
+        if let Some(v) = self.checked.node_const(module, node) {
+            if let Some(n) = v.eval() {
+                return Some(n);
+            }
+        }
         let ast = &self.checked.loaded.modules[module].ast;
         match ast.kind(node) {
             levy_ast::NodeKind::Expr(levy_ast::ExprKind::IntLit { value, .. }) => {
@@ -1906,7 +1918,7 @@ impl<'a> Lower<'a> {
         match &loopc.end {
             BceEnd::Const(n) => {
                 if let Ty::Array { len, .. } = base_ty.strip_refined() {
-                    *n <= *len
+                    *n <= len.as_i64().unwrap_or(0).max(0) as u64
                 } else {
                     false
                 }
@@ -2206,19 +2218,20 @@ impl<'a> Lower<'a> {
                     }
                 } else {
                     // Struct destructuring `let S { x, y } = value;`.
-                    if let (levy_ast::PatternSub::Struct { fields, .. }, Ty::Struct(def)) = (&sub, ty.strip_refined()) {
+                    if let (levy_ast::PatternSub::Struct { fields, .. }, Ty::Struct { def, args: sargs }) = (&sub, ty.strip_refined()) {
                         let defc = self.checked.def(*def).clone();
                         if let DefKind::Struct(info) = defc.kind {
                             let base_ir_ty = base.ty;
                             let Some(agg_ty) = self.ir_type(ty, pspan) else { return };
                             let fields_ir: Vec<IrField> = self.agg_fields(agg_ty).map(|f| f.to_vec()).unwrap_or_default();
                             let _ = base_ir_ty;
+                            let flds = levy_sema::types::fields_with_args(&info.fields, *def, sargs);
                             for &fpnode in fields {
                                 let fpv = match self.checked.loaded.modules[module].ast.kind(fpnode).clone() {
                                     levy_ast::NodeKind::FieldPat(f) => f,
                                     _ => continue,
                                 };
-                                let Some(finfo) = info.fields.iter().find(|f| f.name == fpv.name.text) else { continue };
+                                let Some(finfo) = flds.iter().find(|f| f.name == fpv.name.text) else { continue };
                                 let Some(irf) = fields_ir.iter().find(|f| f.name == fpv.name.text) else { continue };
                                 let field_expr = IrExpr {
                                     kind: IrExprKind::Field {
@@ -2384,7 +2397,7 @@ impl<'a> Lower<'a> {
                             if name.text == "len" {
                                 let base_ty = self.checked.node_ty(module, *base).clone();
                                 if let Ty::Array { len, .. } = base_ty.strip_refined() {
-                                    BceEnd::Const(*len)
+                                    BceEnd::Const(len.as_i64().unwrap_or(0).max(0) as u64)
                                 } else if let levy_ast::ExprKind::Path { qual, .. } = ast.expr(*base) {
                                     if qual.len() == 1 {
                                         if let Resolution::Local(l) = self.checked.resolution(module, *base) {
@@ -2562,6 +2575,15 @@ impl<'a> Lower<'a> {
         let span = ast.span(node);
         let node_ty = self.checked.node_ty(module, node).clone();
         let ty = self.ir_type(&node_ty, span)?;
+        if matches!(node_ty.strip_refined(), Ty::Int(_)) {
+            if let Some(v) = self.checked.node_const(module, node).and_then(|c| c.eval()) {
+                return Some(IrExpr {
+                    kind: IrExprKind::Int(v as u64),
+                    ty,
+                    span,
+                });
+            }
+        }
         let kind = match ek {
             levy_ast::ExprKind::Error => IrExprKind::Error,
             levy_ast::ExprKind::IntLit { value, .. } => IrExprKind::Int(value),
@@ -2821,11 +2843,18 @@ impl<'a> Lower<'a> {
                                 return None;
                             }
                         };
+                        let eargs = match node_ty.strip_refined() {
+                            Ty::Struct { args, .. } | Ty::Enum { args, .. } => args.clone(),
+                            _ => Vec::new(),
+                        };
                         let payload_tys: Vec<Ty> = match self.checked.def(def).kind.clone() {
-                            DefKind::Enum(info) => match info.variants.get(variant as usize).map(|v| &v.kind) {
-                                Some(levy_sema::types::VariantKindInfo::Tuple(ts)) => ts.clone(),
-                                _ => Vec::new(),
-                            },
+                            DefKind::Enum(info) => {
+                                let vs = levy_sema::types::variants_with_args(&info.variants, def, &eargs);
+                                match vs.get(variant as usize).map(|v| &v.kind) {
+                                    Some(levy_sema::types::VariantKindInfo::Tuple(ts)) => ts.clone(),
+                                    _ => Vec::new(),
+                                }
+                            }
                             _ => Vec::new(),
                         };
                         let mut iargs = Vec::new();
@@ -2839,12 +2868,19 @@ impl<'a> Lower<'a> {
                         IrExprKind::EnumLit { agg, variant, fields: iargs }
                     }
                     Resolution::Def(def) => {
-                        let d = self.checked.def(def);
+                        let mono = self.checked.mono_info(module, node).cloned();
+                        let call_def = mono.as_ref().map(|m| m.def).unwrap_or(def);
+                        let d = self.checked.def(call_def);
                         match d.kind.clone() {
                             DefKind::Fn(fn_info) => {
                                 let mut iargs = Vec::new();
+                                let drop = mono.as_ref().map(|m| m.drop_args.clone()).unwrap_or_default();
+                                let mut out_idx = 0usize;
                                 for (i, a) in args.iter().enumerate() {
-                                    if let Some(p) = fn_info.params.get(i) {
+                                    if drop.contains(&(i as u32)) {
+                                        continue;
+                                    }
+                                    if let Some(p) = fn_info.params.get(out_idx) {
                                         let saved = self.dest_stack;
                                         if levy_analysis::type_needs_stack(self.checked, &p.ty) {
                                             // By-value non-fixed argument rvalue is built on a temp stack.
@@ -2858,13 +2894,41 @@ impl<'a> Lower<'a> {
                                     } else {
                                         iargs.push(self.lower_expr(module, *a)?);
                                     }
+                                    out_idx += 1;
+                                }
+                                if let Some(m) = &mono {
+                                    for &lid in &m.capture_locals {
+                                        let cl = self.checked.local(lid).clone();
+                                        let inner = self.ir_type(&cl.ty, span)?;
+                                        let lty = self.ensure_local(lid.0, span)?;
+                                        let _ = inner;
+                                        let refty = self.ir_type(
+                                            &Ty::Ref { is_const: false, inner: Box::new(cl.ty.clone()) },
+                                            span,
+                                        )?;
+                                        iargs.push(IrExpr {
+                                            kind: IrExprKind::AddrOfPlace(IrPlace::Local(lid.0, lty)),
+                                            ty: refty,
+                                            span,
+                                        });
+                                    }
+                                    for &lid in &m.forward_capture_locals {
+                                        let cl = self.checked.local(lid).clone();
+                                        let _ = self.ensure_local(lid.0, span)?;
+                                        let refty = self.ir_type(&cl.ty, span)?;
+                                        iargs.push(IrExpr {
+                                            kind: IrExprKind::Local(lid.0),
+                                            ty: refty,
+                                            span,
+                                        });
+                                    }
                                 }
                                 let dst_stack = if levy_analysis::type_needs_stack(self.checked, &fn_info.ret) {
                                     Some(self.dest_stack.unwrap_or(self.current_temp_stack))
                                 } else {
                                     None
                                 };
-                                IrExprKind::Call { def_id: def.0, args: iargs, dst_stack }
+                                IrExprKind::Call { def_id: call_def.0, args: iargs, dst_stack }
                             }
                             _ => {
                                 self.not_impl("M6", "struct/enum constructors in generated code", span);
@@ -3175,10 +3239,7 @@ impl<'a> Lower<'a> {
             levy_ast::ExprKind::Break(_) => IrExprKind::JumpBreak,
             levy_ast::ExprKind::Continue => IrExprKind::JumpContinue,
             levy_ast::ExprKind::StructLit { qual, args, fields, rest } => {
-                if !args.is_empty() {
-                    self.not_impl("M10", "generic struct literals", span);
-                    return None;
-                }
+                let _ = &args;
                 self.lower_struct_lit(module, node, &qual, &fields, rest, &node_ty, ty, span)?
             }
             levy_ast::ExprKind::Tuple(elems) => {
@@ -3655,7 +3716,7 @@ impl<'a> Lower<'a> {
             explicit.insert(fname, f.value);
         }
         match node_ty.strip_refined() {
-            Ty::Struct(def) => {
+            Ty::Struct { def, args: sargs } => {
                 let defc = self.checked.def(*def).clone();
                 let module_def = defc.module;
                 let info = match defc.kind {
@@ -3666,8 +3727,9 @@ impl<'a> Lower<'a> {
                     IrType::Agg(i) => i,
                     _ => return None,
                 };
+                let flds = levy_sema::types::fields_with_args(&info.fields, *def, sargs);
                 let mut vals = Vec::new();
-                for f in &info.fields {
+                for f in &flds {
                     let field_ir_ty = self.ir_type(&f.ty, f.span)?;
                     if let Some(&vnode) = explicit.get(&f.name) {
                         vals.push(self.lower_expr_as(module, vnode, &f.ty)?);
@@ -3681,7 +3743,7 @@ impl<'a> Lower<'a> {
                 }
                 Some(IrExprKind::AggregateLit { agg, fields: vals })
             }
-            Ty::Enum { def, .. } => {
+            Ty::Enum { def, args: eargs, .. } => {
                 let variant = match self.checked.resolution(module, node) {
                     Resolution::EnumVariant { variant, .. } => variant,
                     _ => 0,
@@ -3693,7 +3755,8 @@ impl<'a> Lower<'a> {
                     _ => return None,
                 };
                 let vi = variant as usize;
-                let fs = match info.variants.get(vi).map(|v| &v.kind) {
+                let variants = levy_sema::types::variants_with_args(&info.variants, *def, eargs);
+                let fs = match variants.get(vi).map(|v| &v.kind) {
                     Some(levy_sema::types::VariantKindInfo::Struct(fs)) => fs.clone(),
                     _ => Vec::new(),
                 };

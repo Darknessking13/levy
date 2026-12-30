@@ -8,6 +8,7 @@ use levy_ast::{
 use levy_diag::{Diagnostic, Span};
 use levy_sema::types::{
     CheckedProgram, DefId, DefKind, LocalId, Resolution, SeqKindTy, Ty,
+    fields_with_args, variants_with_args,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -35,13 +36,13 @@ pub fn type_needs_stack(checked: &CheckedProgram, ty: &Ty) -> bool {
             Ty::Tuple(ts) => ts.iter().any(|t| rec(checked, t, seen)),
             Ty::Optional(inner) => rec(checked, inner, seen),
             Ty::ErrorUnion(a, b) => rec(checked, a, seen) || rec(checked, b, seen),
-            Ty::Struct(def) => {
+            Ty::Struct { def, args } => {
                 if seen.contains(def) {
                     return false;
                 }
                 seen.push(*def);
                 let r = match &checked.def(*def).kind {
-                    DefKind::Struct(s) => s.fields.iter().any(|f| rec(checked, &f.ty, seen)),
+                    DefKind::Struct(s) => fields_with_args(&s.fields, *def, args).iter().any(|f| rec(checked, &f.ty, seen)),
                     _ => false,
                 };
                 seen.pop();
@@ -60,6 +61,9 @@ pub fn build_stack_plan(checked: &CheckedProgram) -> StackPlan {
     let mut base = 0u32;
     for (i, def) in checked.defs.iter().enumerate() {
         let DefKind::Fn(info) = &def.kind else { continue };
+        if !def.generics.is_empty() {
+            continue;
+        }
         if info.body.is_none() {
             continue;
         }
@@ -107,10 +111,26 @@ pub fn analyze_checked(checked: &CheckedProgram) -> Vec<Diagnostic> {
                 NodeKind::Fn(f) => {
                     if let levy_ast::FnBody::Block(body) = &f.body {
                         let _ = f;
+                        // Skip generic templates; concrete specializations are
+                        // synthesized as top-level defs (not AST items).
+                        if let Some(def) = checked.defs.iter().find(|d| d.node == item) {
+                            if !def.generics.is_empty() {
+                                continue;
+                            }
+                        }
                         analyzer.check_fn(m, item, *body);
                     }
                 }
                 _ => {}
+            }
+        }
+        // Synthetic specializations (generic functions and closures) are
+        // appended to checked.defs after the original source items.
+        for def in checked.defs.iter().skip(checked.source_def_count) {
+            if let DefKind::Fn(info) = &def.kind {
+                if let Some(body) = info.body {
+                    analyzer.check_fn(def.module, def.node, body);
+                }
             }
         }
     }
@@ -364,19 +384,19 @@ fn type_carries_element_view(checked: &CheckedProgram, ty: &Ty) -> bool {
             Ty::Tuple(ts) => ts.iter().any(|t| rec(checked, t, seen)),
             Ty::Optional(inner) => rec(checked, inner, seen),
             Ty::ErrorUnion(a, b) => rec(checked, a, seen) || rec(checked, b, seen),
-            Ty::Struct(def) => {
+            Ty::Struct { def, args } => {
                 if seen.contains(def) {
                     return false;
                 }
                 seen.push(*def);
                 let r = match &checked.def(*def).kind {
-                    DefKind::Struct(s) => s.fields.iter().any(|f| rec(checked, &f.ty, seen)),
+                    DefKind::Struct(s) => fields_with_args(&s.fields, *def, args).iter().any(|f| rec(checked, &f.ty, seen)),
                     _ => false,
                 };
                 seen.pop();
                 r
             }
-            Ty::Enum { def, var_mode } => {
+            Ty::Enum { def, var_mode, args } => {
                 if !var_mode {
                     return false;
                 }
@@ -385,7 +405,7 @@ fn type_carries_element_view(checked: &CheckedProgram, ty: &Ty) -> bool {
                 }
                 seen.push(*def);
                 let r = match &checked.def(*def).kind {
-                    DefKind::Enum(e) => e.variants.iter().any(|v| match &v.kind {
+                    DefKind::Enum(e) => variants_with_args(&e.variants, *def, args).iter().any(|v| match &v.kind {
                         levy_sema::types::VariantKindInfo::Unit => false,
                         levy_sema::types::VariantKindInfo::Tuple(ts) => {
                             ts.iter().any(|t| rec(checked, t, seen))
@@ -909,25 +929,25 @@ impl<'a> FnWalk<'a> {
                 Ty::Tuple(ts) => ts.iter().any(|t| rec(checked, t, seen)),
                 Ty::Optional(inner) => rec(checked, inner, seen),
                 Ty::ErrorUnion(a, b) => rec(checked, a, seen) || rec(checked, b, seen),
-                Ty::Struct(def) => {
+                Ty::Struct { def, args } => {
                     if seen.contains(def) {
                         return false;
                     }
                     seen.push(*def);
                     let r = match &checked.def(*def).kind {
-                        DefKind::Struct(s) => s.fields.iter().any(|f| rec(checked, &f.ty, seen)),
+                        DefKind::Struct(s) => fields_with_args(&s.fields, *def, args).iter().any(|f| rec(checked, &f.ty, seen)),
                         _ => false,
                     };
                     seen.pop();
                     r
                 }
-                Ty::Enum { def, .. } => {
+                Ty::Enum { def, args, .. } => {
                     if seen.contains(def) {
                         return false;
                     }
                     seen.push(*def);
                     let r = match &checked.def(*def).kind {
-                        DefKind::Enum(e) => e.variants.iter().any(|v| match &v.kind {
+                        DefKind::Enum(e) => variants_with_args(&e.variants, *def, args).iter().any(|v| match &v.kind {
                             levy_sema::types::VariantKindInfo::Unit => false,
                             levy_sema::types::VariantKindInfo::Tuple(ts) => {
                                 ts.iter().any(|t| rec(checked, t, seen))
@@ -951,7 +971,7 @@ impl<'a> FnWalk<'a> {
         // R4: references/slices into a [+-]T may not be stored into
         // structs/tuples/enums/arrays/globals.
         let container = match dst_ty.strip_refined() {
-            Ty::Struct(def) => match &self.checked.def(*def).kind {
+            Ty::Struct { def, .. } => match &self.checked.def(*def).kind {
                 DefKind::Struct(s) => Some(s.name.clone()),
                 _ => None,
             },
@@ -1141,7 +1161,7 @@ impl<'a> FnWalk<'a> {
                         }
                         if matches!(
                             meta.ty.strip_refined(),
-                            Ty::Struct(_) | Ty::Tuple(_) | Ty::Enum { .. }
+                            Ty::Struct { .. } | Ty::Tuple(_) | Ty::Enum { .. }
                                 | Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Pool(_)
                         ) {
                             self.check_growshrink_store(&meta.ty, init_node, meta.decl_span);
@@ -1199,7 +1219,7 @@ impl<'a> FnWalk<'a> {
                     }
                     if let Some(lid) = self.place_root_local(lhs) {
                         if let Some(meta) = self.meta_for_local(lid) {
-                            if matches!(meta.ty.strip_refined(), Ty::Struct(_) | Ty::Tuple(_) | Ty::Enum { .. } | Ty::Array { .. } | Ty::ArraySeq { .. }) {
+                            if matches!(meta.ty.strip_refined(), Ty::Struct { .. } | Ty::Tuple(_) | Ty::Enum { .. } | Ty::Array { .. } | Ty::ArraySeq { .. }) {
                                 self.check_growshrink_store(&meta.ty, rhs, self.ast().span(rhs));
                             }
                         }

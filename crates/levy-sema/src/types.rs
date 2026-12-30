@@ -1,6 +1,6 @@
 //! Semantic data structures: definitions, locals, types, resolutions.
 
-use levy_ast::{BindingKind, NodeId, Purity};
+use levy_ast::{BinOp, BindingKind, NodeId, Purity, UnaryOp};
 use levy_diag::{SourceId, Span};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -91,15 +91,146 @@ impl FloatTy {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ConstVal {
+    Lit(i64),
+    Param { owner: DefId, index: u32, name: String },
+    Unary { op: UnaryOp, expr: Box<ConstVal> },
+    Binary { op: BinOp, lhs: Box<ConstVal>, rhs: Box<ConstVal> },
+}
+
+impl ConstVal {
+    pub fn lit(v: i64) -> Self { ConstVal::Lit(v) }
+    pub fn param(owner: DefId, index: u32, name: impl Into<String>) -> Self {
+        ConstVal::Param { owner, index, name: name.into() }
+    }
+    pub fn as_i64(&self) -> Option<i64> { self.eval() }
+    pub fn eval(&self) -> Option<i64> {
+        match self {
+            ConstVal::Lit(v) => Some(*v),
+            ConstVal::Param { .. } => None,
+            ConstVal::Unary { op, expr } => {
+                let v = expr.eval()?;
+                match op {
+                    UnaryOp::Neg => v.checked_neg(),
+                    UnaryOp::BitNot => Some(!v),
+                    _ => None,
+                }
+            }
+            ConstVal::Binary { op, lhs, rhs } => {
+                let a = lhs.eval()?;
+                let b = rhs.eval()?;
+                match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div => if b == 0 { None } else { a.checked_div(b) },
+                    BinOp::Rem => if b == 0 { None } else { a.checked_rem(b) },
+                    BinOp::Shl => a.checked_shl(b as u32),
+                    BinOp::Shr => a.checked_shr(b as u32),
+                    BinOp::BitAnd => Some(a & b),
+                    BinOp::BitOr => Some(a | b),
+                    BinOp::BitXor => Some(a ^ b),
+                    _ => None,
+                }
+            }
+        }
+    }
+    pub fn is_symbolic(&self) -> bool { self.eval().is_none() && !matches!(self, ConstVal::Param { .. }) || matches!(self, ConstVal::Param { .. }) }
+    pub fn has_param(&self) -> bool {
+        match self {
+            ConstVal::Param { .. } => true,
+            ConstVal::Lit(_) => false,
+            ConstVal::Unary { expr, .. } => expr.has_param(),
+            ConstVal::Binary { lhs, rhs, .. } => lhs.has_param() || rhs.has_param(),
+        }
+    }
+    pub fn subst(&self, owner: DefId, args: &[GenericArg]) -> ConstVal {
+        match self {
+            ConstVal::Lit(v) => ConstVal::Lit(*v),
+            ConstVal::Param { owner: o, index, .. } => {
+                if *o == owner {
+                    if let Some(GenericArg::Const(v)) = args.get(*index as usize) {
+                        return v.eval().map(ConstVal::Lit).unwrap_or_else(|| v.clone());
+                    }
+                }
+                self.clone()
+            }
+            ConstVal::Unary { op, expr } => {
+                let e = expr.subst(owner, args);
+                let folded = ConstVal::Unary { op: *op, expr: Box::new(e.clone()) };
+                folded.eval().map(ConstVal::Lit).unwrap_or(folded)
+            }
+            ConstVal::Binary { op, lhs, rhs } => {
+                let l = lhs.subst(owner, args);
+                let r = rhs.subst(owner, args);
+                let folded = ConstVal::Binary { op: *op, lhs: Box::new(l), rhs: Box::new(r) };
+                folded.eval().map(ConstVal::Lit).unwrap_or(folded)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ConstVal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConstVal::Lit(v) => write!(f, "{}", v),
+            ConstVal::Param { name, .. } => write!(f, "{}", name),
+            ConstVal::Unary { op, expr } => write!(f, "({:?} {})", op, expr),
+            ConstVal::Binary { op, lhs, rhs } => write!(f, "({} {} {})", lhs, op.symbol(), rhs),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GenericParamInfo {
+    pub name: String,
+    pub kind: GenericParamKindInfo,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GenericParamKindInfo {
+    Type { bound: Option<Ty> },
+    Const { ty: Ty },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GenericArg {
+    Type(Ty),
+    Const(ConstVal),
+}
+
+impl GenericArg {
+    pub fn display(&self, defs: &[Def]) -> String {
+        match self {
+            GenericArg::Type(t) => ty_to_string(t, defs),
+            GenericArg::Const(c) => format!("const {}", c),
+        }
+    }
+    pub fn same(&self, other: &GenericArg) -> bool {
+        match (self, other) {
+            (GenericArg::Type(a), GenericArg::Type(b)) => a.strip_refined() == b.strip_refined(),
+            (GenericArg::Const(a), GenericArg::Const(b)) => {
+                match (a.eval(), b.eval()) {
+                    (Some(x), Some(y)) => x == y,
+                    _ => a == b,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SeqKindTy {
     Frozen,
     Grow,
     GrowShrink,
-    Bounded(Option<u64>),
+    Bounded(Option<ConstVal>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Error,
     Never,
@@ -110,13 +241,16 @@ pub enum Ty {
     CPtr,
     Ref { is_const: bool, inner: Box<Ty> },
     Slice { is_const: bool, inner: Box<Ty> },
-    Array { elem: Box<Ty>, len: u64 },
+    Array { elem: Box<Ty>, len: ConstVal },
     ArraySeq { elem: Box<Ty>, kind: SeqKindTy },
     Optional(Box<Ty>),
     ErrorUnion(Box<Ty>, Box<Ty>),
     Tuple(Vec<Ty>),
-    Struct(DefId),
-    Enum { def: DefId, var_mode: bool },
+    Struct { def: DefId, args: Vec<GenericArg> },
+    Enum { def: DefId, var_mode: bool, args: Vec<GenericArg> },
+    /// A type generic parameter inside its declaring template. Substituted
+    /// away at monomorphization.
+    TypeParam { owner: DefId, index: u32, name: String },
     Refined(Box<Ty>),
     Handle(Box<Ty>),
     Pool(Box<Ty>),
@@ -186,8 +320,9 @@ impl Ty {
             Ty::Optional(inner) => inner.is_fixed(),
             Ty::ErrorUnion(ok, err) => ok.is_fixed() && err.is_fixed(),
             Ty::Tuple(elems) => elems.iter().all(Ty::is_fixed),
-            Ty::Struct(_) => false, // refined below when definitions are available
+            Ty::Struct { .. } => false, // refined below when definitions are available
             Ty::Enum { .. } => false,
+            Ty::TypeParam { .. } => true,
             Ty::Pool(_) | Ty::Queue(_) | Ty::Fn { .. } => false,
             Ty::IntLit => true,
         }
@@ -203,8 +338,8 @@ impl Ty {
             Ty::Tuple(elems) => elems.iter().any(Ty::requires_explicit_copy),
             Ty::Optional(inner) => inner.requires_explicit_copy(),
             Ty::ErrorUnion(a, b) => a.requires_explicit_copy() || b.requires_explicit_copy(),
-            Ty::Struct(_) | Ty::Enum { .. } => true,
-            Ty::Pool(_) | Ty::Queue(_) => true,
+            Ty::Struct { .. } | Ty::Enum { .. } => true,
+            Ty::Pool(_) | Ty::Queue(_) | Ty::TypeParam { .. } => true,
             _ => false,
         }
     }
@@ -300,6 +435,7 @@ pub struct Def {
     pub is_pub: bool,
     pub span: Span,
     pub kind: DefKind,
+    pub generics: Vec<GenericParamInfo>,
 }
 
 #[derive(Clone, Debug)]
@@ -353,6 +489,16 @@ pub enum Resolution {
 }
 
 #[derive(Clone, Debug)]
+pub struct MonoCallInfo {
+    pub def: DefId,
+    pub drop_args: Vec<u32>,
+    pub capture_locals: Vec<LocalId>,
+    /// Capture parameters forwarded directly (already reference-typed locals)
+    /// from a specialized higher-order function into a closure helper.
+    pub forward_capture_locals: Vec<LocalId>,
+}
+
+#[derive(Clone, Debug)]
 pub struct CheckedModule {
     pub source: SourceId,
     pub display_name: String,
@@ -360,6 +506,9 @@ pub struct CheckedModule {
     pub is_builtin_std: bool,
     pub node_types: Vec<Ty>,
     pub resolutions: Vec<Resolution>,
+    pub node_generic_args: Vec<Option<Vec<GenericArg>>>,
+    pub node_consts: Vec<Option<ConstVal>>,
+    pub node_mono_info: Vec<Option<MonoCallInfo>>,
 }
 
 pub struct CheckedProgram {
@@ -368,6 +517,9 @@ pub struct CheckedProgram {
     pub defs: Vec<Def>,
     pub locals: Vec<LocalInfo>,
     pub diagnostics: Vec<levy_diag::Diagnostic>,
+    /// Number of definitions that came from source (before synthetic
+    /// generic/closure specializations were appended).
+    pub source_def_count: usize,
 }
 
 impl CheckedProgram {
@@ -385,6 +537,18 @@ impl CheckedProgram {
 
     pub fn resolution(&self, module: usize, node: NodeId) -> Resolution {
         self.modules[module].resolutions[node.0 as usize]
+    }
+
+    pub fn mono_info(&self, module: usize, node: NodeId) -> Option<&MonoCallInfo> {
+        self.modules.get(module)?.node_mono_info.get(node.0 as usize)?.as_ref()
+    }
+
+    pub fn node_const(&self, module: usize, node: NodeId) -> Option<&ConstVal> {
+        self.modules.get(module)?.node_consts.get(node.0 as usize)?.as_ref()
+    }
+
+    pub fn generic_args(&self, module: usize, node: NodeId) -> Option<&[GenericArg]> {
+        self.modules.get(module)?.node_generic_args.get(node.0 as usize)?.as_deref()
     }
 
     pub fn has_errors(&self) -> bool {
@@ -445,21 +609,42 @@ pub fn ty_to_string(ty: &Ty, defs: &[Def]) -> String {
                 )
             }
         }
-        Ty::Struct(id) => match defs.get(id.0 as usize).map(|d| &d.kind) {
-            Some(DefKind::Struct(s)) => s.name.clone(),
-            _ => "<struct>".to_string(),
-        },
-        Ty::Enum { def, var_mode } => {
+        Ty::Struct { def: id, args } => {
+            let name = match defs.get(id.0 as usize).map(|d| &d.kind) {
+                Some(DefKind::Struct(s)) => s.name.clone(),
+                _ => "<struct>".to_string(),
+            };
+            if args.is_empty() {
+                name
+            } else {
+                format!(
+                    "{}[{}]",
+                    name,
+                    args.iter().map(|a| a.display(defs)).collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
+        Ty::Enum { def, var_mode, args } => {
             let name = match defs.get(def.0 as usize).map(|d| &d.kind) {
                 Some(DefKind::Enum(e)) => e.name.clone(),
                 _ => "<enum>".to_string(),
             };
-            if *var_mode {
-                format!("{}..", name)
-            } else {
+            let base = if args.is_empty() {
                 name
+            } else {
+                format!(
+                    "{}[{}]",
+                    name,
+                    args.iter().map(|a| a.display(defs)).collect::<Vec<_>>().join(", ")
+                )
+            };
+            if *var_mode {
+                format!("{}..", base)
+            } else {
+                base
             }
         }
+        Ty::TypeParam { name, .. } => name.clone(),
         Ty::Refined(base) => ty_to_string(base, defs),
         Ty::Handle(inner) => format!("{}@", ty_to_string(inner, defs)),
         Ty::Pool(inner) => format!("Pool[{}]", ty_to_string(inner, defs)),
@@ -470,5 +655,147 @@ pub fn ty_to_string(ty: &Ty, defs: &[Def]) -> String {
             ty_to_string(ret, defs)
         ),
         Ty::IntLit => "{integer}".to_string(),
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Generic substitution helpers (M10)
+// ---------------------------------------------------------------------------
+
+pub fn subst_generic_arg(arg: &GenericArg, owner: DefId, args: &[GenericArg]) -> GenericArg {
+    match arg {
+        GenericArg::Type(t) => GenericArg::Type(subst_ty(t, owner, args)),
+        GenericArg::Const(c) => GenericArg::Const(c.subst(owner, args)),
+    }
+}
+
+pub fn subst_ty(ty: &Ty, owner: DefId, args: &[GenericArg]) -> Ty {
+    match ty {
+        Ty::TypeParam { owner: o, index, name: _ } => {
+            if *o == owner {
+                if let Some(GenericArg::Type(t)) = args.get(*index as usize) {
+                    return t.clone();
+                }
+            }
+            ty.clone()
+        }
+        Ty::Ref { is_const, inner } => Ty::Ref {
+            is_const: *is_const,
+            inner: Box::new(subst_ty(inner, owner, args)),
+        },
+        Ty::Slice { is_const, inner } => Ty::Slice {
+            is_const: *is_const,
+            inner: Box::new(subst_ty(inner, owner, args)),
+        },
+        Ty::Array { elem, len } => Ty::Array {
+            elem: Box::new(subst_ty(elem, owner, args)),
+            len: len.subst(owner, args),
+        },
+        Ty::ArraySeq { elem, kind } => Ty::ArraySeq {
+            elem: Box::new(subst_ty(elem, owner, args)),
+            kind: match kind {
+                SeqKindTy::Bounded(Some(n)) => SeqKindTy::Bounded(Some(n.subst(owner, args))),
+                other => other.clone(),
+            },
+        },
+        Ty::Optional(inner) => Ty::Optional(Box::new(subst_ty(inner, owner, args))),
+        Ty::ErrorUnion(ok, err) => Ty::ErrorUnion(
+            Box::new(subst_ty(ok, owner, args)),
+            Box::new(subst_ty(err, owner, args)),
+        ),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_ty(t, owner, args)).collect()),
+        Ty::Struct { def, args: gargs } => Ty::Struct {
+            def: *def,
+            args: gargs.iter().map(|a| subst_generic_arg(a, owner, args)).collect(),
+        },
+        Ty::Enum { def, var_mode, args: gargs } => Ty::Enum {
+            def: *def,
+            var_mode: *var_mode,
+            args: gargs.iter().map(|a| subst_generic_arg(a, owner, args)).collect(),
+        },
+        Ty::Refined(inner) => Ty::Refined(Box::new(subst_ty(inner, owner, args))),
+        Ty::Handle(inner) => Ty::Handle(Box::new(subst_ty(inner, owner, args))),
+        Ty::Pool(inner) => Ty::Pool(Box::new(subst_ty(inner, owner, args))),
+        Ty::Queue(inner) => Ty::Queue(Box::new(subst_ty(inner, owner, args))),
+        Ty::Fn { params, ret } => Ty::Fn {
+            params: params.iter().map(|t| subst_ty(t, owner, args)).collect(),
+            ret: Box::new(subst_ty(ret, owner, args)),
+        },
+        Ty::Error | Ty::Never | Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_)
+        | Ty::CPtr | Ty::IntLit => ty.clone(),
+    }
+}
+
+pub fn fields_with_args(fields: &[FieldInfo], owner: DefId, args: &[GenericArg]) -> Vec<FieldInfo> {
+    fields
+        .iter()
+        .map(|f| {
+            let mut out = f.clone();
+            out.ty = subst_ty(&f.ty, owner, args);
+            out
+        })
+        .collect()
+}
+
+pub fn variants_with_args(variants: &[VariantInfo], owner: DefId, args: &[GenericArg]) -> Vec<VariantInfo> {
+    variants
+        .iter()
+        .map(|v| VariantInfo {
+            name: v.name.clone(),
+            span: v.span,
+            kind: match &v.kind {
+                VariantKindInfo::Unit => VariantKindInfo::Unit,
+                VariantKindInfo::Tuple(ts) => VariantKindInfo::Tuple(
+                    ts.iter().map(|t| subst_ty(t, owner, args)).collect(),
+                ),
+                VariantKindInfo::Struct(fs) => {
+                    VariantKindInfo::Struct(fields_with_args(fs, owner, args))
+                }
+            },
+        })
+        .collect()
+}
+
+pub fn generic_param_at(defs: &[Def], owner: DefId, index: u32) -> Option<&GenericParamInfo> {
+    defs.get(owner.0 as usize)
+        .and_then(|d| d.generics.get(index as usize))
+}
+
+/// If `ty` is a type generic parameter with a function bound, return that
+/// bound signature (with sibling parameters left as TypeParam placeholders).
+pub fn fn_bound_of_ty(defs: &[Def], ty: &Ty) -> Option<Ty> {
+    match ty.strip_refined() {
+        Ty::TypeParam { owner, index, .. } => {
+            match &generic_param_at(defs, *owner, *index)?.kind {
+                GenericParamKindInfo::Type { bound: Some(Ty::Fn { params, ret }) } => {
+                    // Substitute all params of owner with their own TypeParam
+                    // placeholders so references to T/U stay symbolic in body checking.
+                    let args: Vec<GenericArg> = defs[owner.0 as usize]
+                        .generics
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| match &g.kind {
+                            GenericParamKindInfo::Type { .. } => GenericArg::Type(Ty::TypeParam {
+                                owner: *owner,
+                                index: i as u32,
+                                name: g.name.clone(),
+                            }),
+                            GenericParamKindInfo::Const { .. } => GenericArg::Const(ConstVal::param(
+                                *owner,
+                                i as u32,
+                                g.name.clone(),
+                            )),
+                        })
+                        .collect();
+                    Some(Ty::Fn {
+                        params: params.iter().map(|t| subst_ty(t, *owner, &args)).collect(),
+                        ret: Box::new(subst_ty(ret, *owner, &args)),
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }

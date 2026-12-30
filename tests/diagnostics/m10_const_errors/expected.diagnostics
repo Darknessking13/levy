@@ -1,0 +1,34 @@
+error[E0804]: const generic argument cannot be negative
+ --> input.levy:7:31
+  |
+7 |     let a = first.[i32, const -1](xs);
+  |                               ^
+  |
+
+error[E1004]: type mismatch: expected `[i32; -1]`, found `[i32; 3]`
+ --> input.levy:7:35
+  |
+7 |     let a = first.[i32, const -1](xs);
+  |                                   ^
+  |
+
+error[E0804]: array length cannot be negative
+ --> input.levy:8:20
+  |
+8 |     let bad: [i32; -2] = [1];
+  |                    ^
+  |
+
+error[E0804]: array length is not a compile-time constant from the decidable fragment
+ --> input.levy:10:21
+   |
+10 |     let bad2: [i32; n + 1] = [1];
+   |                     ^
+   |
+
+error[E1004]: type mismatch: expected `[i32; 0]`, found `[i32; 1]`
+ --> input.levy:10:30
+   |
+10 |     let bad2: [i32; n + 1] = [1];
+   |                              ^
+   |

@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after M8 growable arrays, data stacks, root/lifetime analysis, NRVO, and `copy` semantics (M9–M18 pending).
+Last updated: after M10 generics, const generics, and compile-time non-escaping closures (M11–M18 pending).
 
 ## Baseline (committed M0–M5)
 
@@ -49,8 +49,8 @@ Remaining from author decisions:
 | M6 | Done | Aggregate type table in `levy-ir`, packed/tuple/fixed-enum layouts, extern natural layout, defaults/`..`, safe byte access, composite debug printing/equality, match bindings/guards, recursive-value rejection. Tests: `run_aggregates_fixture`, `aggregates_sanitized_with_multiple_c_compilers`, `sema_recursive_value_diagnostic`. |
 | M7 | Done | `[T; N]`, `[..N]T`, and `[:]T` slices are lowered and code-generated as packed byte-layout aggregates (with `SliceU8` fast path for `[:]u8`), with array literals/repeat, slicing/coercion, indexing read/write, `.len`, `for` iteration, `sizeof`, recursive formatting/equality, runtime `levy_bounds_abort`, and simple range-index BCE. `[..]T`/`[]T`/`[+]T`/`[+-]T` remain honest E1009 M8 diagnostics. Tests: `codegen_arrays_ir_snapshot`, `run_arrays_fixture`, `arrays_sanitized_with_multiple_c_compilers`, `run_bounds_abort_fixture`, `run_slice_bounds_abort_fixture`, `bce_omits_bounds_check_in_generated_c`, plus IR `bce_*` unit tests. |
 | M8 | Done | Compiler-assigned per-local data stacks with bump allocation and scope rewinds, 32-byte dynamic-array headers (`[]T`/`[..]T`/`[+]T`/`[+-]T`) over stack storage, runtime mmap reservations + guard-page abort (malloc fallback), grow/pop/append/truncate/reserve/capacity/is_empty/index_of methods, NRVO destination-stack parameter, deep `copy` for non-fixed containers with shallow slice-header copy, root/liveness analysis (R1–R4/R6 best-effort) and E0101/E0104/E0107/E0201/E0503 diagnostics. Tests: `run_dyn_arrays_fixture`, `run_stack_overflow_abort_fixture`, `dyn_arrays_sanitized_with_multiple_c_compilers`, five `diagnostic_m8_*` snapshots, ten `levy-analysis` M8 tests. Variable-mode enums remain E1009 M7. |
-| M9 | Not started | Optionals/error unions/`?`/`??`/`!`/defer/bail rejected with E1009 M9. |
-| M10 | Not started | Generics/closures/function values rejected with E1009 M10. |
+| M9 | Done | Optionals/error unions/`?`/`??`/`!`/defer/multi-frame bail, fixtures and abort tests; see M9 notes below. |
+| M10 | Done | Whole-program generic/const-generic specialization queue, generic structs/enums, closures into `[F: fn(...)]` HOFs with capture refs, E0601 escapes, monomorphized IR names. Tests: `run_m10_generics_fixture`, `run_m10_const_generics_fixture`, `run_m10_closures_fixture`, `m10_monomorphized_ir_names`, `m10_sanitized_with_multiple_c_compilers`, and M10 diagnostics fixtures. |
 | M11 | Not started | Contracts/refinements parse; sema rejects with E1009 M11; runtime contract helpers exist; modes recorded. |
 | M12 | Not started | No fragment evaluator/refinement checks; author decidable-fragment policy recorded. |
 | M13 | Not started | Pool/handles type-checked but not lowered; no runtime pool layout. |
@@ -306,3 +306,83 @@ python3 tools/check_grammar.py
 M9 test result: 71 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
 lexer 7, parser 6, parser-spec 2, levyc 42). Grammar checker: 31 spec blocks,
 25 parsed, 6 known-informative, 0 unexpected failures.
+
+
+## M10 generics, const generics, and closures (landed)
+
+- Generic functions, structs, enums, and const-generic parameters are
+  monomorphized through a sema instantiation queue. Template bodies are
+  symbolically checked; concrete call sites infer type and const arguments,
+  explicit `.[T, const N]` arguments are supported (including named consts,
+  arithmetic expressions, and partial prefix inference), and synthetic concrete
+  definitions are emitted with mangled names such as `id_i32_3`,
+  `opt_or_i32_6`, and `map_i32_i32_fn_i32_i32_7__fn10`. Generic struct/enum
+  layouts, literals, constructors, field access, and patterns substitute
+  `GenericArg` metadata end-to-end; nested const-generic type applications such
+  as `Arr[T, const N]` preserve symbolic const parameters until specialization.
+- Const generics support `fn first[T, const N: usize](a: [T; N])`, inference
+  from `[T; N]` arguments, explicit `const` arguments, repeat/array lengths
+  using `N`, and E0804 diagnostics for negative const arguments, negative array
+  lengths, and non-fragment bounds. `[T; N]` and generic structs/enums work in
+  both inferred and explicit forms.
+- Compile-time closures and named functions work as arguments to generic
+  `[F: fn(...)]` HOFs. Closure helpers are specialized with hidden `&T` capture
+  parameters; captured reads/writes, nested closures, direct-called closures,
+  zero-argument closures, explicit `return` inside closure block bodies, and
+  `bail ... to` from a closure to an active enclosing target all lower and run
+  correctly. Call lowering forwards capture references at nested HOF boundaries;
+  closures capturing `[+]T` mutate the caller's array through the capture ref.
+- E0601 rejects escaping closures and function items in bindings, assignments,
+  returns, struct fields, arrays, tuples, comparisons, casts, globals, and
+  ordinary function arguments; `fn(...)` types outside generic parameter bounds
+  are rejected with E0601. Generic call diagnostics cover missing inference,
+  wrong generic argument arity, callable signature mismatch, and const errors.
+  Re-checked cloned specialization/closure bodies deduplicate identical
+  diagnostics.
+- M9 `bail ... to` analysis now resolves calls through monomorphized synthetic
+  targets and skips generic templates, so bail inside specializations and
+  closure helpers validates against the real runtime frames.
+- M10 fixtures: `tests/run/m10_generics`, `tests/run/m10_const_generics`,
+  `tests/run/m10_closures` (all also compiled and run under both `gcc` and
+  `clang` with `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
+  -fno-sanitize-recover=all`); diagnostics
+  `tests/diagnostics/m10_escape_closure`,
+  `tests/diagnostics/m10_escape_contexts`,
+  `tests/diagnostics/m10_generic_errors`,
+  `tests/diagnostics/m10_const_errors`. `tests/diagnostics/not_implemented`
+  was retargeted from the implemented generic-function fixture to M11
+  `assert` in a separate commit documented in `docs/DECISIONS.md`.
+- Known M10 limits (honest/deferred): generic methods / type-applied
+  constructors other than enum constructors and generic functions report E1009
+  M10 (e.g. future `Pool.[T].new()` style calls are implemented with M13/M14);
+  `std::arr` declarations have no bodies until M16 (M10 HOF fixtures define
+  local generic HOFs); function values are intentionally compile-time-only and
+  rejected everywhere else; generic function items cannot be stored as runtime
+  function pointers (v2). Closures capture by reference under M8 root rules;
+  closure helper synthesis is compile-time-only and does not create heap
+  closures.
+
+### M10 commands run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test -q --workspace
+./target/debug/levyc run tests/run/m10_generics/input.levy
+./target/debug/levyc run tests/run/m10_const_generics/input.levy
+./target/debug/levyc run tests/run/m10_closures/input.levy
+./target/debug/levyc check tests/run/m10_generics/input.levy --emit-ir
+./target/debug/levyc check tests/diagnostics/m10_escape_closure/input.levy
+./target/debug/levyc check tests/diagnostics/m10_escape_contexts/input.levy
+./target/debug/levyc check tests/diagnostics/m10_generic_errors/input.levy
+./target/debug/levyc check tests/diagnostics/m10_const_errors/input.levy
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_clang.o
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_clang.o
+python3 tools/check_grammar.py
+```
+
+M10 test result: 80 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
+lexer 7, parser 6, parser-spec 2, levyc 51). Grammar checker: 31 spec blocks,
+25 parsed, 6 known-informative, 0 unexpected failures. M10 run fixtures compile
+and run under both gcc and clang with strict C11 + ASan/UBSan.

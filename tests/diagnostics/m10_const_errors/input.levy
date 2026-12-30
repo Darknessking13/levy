@@ -1,0 +1,11 @@
+fn first[T, const N: usize](a: [T; N]) -> T {
+    return a[0];
+}
+
+fn main() {
+    let xs: [i32; 3] = [1, 2, 3];
+    let a = first.[i32, const -1](xs);
+    let bad: [i32; -2] = [1];
+    let n: i64 = 2;
+    let bad2: [i32; n + 1] = [1];
+}

@@ -1,0 +1,22 @@
+fn unused[T]() -> i64 {
+    return 0;
+}
+
+fn same[T](a: T, b: T) -> T {
+    return a;
+}
+
+fn apply_hof[F: fn(i32) -> bool](f: F) -> bool {
+    return f(1);
+}
+
+fn wrong_cb(x: i32) -> i32 {
+    return x;
+}
+
+fn main() {
+    let x = unused();
+    let y = same(1, true);
+    let z = same.[i32, u8](1, 2);
+    let w = apply_hof(wrong_cb);
+}

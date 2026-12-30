@@ -1,0 +1,66 @@
+import std::io;
+
+enum FindErr { Hit }
+
+fn apply_twice[T, F: fn(T) -> T](x: T, f: F) -> T {
+    return f(f(x));
+}
+
+fn run_once[F: fn() -> i32](f: F) -> i32 {
+    return f();
+}
+
+fn map[T, U, F: fn(T) -> U](xs: [:]const T, f: F) -> [+]U {
+    var out: [+]U = [];
+    var i: i64 = 0;
+    while i < xs.len {
+        out.push(f(xs[i]));
+        i += 1;
+    }
+    return out;
+}
+
+fn find_hit[T, F: fn(T) -> bool](xs: [:]const T, pred: F) -> i64 ! FindErr {
+    var i: i64 = 0;
+    while i < xs.len {
+        if pred(xs[i]) {
+            bail Err(FindErr.Hit) to find_hit;
+        }
+        i += 1;
+    }
+    return Ok(i);
+}
+
+fn bail_outer() -> i32 {
+    defer io::println("cleanup");
+    let r = apply_twice(1, |x| {
+        if x == 2 {
+            bail 77 to bail_outer;
+        }
+        return x + 1;
+    });
+    return r;
+}
+
+fn main() {
+    let xs: [i32; 3] = [1, 2, 3];
+    let base = 10;
+    let nested = map(xs[..], |x| {
+        let ys = map([1, 2][..], |y| y + x + base);
+        ys[0] + ys[1]
+    });
+    let a = apply_twice(5, |x| {
+        if x > 6 {
+            return x + 1;
+        }
+        return x * 2;
+    });
+    let b = run_once(|| base + 5);
+    let found = find_hit(xs[..], |x| x == 2);
+    let fv = match found {
+        Ok(v) => v,
+        Err(FindErr.Hit) => -1,
+    };
+    io::println(str(nested[0], ",", nested[2], ":", a, ":", b, ":", fv));
+    io::println(str(bail_outer()));
+}

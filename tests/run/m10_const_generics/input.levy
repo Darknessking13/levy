@@ -1,0 +1,25 @@
+import std::io;
+
+fn first[T, const N: usize](a: [T; N]) -> T {
+    return a[0];
+}
+
+fn fill[T, const N: usize](v: T) -> [T; N] {
+    return [v; N];
+}
+
+fn last[T, const N: usize](a: [T; N]) -> T {
+    return a[N - 1];
+}
+
+fn main() {
+    let xs: [i32; 3] = [7, 8, 9];
+    let expr = first.[i32, const 1 + 2](xs);
+    let a = first(xs);
+    let b = first.[i32, const 3](xs);
+    let len = xs.len;
+    let ys = fill.[i32, const 4](5);
+    let c = last(xs);
+    let d = last(ys);
+    io::println(str(expr, ",", a, ",", b, ",", len, ",", c, ",", d, ",", ys.len));
+}

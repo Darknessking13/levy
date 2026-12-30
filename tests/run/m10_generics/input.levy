@@ -1,0 +1,111 @@
+import std::io;
+
+struct Box[T] {
+    value: T,
+}
+
+struct Pair[A, B] {
+    first: A,
+    second: B,
+}
+
+enum Opt[T] {
+    None,
+    Some(T),
+}
+
+fn id[T](x: T) -> T {
+    return x;
+}
+
+fn unbox[T](b: Box[T]) -> T {
+    return b.value;
+}
+
+fn opt_is_some[T](o: Opt[T]) -> bool {
+    match o {
+        Opt.None => false,
+        Opt.Some(_) => true,
+    }
+}
+
+fn opt_or[T](o: Opt[T], fallback: T) -> T {
+    match o {
+        Opt.None => fallback,
+        Opt.Some(v) => v,
+    }
+}
+
+fn map[T, U, F: fn(T) -> U](xs: [:]const T, f: F) -> [+]U {
+    var out: [+]U = [];
+    var i: i64 = 0;
+    while i < xs.len {
+        out.push(f(xs[i]));
+        i += 1;
+    }
+    return out;
+}
+
+fn filter[T, F: fn(T) -> bool](xs: [:]const T, pred: F) -> [+]T {
+    var out: [+]T = [];
+    var i: i64 = 0;
+    while i < xs.len {
+        if pred(xs[i]) {
+            out.push(xs[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn fold[T, A, F: fn(A, T) -> A](xs: [:]const T, init: A, f: F) -> A {
+    var acc: A = init;
+    var i: i64 = 0;
+    while i < xs.len {
+        acc = f(acc, xs[i]);
+        i += 1;
+    }
+    return acc;
+}
+
+fn twice(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn count_down[T](xs: [:]const T, n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    return n + count_down(xs, n - 1);
+}
+
+fn main() {
+    let b: Box[i32] = Box { value: 21 };
+    let inferred = Box { value: true };
+    let p = Pair { first: 3, second: 4 };
+    let n = id(b.value);
+    let pb = unbox(inferred);
+    io::println(str(n, ":", pb, ":", p.first + p.second));
+
+    let o: Opt[i32] = Opt.[i32].Some(9);
+    let empty: Opt[i32] = Opt.None;
+    io::println(str(opt_is_some(o), ":", opt_is_some(empty), ":", opt_or(o, 0), ":", opt_or(empty, 5)));
+
+    let xs: [i32; 6] = [1, 2, 3, 4, 5, 6];
+    let doubled = map(xs[..], twice);
+    let filtered = filter(xs[..], |x| x % 2 == 0);
+    let base = 10;
+    let total = fold(xs[..], 0, |acc, x| acc + x + base);
+    var saved: [+]i32 = [];
+    let small = filter(xs[..], |x| {
+        if x < 4 {
+            saved.push(x);
+            true
+        } else {
+            false
+        }
+    });
+    let direct = (|x: i32| x + 1)(41);
+    let rec = count_down(xs[..], 4);
+    io::println(str(doubled[0], ",", doubled[5], ":", filtered.len, ":", total, ":", small.len, ":", saved.len, ":", direct, ":", rec));
+}

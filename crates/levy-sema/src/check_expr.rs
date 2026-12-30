@@ -66,6 +66,17 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
                     Ty::Error
                 }
             };
+            if let (Some(init_node), Some(it)) = (init, &init_ty) {
+                let vname = self
+                    .pattern_let_name(ctx.module, pat)
+                    .unwrap_or_else(|| "binding".to_string());
+                self.reject_escaping_callable(
+                    ctx.module,
+                    init_node,
+                    it,
+                    &format!("variable `{}`", vname),
+                );
+            }
             if let Some(init_node) = init {
                 self.check_implicit_copy(ctx.module, init_node, &bind_ty);
             }
@@ -129,6 +140,7 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
                 self.check_assignable(ctx, lhs, span);
                 let rt = self.check_expr(ctx, rhs, Some(lhs_ty.clone()));
                 let rt = self.finalize_pub(ctx.module, rhs, &rt);
+                self.reject_escaping_callable(ctx.module, rhs, &rt, "assignment");
                 self.check_implicit_copy(ctx.module, rhs, &lhs_ty);
                 if !self.coerce_pub(ctx, rhs, &rt, &lhs_ty) {
                     let sp = self.span_of(ctx.module, rhs);
@@ -138,6 +150,7 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
                 self.check_assignable(ctx, lhs, span);
                 let rt = self.check_expr(ctx, rhs, Some(lhs_ty.clone()));
                 let rt = self.finalize_pub(ctx.module, rhs, &rt);
+                self.reject_escaping_callable(ctx.module, rhs, &rt, "assignment");
                 if !lhs_ty.is_int() && !matches!(lhs_ty, Ty::Float(_)) {
                     self.err_pub(
                         "E0303",
@@ -153,7 +166,8 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
             }
         }
         StmtKind::Expr { expr, .. } => {
-            let _ = self.check_expr(ctx, expr, None);
+            let t = self.check_expr(ctx, expr, None);
+            self.reject_escaping_callable(ctx.module, expr, &t, "an expression statement");
         }
     }
 }
@@ -217,8 +231,8 @@ fn collect_let_pattern(
                 let _ = (mutable, is_const, span);
             } else if let PatternSub::Struct { fields, rest } = &sub {
                 let module = ctx.module;
-                let def = match ty.strip_refined() {
-                    Ty::Struct(def) => *def,
+                let (def, sargs) = match ty.strip_refined() {
+                    Ty::Struct { def, args } => (*def, args.clone()),
                     Ty::Error => return,
                     other => {
                         self.err_pub(
@@ -233,13 +247,14 @@ fn collect_let_pattern(
                     DefKind::Struct(s) => s,
                     _ => return,
                 };
+                let subst_fields = fields_with_args(&info.fields, def, &sargs);
                 let mut seen: Vec<String> = Vec::new();
                 for &fp in fields {
                     let fpv = match self.loaded.modules[module].ast.kind(fp).clone() {
                         NodeKind::FieldPat(f) => f,
                         _ => continue,
                     };
-                    let Some(finfo) = info.fields.iter().find(|f| f.name == fpv.name.text) else {
+                    let Some(finfo) = subst_fields.iter().find(|f| f.name == fpv.name.text) else {
                         self.err_pub(
                             "E1004",
                             format!("struct `{}` has no field `{}`", info.name, fpv.name.text),
@@ -454,10 +469,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             self.check_path_value(ctx, node, &qual, span)
         }
         ExprKind::StructLit { qual, args, fields, rest } => {
-            if !args.is_empty() {
-                self.not_impl_pub("M10", "generic arguments on struct literals", span);
-            }
-            self.check_struct_lit(ctx, node, &qual, &fields, rest, &expected, span)
+            self.check_struct_lit(ctx, node, &qual, &args, &fields, rest, &expected, span)
         }
         ExprKind::Tuple(elems) => {
             let exp_elems = match expected.as_ref().map(|t| t.strip_refined()) {
@@ -469,6 +481,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
                 let e_exp = exp_elems.as_ref().and_then(|ts| ts.get(i).cloned());
                 let t = self.check_expr(ctx, e, e_exp);
                 let t = self.finalize_pub(module, e, &t);
+                self.reject_escaping_callable(module, e, &t, "a tuple value");
                 if let Some(ex) = exp_elems.as_ref().and_then(|ts| ts.get(i)) {
                     self.check_implicit_copy(module, e, ex);
                     if !self.coerce_pub(ctx, e, &t, ex) {
@@ -493,12 +506,13 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             let target = self.resolve_type_pub(module, ty);
             let src = self.check_expr(ctx, expr, None);
             let src = self.finalize_pub(module, expr, &src);
+            self.reject_escaping_callable(module, expr, &src, "a cast");
             let _ = src;
             self.set_expr_ty(module, node, target.clone());
             target
         }
         ExprKind::Call { callee, args } => self.check_call(ctx, node, callee, &args, &expected, span),
-        ExprKind::Field { base, name } => self.check_field(ctx, node, base, &name, span),
+        ExprKind::Field { base, name } => self.check_field(ctx, node, base, &name, &expected, span),
         ExprKind::TupleIndex { base, index } => {
             let bt = self.check_expr(ctx, base, None);
             let bt = self.finalize_pub(module, base, &bt);
@@ -681,16 +695,8 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             Ty::Error
         }
         ExprKind::Closure { params, body } => {
-            self.not_impl_pub("M10", "closures and function values", span);
-            for p in params {
-                if let NodeKind::ClosureParam(cp) = self.loaded.modules[module].ast.kind(p).clone() {
-                    if let Some(t) = cp.ty {
-                        let _ = self.resolve_type_pub(module, t);
-                    }
-                    let _ = self.check_expr(ctx, body, None);
-                }
-            }
-            Ty::Error
+            let (ty, _info) = self.check_closure_expr(ctx, node, &params, body, expected.as_ref(), span);
+            ty
         }
         ExprKind::Quant { var, lo, hi, body, .. } => {
             self.not_impl_pub("M11", "`forall`/`exists` quantifiers", span);
@@ -785,6 +791,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
                     };
                     let t = self.check_expr(ctx, e, check_exp);
                     let t = self.finalize_pub(module, e, &t);
+                    self.reject_escaping_callable(module, e, &t, "a return value");
                     if !self.coerce_pub(ctx, e, &t, &ret) {
                         let sp = self.span_of(module, e);
                         self.mismatch(sp, &ret, &t);
@@ -812,7 +819,12 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             }
             let target_name = target.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("::");
             let target_ret = match self.lookup_path_item(module, &target, target_span, false) {
-                Some(ScopeItem::Def(def)) => {
+                Some(ScopeItem::Def(mut def)) => {
+                    if let Some((orig, concrete)) = self.current_self_target {
+                        if def == orig {
+                            def = concrete;
+                        }
+                    }
                     self.set_expr_res(module, node, Resolution::Def(def));
                     match self.def_clone(def).kind {
                         DefKind::Fn(f) => Some(f.ret),
@@ -892,7 +904,7 @@ fn check_array_lit(
         _ => None,
     };
     let bounded_cap = match expected.as_ref().map(|t| t.strip_refined()) {
-        Some(Ty::ArraySeq { kind: SeqKindTy::Bounded(Some(cap)), .. }) => Some(*cap),
+        Some(Ty::ArraySeq { kind: SeqKindTy::Bounded(Some(cap)), .. }) => cap.as_i64().map(|v| v.max(0) as u64),
         _ => None,
     };
     let mut elem_ty = exp_elem;
@@ -914,6 +926,7 @@ fn check_array_lit(
             for &it in items {
                 let t = self.check_expr(ctx, it, elem_ty.clone());
                 let t = self.finalize_pub(module, it, &t);
+                self.reject_escaping_callable(module, it, &t, "an array value");
                 match &elem_ty {
                     None => elem_ty = Some(t),
                     Some(et) => {
@@ -950,7 +963,7 @@ fn check_array_lit(
                 Some(Ty::Slice { is_const, .. }) => {
                     Ty::Slice { is_const: *is_const, inner: Box::new(elem) }
                 }
-                _ => Ty::Array { elem: Box::new(elem), len: items.len() as u64 },
+                _ => Ty::Array { elem: Box::new(elem), len: ConstVal::Lit(items.len() as i64) },
             };
             self.set_expr_ty(module, node, ty.clone());
             ty
@@ -958,36 +971,52 @@ fn check_array_lit(
         ArrayElems::Repeat(value, count) => {
             let t = self.check_expr(ctx, *value, elem_ty.clone());
             let t = self.finalize_pub(module, *value, &t);
+            self.reject_escaping_callable(module, *value, &t, "an array value");
             self.check_implicit_copy(module, *value, &t);
             let _ = self.check_expr(ctx, *count, Some(Ty::Int(IntTy::Usize)));
-            let n = match self.eval_const_int_pub(module, *count) {
-                Some(v) => v.max(0) as u64,
+            let const_val = self.eval_const_val(module, *count);
+            let len_val = match const_val {
+                Some(v) => match v.eval() {
+                    Some(n) => {
+                        if n < 0 {
+                            self.err_pub(
+                                "E0804",
+                                "array repeat count cannot be negative",
+                                self.span_of(module, *count),
+                            );
+                        }
+                        ConstVal::Lit(n.max(0))
+                    }
+                    None => v,
+                },
                 None => {
                     self.err_pub(
                         "E1001",
                         "array repeat count is not a compile-time constant from the decidable fragment",
                         self.span_of(module, *count),
                     );
-                    0
+                    ConstVal::Lit(0)
                 }
             };
             if let Some(cap) = bounded_cap {
-                if n > cap {
-                    self.err_pub(
-                        "E1001",
-                        format!(
-                            "array repeat count {} exceeds bounded capacity {}",
-                            n, cap
-                        ),
-                        span,
-                    );
+                if let Some(n) = len_val.eval() {
+                    if n as u64 > cap {
+                        self.err_pub(
+                            "E1001",
+                            format!(
+                                "array repeat count {} exceeds bounded capacity {}",
+                                n, cap
+                            ),
+                            span,
+                        );
+                    }
                 }
             }
             let ty = match expected.as_ref().map(|t| t.strip_refined()) {
                 Some(Ty::ArraySeq { kind, .. }) => {
                     Ty::ArraySeq { elem: Box::new(t), kind: kind.clone() }
                 }
-                _ => Ty::Array { elem: Box::new(t), len: n },
+                _ => Ty::Array { elem: Box::new(t), len: len_val },
             };
             self.set_expr_ty(module, node, ty.clone());
             ty
@@ -1038,7 +1067,9 @@ fn check_unary(
     let t = self.finalize_pub(module, expr, &t);
     let ty = match op {
         UnaryOp::Neg => {
-            if !t.is_numeric() && !t.is_error() {
+            if matches!(t.strip_refined(), Ty::TypeParam { .. }) {
+                t
+            } else if !t.is_numeric() && !t.is_error() {
                 self.err_pub(
                     "E0303",
                     format!("cannot negate value of type `{}`", self.ty_str(&t)),
@@ -1054,7 +1085,9 @@ fn check_unary(
             Ty::Bool
         }
         UnaryOp::BitNot => {
-            if !t.is_int() && !t.is_error() {
+            if matches!(t.strip_refined(), Ty::TypeParam { .. }) {
+                t
+            } else if !t.is_int() && !t.is_error() {
                 self.err_pub(
                     "E0303",
                     format!("cannot apply `~` to value of type `{}`", self.ty_str(&t)),
@@ -1168,10 +1201,14 @@ fn check_binary(
     if op == BinOp::And || op == BinOp::Or {
         let lt = self.check_expr(ctx, lhs, Some(Ty::Bool));
         let lt = self.finalize_pub(module, lhs, &lt);
-        self.require_bool(ctx, lhs, &lt, "logical operand");
+        if !matches!(lt.strip_refined(), Ty::TypeParam { .. }) {
+            self.require_bool(ctx, lhs, &lt, "logical operand");
+        }
         let rt = self.check_expr(ctx, rhs, Some(Ty::Bool));
         let rt = self.finalize_pub(module, rhs, &rt);
-        self.require_bool(ctx, rhs, &rt, "logical operand");
+        if !matches!(rt.strip_refined(), Ty::TypeParam { .. }) {
+            self.require_bool(ctx, rhs, &rt, "logical operand");
+        }
         self.set_expr_ty(module, node, Ty::Bool);
         return Ty::Bool;
     }
@@ -1208,8 +1245,13 @@ fn check_binary(
         rt = self.finalize_pub(module, rhs, &rt0);
     }
 
+    let has_type_param = matches!(lt.strip_refined(), Ty::TypeParam { .. })
+        || matches!(rt.strip_refined(), Ty::TypeParam { .. });
     let result = match op {
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if has_type_param && !lt.is_error() && !rt.is_error() {
+                Ty::Bool
+            } else {
             if lt.is_int() && rt.is_int() {
                 match (lt.as_int(), rt.as_int()) {
                     (Some(a), Some(b)) if a != b => {
@@ -1232,8 +1274,17 @@ fn check_binary(
                 );
             }
             Ty::Bool
+            }
         }
         BinOp::Eq | BinOp::Ne => {
+            if self.callable_value_kind(module, lhs, &lt) {
+                self.reject_escaping_callable(module, lhs, &lt, "a comparison");
+            } else if self.callable_value_kind(module, rhs, &rt) {
+                self.reject_escaping_callable(module, rhs, &rt, "a comparison");
+            }
+            if has_type_param {
+                // deferred to monomorphization
+            } else
             if lt.is_error() || rt.is_error() {
                 // already diagnosed
             } else if lt.is_int() && rt.is_int() {
@@ -1257,7 +1308,9 @@ fn check_binary(
             Ty::Bool
         }
         BinOp::Shl | BinOp::Shr => {
-            if !lt.is_int() && !lt.is_error() {
+            if has_type_param {
+                lt.clone()
+            } else if !lt.is_int() && !lt.is_error() {
                 self.err_pub(
                     "E0303",
                     format!("shift left operand must be an integer, found `{}`", self.ty_str(&lt)),
@@ -1276,7 +1329,9 @@ fn check_binary(
             }
         }
         _ => {
-            if lt.is_error() || rt.is_error() {
+            if has_type_param && !lt.is_error() && !rt.is_error() {
+                if matches!(lt.strip_refined(), Ty::TypeParam { .. }) { lt.clone() } else { rt.clone() }
+            } else if lt.is_error() || rt.is_error() {
                 Ty::Error
             } else if !lt.is_numeric() || !rt.is_numeric() {
                 self.err_pub(
@@ -1377,10 +1432,37 @@ fn is_literalish(&self, module: usize, node: NodeId) -> bool {
 
 fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], span: Span) -> Ty {
     let module = ctx.module;
+    // Const generic parameter used as a value (e.g. array repeat count).
+    if qual.len() == 1 {
+        if let Some(binding) = self.generic_scope.get(&qual[0].text).cloned() {
+            match binding {
+                GenericBinding::Const { owner, index, .. } => {
+                    let ty = match self.defs.get(owner.0 as usize).and_then(|d| d.generics.get(index as usize)) {
+                        Some(g) => match &g.kind {
+                            GenericParamKindInfo::Const { ty } => ty.clone(),
+                            _ => Ty::Int(IntTy::Usize),
+                        },
+                        None => Ty::Int(IntTy::Usize),
+                    };
+                    let _ = self.eval_const_val(module, node);
+                    self.set_expr_ty(module, node, ty.clone());
+                    return ty;
+                }
+                GenericBinding::ConcreteConst(_) => {
+                    let _ = self.eval_const_val(module, node);
+                    let ty = Ty::Int(IntTy::Usize);
+                    self.set_expr_ty(module, node, ty.clone());
+                    return ty;
+                }
+                _ => {}
+            }
+        }
+    }
     // Local variable.
     if qual.len() == 1 {
         let name = &qual[0].text;
         if let Some(local) = self.lookup_local_ctx(ctx, name) {
+            self.note_capture(ctx, local);
             self.set_expr_res(module, node, Resolution::Local(local));
             let ty = self.local_info(local).ty.clone();
             self.set_expr_ty(module, node, ty.clone());
@@ -1405,7 +1487,7 @@ fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], spa
                         );
                     }
                     self.set_expr_res(module, node, Resolution::EnumVariant { def, variant: vi as u32 });
-                    let ty = Ty::Enum { def, var_mode: false };
+                    let ty = Ty::Enum { def, var_mode: false, args: Vec::new() };
                     self.set_expr_ty(module, node, ty.clone());
                     return ty;
                 }
@@ -1474,7 +1556,7 @@ fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], spa
             ty
         }
         Resolution::EnumVariant { def, .. } => {
-            let ty = Ty::Enum { def, var_mode: false };
+            let ty = Ty::Enum { def, var_mode: false, args: Vec::new() };
             self.set_expr_ty(module, node, ty.clone());
             ty
         }
@@ -1487,16 +1569,17 @@ fn check_struct_lit(
     ctx: &mut FnCtx,
     node: NodeId,
     qual: &[Name],
+    gargs: &[NodeId],
     fields: &[NodeId],
     rest: bool,
-    _expected: &Option<Ty>,
+    expected: &Option<Ty>,
     span: Span,
 ) -> Ty {
     let module = ctx.module;
     // Enum struct-variant literal: `Enum.Variant { ... }` parsed as qual
     // `[Enum, Variant]` (or path resolution by module).
-    let mut enum_ctor: Option<(DefId, usize, Vec<FieldInfo>, String)> = None;
-    let mut struct_def: Option<(DefId, Vec<FieldInfo>, String)> = None;
+    let mut enum_ctor: Option<(DefId, usize, String)> = None;
+    let mut struct_def: Option<(DefId, String)> = None;
     if qual.len() == 2 {
         let ename = &qual[0].text;
         let vname = &qual[1].text;
@@ -1505,8 +1588,8 @@ fn check_struct_lit(
             if let DefKind::Enum(info) = self.def_clone(def).kind {
                 if let Some(vi) = info.variants.iter().position(|v| v.name == *vname) {
                     match &info.variants[vi].kind {
-                        VariantKindInfo::Struct(fs) => {
-                            enum_ctor = Some((def, vi, fs.clone(), info.name.clone()));
+                        VariantKindInfo::Struct(_) => {
+                            enum_ctor = Some((def, vi, info.name.clone()));
                         }
                         _ => {
                             self.err_pub(
@@ -1535,7 +1618,7 @@ fn check_struct_lit(
         let ty = self.resolve_type_name(module, qual, span);
         match ty {
             Some(def) => match self.def_clone(def).kind {
-                DefKind::Struct(info) => struct_def = Some((def, info.fields.clone(), info.name.clone())),
+                DefKind::Struct(info) => struct_def = Some((def, info.name.clone())),
                 DefKind::Enum(info) => {
                     self.err_pub(
                         "E1004",
@@ -1552,14 +1635,87 @@ fn check_struct_lit(
             None => return Ty::Error,
         }
     }
-    let struct_id = struct_def.as_ref().map(|x| x.0);
-    let (field_infos, name_for_msg, _is_enum) = if let Some((_, _, fs, n)) = &enum_ctor {
-        (fs.clone(), n.clone(), true)
+    let (def_id, variant_idx, name_for_msg) = if let Some((d, vi, n)) = &enum_ctor {
+        (*d, Some(*vi), n.clone())
     } else {
-        let (_, fs, n) = struct_def.unwrap();
-        (fs, n, false)
+        let (d, n) = struct_def.unwrap();
+        (d, None, n)
     };
-    let mut seen: Vec<String> = Vec::new();
+    let def = self.def_clone(def_id);
+    let gens = def.generics.clone();
+    let mut bindings: Vec<Option<GenericArg>> = vec![None; gens.len()];
+    if !gargs.is_empty() {
+        if gens.is_empty() {
+            self.err_pub(
+                "E1006",
+                format!("`{}` does not take generic arguments", name_for_msg),
+                span,
+            );
+        } else if gargs.len() != gens.len() {
+            self.err_pub(
+                "E1006",
+                format!(
+                    "`{}` expects {} generic argument(s), found {}",
+                    name_for_msg,
+                    gens.len(),
+                    gargs.len()
+                ),
+                span,
+            );
+        } else {
+            let resolved = self.resolve_generic_args(module, &gens, gargs, span);
+            for (i, a) in resolved.into_iter().enumerate() {
+                bindings[i] = Some(a);
+            }
+        }
+    }
+    if gens.len() > bindings.len() {
+        bindings.resize(gens.len(), None);
+    }
+    // Expected type can supply omitted generic args.
+    if bindings.iter().all(|b| b.is_none()) && !gens.is_empty() {
+        if let Some(exp) = expected.as_ref().map(|t| t.strip_refined().clone()) {
+            match (&exp, variant_idx) {
+                (Ty::Struct { def: ed, args }, None) if *ed == def_id => {
+                    for (i, a) in args.iter().enumerate() {
+                        if i < bindings.len() {
+                            bindings[i] = Some(a.clone());
+                        }
+                    }
+                }
+                (Ty::Enum { def: ed, args, .. }, Some(_)) if *ed == def_id => {
+                    for (i, a) in args.iter().enumerate() {
+                        if i < bindings.len() {
+                            bindings[i] = Some(a.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let template_fields: Vec<FieldInfo> = match &def.kind {
+        DefKind::Struct(info) => info.fields.clone(),
+        DefKind::Enum(info) => {
+            if let Some(vi) = variant_idx {
+                match &info.variants[vi].kind {
+                    VariantKindInfo::Struct(fs) => fs.clone(),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    // Gather field initializers first.
+    struct InitInfo {
+        fname: String,
+        value: NodeId,
+        span: Span,
+    }
+    let mut inits: Vec<InitInfo> = Vec::new();
     for &fid in fields {
         let f = match Some(self.loaded.modules[module].ast.kind(fid).clone()) {
             Some(NodeKind::FieldInit(f)) => f,
@@ -1568,7 +1724,6 @@ fn check_struct_lit(
         let (fname, value_node) = match &f.name {
             Some(n) => (n.text.clone(), f.value),
             None => {
-                // Shorthand `S { x }`: the value expression must be a local name.
                 let v = Some(self.loaded.modules[module].ast.expr(f.value).clone());
                 match v {
                     Some(ExprKind::Path { qual, .. }) if qual.len() == 1 => {
@@ -1585,31 +1740,81 @@ fn check_struct_lit(
                 }
             }
         };
-        let Some(finfo) = field_infos.iter().find(|x| x.name == fname) else {
-            // Field visibility on imported private fields.
-            let avail = field_infos.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ");
-            self.err_pub(
-                "E1004",
-                format!("unknown field `{}` in `{}` (fields: {})", fname, name_for_msg, avail),
-                f.span,
-            );
-            let _ = self.check_expr(ctx, value_node, None);
-            continue;
-        };
-        if seen.contains(&fname) {
+        inits.push(InitInfo { fname, value: value_node, span: f.span });
+    }
+
+    let mut checked_vals: Vec<(String, NodeId, Ty)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for init in &inits {
+        if seen.contains(&init.fname) {
             self.err_pub(
                 "E1002",
-                format!("field `{}` specified more than once in `{}` literal", fname, name_for_msg),
-                f.span,
+                format!("field `{}` specified more than once in `{}` literal", init.fname, name_for_msg),
+                init.span,
             );
         }
-        seen.push(fname.clone());
-        let vt = self.check_expr(ctx, value_node, Some(finfo.ty.clone()));
-        let vt = self.finalize_pub(module, value_node, &vt);
-        self.check_implicit_copy(module, value_node, &finfo.ty);
-        if !self.coerce_pub(ctx, value_node, &vt, &finfo.ty) {
-            let sp = self.span_of(module, value_node);
-            self.mismatch(sp, &finfo.ty, &vt);
+        seen.push(init.fname.clone());
+        let Some(tmpl) = template_fields.iter().find(|x| x.name == init.fname) else {
+            let avail = template_fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ");
+            self.err_pub(
+                "E1004",
+                format!("unknown field `{}` in `{}` (fields: {})", init.fname, name_for_msg, avail),
+                init.span,
+            );
+            let _ = self.check_expr(ctx, init.value, None);
+            continue;
+        };
+        let current_args = self.bindings_to_args(def_id, &bindings);
+        let partial = subst_ty(&tmpl.ty, def_id, &current_args);
+        let exp_opt = if self.ty_has_unresolved_own(&partial, def_id) {
+            None
+        } else {
+            Some(partial)
+        };
+        let vt = self.check_expr(ctx, init.value, exp_opt);
+        let vt = self.finalize_pub(module, init.value, &vt);
+        self.reject_escaping_callable(
+            module,
+            init.value,
+            &vt,
+            &format!("field `{}`", init.fname),
+        );
+        if !gens.is_empty() {
+            self.unify_generic_param(def_id, &tmpl.ty, &vt, &mut bindings);
+        }
+        checked_vals.push((init.fname.clone(), init.value, vt));
+    }
+
+    if !gens.is_empty() && bindings.iter().any(|b| b.is_none()) {
+        let missing: Vec<String> = gens
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| bindings[*i].is_none())
+            .map(|(_, g)| g.name.clone())
+            .collect();
+        self.err_pub(
+            "E1006",
+            format!(
+                "cannot infer generic argument(s) `{}` for `{}`; supply them explicitly",
+                missing.join("`, `"),
+                name_for_msg
+            ),
+            span,
+        );
+        return Ty::Error;
+    }
+    let final_args = if gens.is_empty() {
+        Vec::new()
+    } else {
+        self.bindings_to_args(def_id, &bindings)
+    };
+    let field_infos = fields_with_args(&template_fields, def_id, &final_args);
+    for (fname, value_node, vt) in &checked_vals {
+        let Some(finfo) = field_infos.iter().find(|x| x.name == *fname) else { continue };
+        self.check_implicit_copy(module, *value_node, &finfo.ty);
+        if !self.coerce_pub(ctx, *value_node, vt, &finfo.ty) {
+            let sp = self.span_of(module, *value_node);
+            self.mismatch(sp, &finfo.ty, vt);
         }
     }
     if !rest {
@@ -1623,13 +1828,12 @@ fn check_struct_lit(
             }
         }
     }
-    let ty = if let Some((def, vi, _, _)) = enum_ctor {
+    let ty = if let Some((def, vi, _)) = enum_ctor {
         self.set_expr_res(module, node, Resolution::EnumVariant { def, variant: vi as u32 });
-        Ty::Enum { def, var_mode: false }
+        Ty::Enum { def, var_mode: false, args: final_args }
     } else {
-        let sid = struct_id.unwrap();
-        self.set_expr_res(module, node, Resolution::Def(sid));
-        Ty::Struct(sid)
+        self.set_expr_res(module, node, Resolution::Def(def_id));
+        Ty::Struct { def: def_id, args: final_args }
     };
     self.set_expr_ty(module, node, ty.clone());
     ty
@@ -1651,11 +1855,28 @@ fn module_scope_simple(&self, module: usize, name: &str) -> Option<DefId> {
     None
 }
 
-fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Name, span: Span) -> Ty {
+fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Name, expected: &Option<Ty>, span: Span) -> Ty {
     let module = ctx.module;
-    // Enum unit variant as `Enum.Variant`.
-    if let ExprKind::Path { qual, .. } = self.loaded.modules[module].ast.expr(base).clone() {
-        if qual.len() == 1 {
+    // Enum unit variant as `Enum.Variant` or `Enum.[T].Variant`.
+    let field_base_ast = self.loaded.modules[module].ast.expr(base).clone();
+    let mut enum_field_path: Option<(NodeId, Vec<NodeId>)> = None;
+    match &field_base_ast {
+        ExprKind::Path { qual, .. } if qual.len() == 1 => enum_field_path = Some((base, Vec::new())),
+        ExprKind::TypeApply { base: inner, args } => {
+            if let ExprKind::Path { qual, .. } = self.loaded.modules[module].ast.expr(*inner) {
+                if qual.len() == 1 {
+                    enum_field_path = Some((*inner, args.clone()));
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some((bp, targs)) = enum_field_path {
+        let qual = match self.loaded.modules[module].ast.expr(bp) {
+            ExprKind::Path { qual, .. } => qual.clone(),
+            _ => Vec::new(),
+        };
+        if !qual.is_empty() {
             if let Some(def) = self.module_scope_simple(module, &qual[0].text) {
                 if let DefKind::Enum(info) = self.def_clone(def).kind {
                     if let Some(vi) = info.variants.iter().position(|v| v.name == name.text) {
@@ -1669,13 +1890,45 @@ fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Na
                                 span,
                             );
                         }
+                        let gens = self.defs[def.0 as usize].generics.clone();
+                        let resolved_args = if !targs.is_empty() && targs.len() == gens.len() {
+                            self.resolve_generic_args(module, &gens, &targs, span)
+                        } else if gens.is_empty() {
+                            Vec::new()
+                        } else if let Some(Ty::Enum { def: ed, args: eargs, .. }) =
+                            expected.as_ref().map(|t| t.strip_refined().clone())
+                        {
+                            if ed == def && eargs.len() == gens.len() {
+                                eargs
+                            } else {
+                                self.err_pub(
+                                    "E1006",
+                                    format!(
+                                        "cannot infer generic arguments for enum `{}`; write `{}.[...].{}`",
+                                        info.name, info.name, name.text
+                                    ),
+                                    span,
+                                );
+                                Vec::new()
+                            }
+                        } else {
+                            self.err_pub(
+                                "E1006",
+                                format!(
+                                    "cannot infer generic arguments for enum `{}`; write `{}.[...].{}`",
+                                    info.name, info.name, name.text
+                                ),
+                                span,
+                            );
+                            Vec::new()
+                        };
                         self.set_expr_res(module, base, Resolution::Def(def));
                         self.set_expr_res(
                             module,
                             node,
                             Resolution::EnumVariant { def, variant: vi as u32 },
                         );
-                        let ty = Ty::Enum { def, var_mode: false };
+                        let ty = Ty::Enum { def, var_mode: false, args: resolved_args };
                         self.set_expr_ty(module, node, ty.clone());
                         return ty;
                     }
@@ -1693,14 +1946,15 @@ fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Na
     let bt = self.finalize_pub(module, base, &bt);
     let bt = bt.deref_for_access().clone();
     let ty = match bt.strip_refined() {
-        Ty::Struct(def) => {
+        Ty::Struct { def, args } => {
             let info = match self.def_clone(*def).kind {
                 DefKind::Struct(s) => s,
                 _ => {
                     return Ty::Error;
                 }
             };
-            match info.fields.iter().find(|f| f.name == name.text) {
+            let fields = fields_with_args(&info.fields, *def, args);
+            match fields.iter().find(|f| f.name == name.text) {
                 Some(f) => f.ty.clone(),
                 None => {
                     let avail = info.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -1760,6 +2014,132 @@ fn check_call(
 ) -> Ty {
     let module = ctx.module;
     let callee_kind = Some(self.loaded.modules[module].ast.expr(callee).clone());
+    // Directly-called closure literal `(|x| ...)(args)`: synthesize a
+    // one-off helper and call it directly with capture references.
+    if let Some(ExprKind::Closure { params: cp, body: cb }) = callee_kind.clone() {
+        let (fn_ty, info) = self.check_closure_expr(ctx, callee, &cp, cb, None, span);
+        let (params, ret) = match fn_ty.strip_refined() {
+            Ty::Fn { params, ret } => (params.clone(), (**ret).clone()),
+            _ => (Vec::new(), Ty::Error),
+        };
+        if args.len() != params.len() {
+            self.err_pub(
+                "E1006",
+                format!(
+                    "closure expects {} argument{}, found {}",
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+                span,
+            );
+        }
+        for (i, &a) in args.iter().enumerate() {
+            if let Some(pt) = params.get(i) {
+                let at = self.check_expr(ctx, a, Some(pt.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, pt) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, pt, &at);
+                }
+            } else {
+                let _ = self.check_expr(ctx, a, None);
+            }
+        }
+        let (helper_id, _) = self.synthesize_closure_helper(&info);
+        let caps: Vec<LocalId> = info.captures.iter().map(|c| c.local).collect();
+        self.set_expr_res(module, callee, Resolution::Def(helper_id));
+        self.set_node_mono_info(
+            module,
+            node,
+            MonoCallInfo {
+                def: helper_id,
+                drop_args: Vec::new(),
+                capture_locals: caps,
+                forward_capture_locals: Vec::new(),
+            },
+        );
+        self.set_expr_ty(module, node, ret.clone());
+        return ret;
+    }
+    // Specialized higher-order function bodies call their compile-time
+    // callable parameters through a direct-call substitution.
+    if let Some(ExprKind::Path { qual, args: targs }) = callee_kind.clone() {
+        if targs.is_empty() && qual.len() == 1 {
+            if let Some(subst) = self.lookup_callable_subst(&qual[0].text) {
+                let ty = self.check_substituted_callable_call(
+                    ctx, node, callee, &subst, args, span,
+                );
+                self.set_expr_ty(module, node, ty.clone());
+                return ty;
+            }
+        }
+    }
+    // Generic free-function call: callee is `f.[...]` (TypeApply) or `f[...]`.
+    let generic_call = match callee_kind.clone() {
+        Some(ExprKind::Path { qual, args: targs }) => {
+            if !targs.is_empty() {
+                if qual.len() == 1 {
+                    if let Some(def) = self.module_scope_simple(module, &qual[0].text) {
+                        if matches!(self.def_clone(def).kind, DefKind::Fn(_)) {
+                            Some((def, targs))
+                        } else { None }
+                    } else { None }
+                } else { None }
+            } else { None }
+        }
+        Some(ExprKind::TypeApply { base, args: targs }) => {
+            let is_cast = matches!(
+                self.loaded.modules[module].ast.expr(base),
+                ExprKind::Path { qual, .. } if qual.len() == 1 && matches!(qual[0].text.as_str(), "to" | "wrap")
+            );
+            if is_cast {
+                None
+            } else if let ExprKind::Path { qual, .. } = self.loaded.modules[module].ast.expr(base).clone() {
+                let mut found = None;
+                if qual.len() == 1 {
+                    if let Some(def) = self.module_scope_simple(module, &qual[0].text) {
+                        if matches!(self.def_clone(def).kind, DefKind::Fn(_)) {
+                            found = Some((def, targs.clone()));
+                        }
+                    }
+                }
+                if found.is_none() {
+                    if let Resolution::Def(def) = self.resolve_path_expr(Some(ctx), module, &qual, span, None) {
+                        if matches!(self.def_clone(def).kind, DefKind::Fn(_)) {
+                            found = Some((def, targs.clone()));
+                        }
+                    }
+                }
+                found
+            } else {
+                // Cast or other type-apply handled below unless generic method.
+                match self.loaded.modules[module].ast.expr(base).clone() {
+                    ExprKind::Field { base: recv, .. } => {
+                        let _ = recv;
+                        None
+                    }
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
+    };
+    if let Some((def_id, explicit)) = generic_call {
+        if let DefKind::Fn(_finfo) = self.def_clone(def_id).kind {
+            if !self.defs[def_id.0 as usize].generics.is_empty() {
+                self.set_expr_res(module, callee, Resolution::Def(def_id));
+                if let ExprKind::TypeApply { base, .. } = self.loaded.modules[module].ast.expr(callee).clone() {
+                    self.set_expr_res(module, base, Resolution::Def(def_id));
+                }
+                let ty = self.check_generic_function_call(
+                    ctx, node, callee, def_id, &explicit, args, expected, span,
+                );
+                self.set_expr_ty(module, node, ty.clone());
+                return ty;
+            }
+        }
+    }
     let ty = match callee_kind {
         Some(ExprKind::Path { qual, args: targs }) => {
             if !targs.is_empty() {
@@ -1796,6 +2176,13 @@ fn check_call(
             match res.unwrap_or(Resolution::None) {
                 Resolution::Def(def) => match self.def_clone(def).kind {
                     DefKind::Fn(f) => {
+                        if !self.defs[def.0 as usize].generics.is_empty() {
+                            let ty = self.check_generic_function_call(
+                                ctx, node, callee, def, &[], args, expected, span,
+                            );
+                            self.set_expr_ty(module, node, ty.clone());
+                            return ty;
+                        }
                         if args.len() != f.params.len() {
                             self.err_pub(
                                 "E1006",
@@ -1813,6 +2200,12 @@ fn check_call(
                             if let Some(p) = f.params.get(i) {
                                 let at = self.check_expr(ctx, a, Some(p.ty.clone()));
                                 let at = self.finalize_pub(module, a, &at);
+                                self.reject_escaping_callable(
+                                    module,
+                                    a,
+                                    &at,
+                                    &format!("argument to `{}`", f.name),
+                                );
                                 if !matches!(p.ty.strip_refined(), Ty::Ref { .. } | Ty::Slice { .. }) {
                                     self.check_implicit_copy(module, a, &p.ty);
                                 }
@@ -1851,16 +2244,81 @@ fn check_call(
                 Resolution::Builtin(b) => self.check_builtin_call(ctx, node, b, args, expected, span),
                 Resolution::Local(lid) => {
                     let lty = self.local_info(lid).ty.clone();
-                    if matches!(lty, Ty::Fn { .. }) {
-                        self.not_impl_pub("M10", "indirect function calls", span);
-                    } else {
-                        self.err_pub(
-                            "E1004",
-                            format!("value of type `{}` is not callable", self.ty_str(&lty)),
-                            span,
-                        );
+                    match lty.strip_refined() {
+                        Ty::Fn { params, ret } => {
+                            let params = params.clone();
+                            let ret = (**ret).clone();
+                            if args.len() != params.len() {
+                                self.err_pub(
+                                    "E1006",
+                                    format!(
+                                        "callable expects {} argument{}, found {}",
+                                        params.len(),
+                                        if params.len() == 1 { "" } else { "s" },
+                                        args.len()
+                                    ),
+                                    span,
+                                );
+                            }
+                            for (i, &a) in args.iter().enumerate() {
+                                if let Some(pt) = params.get(i) {
+                                    let at = self.check_expr(ctx, a, Some(pt.clone()));
+                                    let at = self.finalize_pub(module, a, &at);
+                                    if !self.coerce_pub(ctx, a, &at, pt) {
+                                        let sp = self.span_of(module, a);
+                                        self.mismatch(sp, pt, &at);
+                                    }
+                                } else {
+                                    let _ = self.check_expr(ctx, a, None);
+                                }
+                            }
+                            ret
+                        }
+                        Ty::TypeParam { .. } => {
+                            if let Some(Ty::Fn { params, ret }) = fn_bound_of_ty(&self.defs, &lty) {
+                                if args.len() != params.len() {
+                                    self.err_pub(
+                                        "E1006",
+                                        format!(
+                                            "callable expects {} argument{}, found {}",
+                                            params.len(),
+                                            if params.len() == 1 { "" } else { "s" },
+                                            args.len()
+                                        ),
+                                        span,
+                                    );
+                                }
+                                for (i, &a) in args.iter().enumerate() {
+                                    if let Some(pt) = params.get(i) {
+                                        let at = self.check_expr(ctx, a, Some(pt.clone()));
+                                        let at = self.finalize_pub(module, a, &at);
+                                        if !self.coerce_pub(ctx, a, &at, pt) {
+                                            let sp = self.span_of(module, a);
+                                            self.mismatch(sp, pt, &at);
+                                        }
+                                    } else {
+                                        let _ = self.check_expr(ctx, a, None);
+                                    }
+                                }
+                                *ret.clone()
+                            } else {
+                                self.err_pub(
+                                    "E1004",
+                                    format!("value of type `{}` is not callable", self.ty_str(&lty)),
+                                    span,
+                                );
+                                Ty::Error
+                            }
+                        }
+                        _ => {
+                            self.err_pub(
+                                "E1004",
+                                format!("value of type `{}` is not callable", self.ty_str(&lty)),
+                                span,
+                            );
+                            Ty::Error
+                        }
                     }
-                    Ty::Error
                 }
                 Resolution::EnumVariant { .. } => Ty::Error,
                 Resolution::Module(_) | Resolution::None => {
@@ -1877,34 +2335,122 @@ fn check_call(
             }
         }
         Some(ExprKind::Field { base, name }) => {
-            // Enum tuple-variant constructor `Enum.Variant(args...)`.
-            let mut enum_variant: Option<(DefId, u32, VariantInfo, String)> = None;
-            if let ExprKind::Path { qual, .. } =
-                self.loaded.modules[module].ast.expr(base).clone()
-            {
-                if qual.len() == 1 {
-                    if let Some(def) = self.module_scope_simple(module, &qual[0].text) {
-                        if let DefKind::Enum(info) = self.def_clone(def).kind {
-                            if let Some(vi) = info.variants.iter().position(|v| v.name == name.text) {
-                                enum_variant = Some((
-                                    def,
-                                    vi as u32,
-                                    info.variants[vi].clone(),
-                                    info.name.clone(),
-                                ));
-                            } else {
+            // Enum tuple-variant constructor `Enum.Variant(args...)` or
+            // `Enum.[T].Variant(args...)`.
+            let ast = &self.loaded.modules[module].ast;
+            let base_expr = ast.expr(base).clone();
+            let mut base_path_node: Option<NodeId> = None;
+            let mut targs: Vec<NodeId> = Vec::new();
+            match &base_expr {
+                ExprKind::Path { qual, .. } if qual.len() == 1 => {
+                    base_path_node = Some(base);
+                    let _ = qual;
+                }
+                ExprKind::TypeApply { base: inner, args } => {
+                    if let ExprKind::Path { qual, .. } = ast.expr(*inner) {
+                        if qual.len() == 1 {
+                            base_path_node = Some(*inner);
+                            targs = args.clone();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut enum_variant: Option<(DefId, u32, VariantInfo, String, Vec<GenericArg>)> = None;
+            if let Some(bp) = base_path_node {
+                let qual = match ast.expr(bp) {
+                    ExprKind::Path { qual, .. } => qual.clone(),
+                    _ => Vec::new(),
+                };
+                if let Some(def) = self.module_scope_simple(module, &qual[0].text) {
+                    if let DefKind::Enum(info) = self.def_clone(def).kind {
+                        let gens = self.defs[def.0 as usize].generics.clone();
+                        let mut gbindings = vec![None; gens.len()];
+                        if !targs.is_empty() {
+                            if gens.is_empty() {
                                 self.err_pub(
-                                    "E1004",
-                                    format!("enum `{}` has no variant `{}`", info.name, name.text),
+                                    "E1006",
+                                    format!("enum `{}` does not take generic arguments", info.name),
                                     span,
                                 );
-                                return Ty::Error;
+                            } else if targs.len() != gens.len() {
+                                self.err_pub(
+                                    "E1006",
+                                    format!(
+                                        "enum `{}` expects {} generic argument(s), found {}",
+                                        info.name,
+                                        gens.len(),
+                                        targs.len()
+                                    ),
+                                    span,
+                                );
+                            } else {
+                                for (i, a) in self
+                                    .resolve_generic_args(module, &gens, &targs, span)
+                                    .into_iter()
+                                    .enumerate()
+                                {
+                                    if i < gbindings.len() {
+                                        gbindings[i] = Some(a);
+                                    }
+                                }
                             }
+                        } else if !gens.is_empty() {
+                            if let Some(Ty::Enum { def: ed, args: eargs, .. }) =
+                                expected.as_ref().map(|t| t.strip_refined().clone())
+                            {
+                                if ed == def {
+                                    for (i, a) in eargs.into_iter().enumerate() {
+                                        if i < gbindings.len() {
+                                            gbindings[i] = Some(a);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let resolved_args: Vec<GenericArg> = gbindings
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| {
+                                b.clone().unwrap_or_else(|| {
+                                    let g = &gens[i];
+                                    match &g.kind {
+                                        GenericParamKindInfo::Type { .. } => {
+                                            GenericArg::Type(Ty::TypeParam {
+                                                owner: def,
+                                                index: i as u32,
+                                                name: g.name.clone(),
+                                            })
+                                        }
+                                        GenericParamKindInfo::Const { .. } => GenericArg::Const(
+                                            ConstVal::param(def, i as u32, g.name.clone()),
+                                        ),
+                                    }
+                                })
+                            })
+                            .collect();
+                        if let Some(vi) = info.variants.iter().position(|v| v.name == name.text) {
+                            let subst_variants =
+                                variants_with_args(&info.variants, def, &resolved_args);
+                            enum_variant = Some((
+                                def,
+                                vi as u32,
+                                subst_variants[vi].clone(),
+                                info.name.clone(),
+                                resolved_args,
+                            ));
+                        } else {
+                            self.err_pub(
+                                "E1004",
+                                format!("enum `{}` has no variant `{}`", info.name, name.text),
+                                span,
+                            );
+                            return Ty::Error;
                         }
                     }
                 }
             }
-            if let Some((def, vi, variant, ename)) = enum_variant {
+            if let Some((def, vi, variant, ename, vargs)) = enum_variant {
                 match &variant.kind {
                     VariantKindInfo::Tuple(tys) => {
                         if args.len() != tys.len() {
@@ -1939,7 +2485,7 @@ fn check_call(
                             callee,
                             Resolution::EnumVariant { def, variant: vi },
                         );
-                        let ty = Ty::Enum { def, var_mode: false };
+                        let ty = Ty::Enum { def, var_mode: false, args: vargs };
                         self.set_expr_ty(module, callee, ty.clone());
                         ty
                     }
@@ -2191,8 +2737,8 @@ fn is_printable(&self, t: &Ty) -> bool {
         Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } => self.is_printable(elem),
         Ty::Refined(_) => true,
         Ty::Tuple(ts) => ts.iter().all(|x| self.is_printable(x)),
-        Ty::Struct(def) => match self.defs.get(def.0 as usize).map(|d| &d.kind) {
-            Some(DefKind::Struct(s)) => s.fields.iter().all(|f| self.is_printable(&f.ty)),
+        Ty::Struct { def, args } => match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+            Some(DefKind::Struct(s)) => fields_with_args(&s.fields, *def, args).iter().all(|f| self.is_printable(&f.ty)),
             _ => false,
         },
         Ty::Enum { def, .. } => match self.defs.get(def.0 as usize).map(|d| &d.kind) {
@@ -2400,7 +2946,7 @@ fn check_method_call(
                 }
             }
         }
-        Ty::Struct(info_def) | Ty::Enum { def: info_def, .. } => {
+        Ty::Struct { def: info_def, .. } | Ty::Enum { def: info_def, .. } => {
             let _ = info_def;
             self.not_impl_pub("M6", &format!("method calls (`.{}`)", m), span);
             for &a in args {
@@ -3098,8 +3644,9 @@ fn check_match_pattern(
                 return;
             }
             match ty.strip_refined() {
-                Ty::Enum { def, .. } => {
+                Ty::Enum { def, args: eargs, .. } => {
                     let def = *def;
+                    let eargs = eargs.clone();
                     let info = match self.def_clone(def).kind {
                         DefKind::Enum(e) => e,
                         _ => return,
@@ -3129,10 +3676,11 @@ fn check_match_pattern(
                         cov.variants.resize(info.variants.len(), false);
                     }
                     cov.variants[vi] = true;
+                    let subst_variants = variants_with_args(&info.variants, def, &eargs);
                     self.bind_variant_subpattern(
                         ctx,
                         pat,
-                        &info.variants[vi].kind,
+                        &subst_variants[vi].kind,
                         &info.name,
                         &info.variants[vi].name,
                         &sub,
@@ -3564,6 +4112,7 @@ fn m9_walk_node(
     node: NodeId,
     in_defer: bool,
     resolutions: &[Resolution],
+    mono_infos: &[Option<crate::types::MonoCallInfo>],
     calls: &mut Vec<u32>,
     bails: &mut Vec<(u32, Span)>,
     defer_calls: &mut Vec<(u32, Span)>,
@@ -3574,165 +4123,171 @@ fn m9_walk_node(
     match ast.kind(node) {
         NodeKind::Block(b) => {
             for s in &b.stmts {
-                m9_walk_node(ast, module, *s, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *s, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             if let Some(t) = b.tail {
-                m9_walk_node(ast, module, t, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, t, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
         }
         NodeKind::Stmt(st) => match st {
             StmtKind::Let { init, .. } => {
                 if let Some(i) = init {
-                    m9_walk_node(ast, module, *i, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *i, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
             }
             StmtKind::Defer { body, .. } => {
-                m9_walk_node(ast, module, *body, true, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, true, resolutions, mono_infos, calls, bails, defer_calls);
             }
             StmtKind::Guard { kind, .. } => match kind {
                 GuardKind::Let { expr, else_block, .. } => {
-                    m9_walk_node(ast, module, *expr, in_defer, resolutions, calls, bails, defer_calls);
-                    m9_walk_node(ast, module, *else_block, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *else_block, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
                 GuardKind::Expr { cond, else_block, .. } => {
-                    m9_walk_node(ast, module, *cond, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                     if let Some(e) = else_block {
-                        m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                        m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                     }
                 }
             },
             StmtKind::Assert { cond, .. } => {
-                m9_walk_node(ast, module, *cond, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             StmtKind::Assign { lhs, rhs, .. } => {
-                m9_walk_node(ast, module, *lhs, in_defer, resolutions, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *rhs, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *lhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *rhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             StmtKind::Expr { expr, .. } => {
-                m9_walk_node(ast, module, *expr, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
         },
         NodeKind::Expr(ex) => match ex {
             ExprKind::Call { callee, args } => {
                 if let Some(Resolution::Def(def)) = resolutions.get(callee.0 as usize) {
-                    calls.push(def.0);
+                    let mut target = def.0;
+                    if let Some(Some(mono)) = mono_infos.get(node.0 as usize) {
+                        if mono.def.0 != u32::MAX {
+                            target = mono.def.0;
+                        }
+                    }
+                    calls.push(target);
                     if in_defer {
-                        defer_calls.push((def.0, ast.span(node)));
+                        defer_calls.push((target, ast.span(node)));
                     }
                 }
-                m9_walk_node(ast, module, *callee, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *callee, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 for a in args {
-                    m9_walk_node(ast, module, *a, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *a, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
             }
             ExprKind::Bail { expr, .. } => {
                 if let Some(Resolution::Def(def)) = resolutions.get(node.0 as usize) {
                     bails.push((def.0, ast.span(node)));
                 }
-                m9_walk_node(ast, module, *expr, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Try(expr)
             | ExprKind::Bang(expr) => {
-                m9_walk_node(ast, module, *expr, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                m9_walk_node(ast, module, *lhs, in_defer, resolutions, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *rhs, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *lhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *rhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
-                m9_walk_node(ast, module, *base, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::Index { base, index } => {
-                m9_walk_node(ast, module, *base, in_defer, resolutions, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *index, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *index, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::Slice { base, lo, hi, .. } => {
-                m9_walk_node(ast, module, *base, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 if let Some(l) = lo {
-                    m9_walk_node(ast, module, *l, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *l, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
                 if let Some(h) = hi {
-                    m9_walk_node(ast, module, *h, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *h, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
             }
             ExprKind::If { cond, then_block, else_branch, .. } => {
-                m9_walk_node(ast, module, *cond, in_defer, resolutions, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *then_block, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *then_block, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 if let Some(e) = else_branch {
-                    m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
             }
             ExprKind::Match { scrut, arms } => {
-                m9_walk_node(ast, module, *scrut, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *scrut, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 for a in arms {
                     if let NodeKind::MatchArm(arm) = ast.kind(*a) {
                         if let Some(g) = arm.guard {
-                            m9_walk_node(ast, module, g, in_defer, resolutions, calls, bails, defer_calls);
+                            m9_walk_node(ast, module, g, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                         }
-                        m9_walk_node(ast, module, arm.body, in_defer, resolutions, calls, bails, defer_calls);
+                        m9_walk_node(ast, module, arm.body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                     }
                 }
             }
             ExprKind::While { cond, body, .. } => {
-                m9_walk_node(ast, module, *cond, in_defer, resolutions, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *body, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::For { iter, range_end, body, .. } => {
-                m9_walk_node(ast, module, *iter, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *iter, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 if let Some((e, _)) = range_end {
-                    m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
-                m9_walk_node(ast, module, *body, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::Loop { body } | ExprKind::Block(body) | ExprKind::Closure { body, .. } => {
-                m9_walk_node(ast, module, *body, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::Return(e) => {
                 if let Some(i) = e {
-                    m9_walk_node(ast, module, *i, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *i, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
             }
             ExprKind::Break(e) => {
                 if let Some(i) = e {
-                    m9_walk_node(ast, module, *i, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *i, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
             }
             ExprKind::Tuple(es) => {
                 for e in es {
-                    m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
             }
             ExprKind::ArrayLit(ArrayElems::List(es)) => {
                 for e in es {
-                    m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
             }
             ExprKind::ArrayLit(ArrayElems::Repeat(v, c)) => {
-                m9_walk_node(ast, module, *v, in_defer, resolutions, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *c, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *v, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *c, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::StructLit { fields, .. } => {
                 for f in fields {
                     if let NodeKind::FieldInit(fi) = ast.kind(*f) {
-                        m9_walk_node(ast, module, fi.value, in_defer, resolutions, calls, bails, defer_calls);
+                        m9_walk_node(ast, module, fi.value, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                     }
                 }
             }
             ExprKind::Builtin(Builtin::Copy(e)) => {
-                m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::Builtin(Builtin::Spawn { args, .. }) => {
                 for a in args {
-                    m9_walk_node(ast, module, *a, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *a, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
                 }
             }
             ExprKind::Quant { lo, hi, body, .. } => {
-                m9_walk_node(ast, module, *lo, in_defer, resolutions, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *hi, in_defer, resolutions, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *body, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *lo, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *hi, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             ExprKind::TypeApply { base, .. } => {
-                m9_walk_node(ast, module, *base, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
             }
             _ => {}
         },

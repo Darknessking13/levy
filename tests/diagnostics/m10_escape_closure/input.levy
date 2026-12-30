@@ -1,0 +1,3 @@
+fn main() {
+    let cb = |x: i32| x + 1;
+}
