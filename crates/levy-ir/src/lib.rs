@@ -100,6 +100,57 @@ pub enum IrAggKind {
         payload_offset: u64,
         payload_size: u64,
     },
+    /// Fixed array `[T; N]`, stored inline in packed declaration order bytes.
+    Array { elem: IrType, elem_size: u64, len: u64 },
+    /// Bounded array `[..N]T` or `[..]T`: length prefix followed by inline data.
+    Bounded { elem: IrType, elem_size: u64, cap: u64, len_size: u64 },
+    /// Slice `[:]T` / `[:]const T`: ABI-compatible with `levy_slice`.
+    Slice { elem: IrType, elem_size: u64, is_const: bool },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ArrayLikeInfo {
+    pub elem: IrType,
+    pub elem_size: u64,
+    pub kind: ArrayLikeKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ArrayLikeKind {
+    Fixed(u64),
+    Bounded { cap: u64, len_size: u64 },
+    Slice,
+}
+
+/// Describe an array/slice IR type. `SliceU8` is the built-in byte-slice fast
+/// path; all other array-like types are interned in the aggregate table.
+pub fn array_like_info(aggs: &[IrAgg], ty: IrType) -> Option<ArrayLikeInfo> {
+    if ty == IrType::SliceU8 {
+        return Some(ArrayLikeInfo {
+            elem: IrType::U8,
+            elem_size: 1,
+            kind: ArrayLikeKind::Slice,
+        });
+    }
+    let IrType::Agg(i) = ty else { return None };
+    match &aggs.get(i as usize)?.kind {
+        IrAggKind::Array { elem, elem_size, len } => Some(ArrayLikeInfo {
+            elem: *elem,
+            elem_size: *elem_size,
+            kind: ArrayLikeKind::Fixed(*len),
+        }),
+        IrAggKind::Bounded { elem, elem_size, cap, len_size } => Some(ArrayLikeInfo {
+            elem: *elem,
+            elem_size: *elem_size,
+            kind: ArrayLikeKind::Bounded { cap: *cap, len_size: *len_size },
+        }),
+        IrAggKind::Slice { elem, elem_size, .. } => Some(ArrayLikeInfo {
+            elem: *elem,
+            elem_size: *elem_size,
+            kind: ArrayLikeKind::Slice,
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +166,7 @@ pub enum IrPlace {
     Local(u32, IrType),
     Field { base: Box<IrPlace>, offset: u64, ty: IrType },
     TupleIndex { base: Box<IrPlace>, index: u32, offset: u64, ty: IrType },
+    Index { base: Box<IrPlace>, index: Box<IrExpr>, elem_size: u64, checked: bool, ty: IrType },
 }
 
 impl IrPlace {
@@ -123,6 +175,7 @@ impl IrPlace {
             IrPlace::Local(_, t) => *t,
             IrPlace::Field { ty, .. } => *ty,
             IrPlace::TupleIndex { ty, .. } => *ty,
+            IrPlace::Index { ty, .. } => *ty,
         }
     }
 }
@@ -193,6 +246,13 @@ pub enum IrStmt {
     Return { expr: Option<IrExpr>, span: Span },
     While { cond: IrExpr, body: IrBlock, span: Span },
     ForRange { local: u32, start: IrExpr, end: IrExpr, inclusive: bool, body: IrBlock, span: Span },
+    ForEach {
+        local: Option<u32>,
+        index_local: Option<u32>,
+        iter: IrExpr,
+        body: IrBlock,
+        span: Span,
+    },
     Loop { body: IrBlock, span: Span },
     AssignPlace { place: IrPlace, op: AssignOp, rhs: IrExpr, span: Span },
     Break { span: Span },
@@ -208,6 +268,7 @@ impl IrStmt {
             | IrStmt::Return { span, .. }
             | IrStmt::While { span, .. }
             | IrStmt::ForRange { span, .. }
+            | IrStmt::ForEach { span, .. }
             | IrStmt::Loop { span, .. }
             | IrStmt::AssignPlace { span, .. }
             | IrStmt::Break { span }
@@ -255,6 +316,19 @@ pub enum IrExprKind {
     PlaceRead(IrPlace),
     Field { base: Box<IrExpr>, offset: u64 },
     Match { scrut: Box<IrExpr>, arms: Vec<IrArm> },
+    ArrayLit { agg: u32, elems: Vec<IrExpr> },
+    ArrayRepeat { agg: u32, value: Box<IrExpr>, count: u64 },
+    Len { base: Box<IrExpr> },
+    Index { base: Box<IrExpr>, index: Box<IrExpr>, checked: bool },
+    SliceExpr {
+        base: Box<IrExpr>,
+        lo: Option<Box<IrExpr>>,
+        hi: Option<Box<IrExpr>>,
+        inclusive: bool,
+    },
+    /// Implicit array/bounded/slice coercion into a slice type.
+    SliceFrom { base: Box<IrExpr> },
+    Sizeof(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +432,15 @@ fn dump_stmt(s: &IrStmt, depth: usize, out: &mut String) {
             ind(depth, out);
             out.push_str("}\n");
         }
+        IrStmt::ForEach { local, index_local, iter, body, .. } => {
+            out.push_str("foreach");
+            if let Some(l) = local { out.push_str(&format!(" l{}", l)); }
+            if let Some(l) = index_local { out.push_str(&format!(" idx l{}", l)); }
+            out.push_str(&format!(" in {} {{\n", dump_expr_inline(iter)));
+            dump_block(body, depth + 1, out);
+            ind(depth, out);
+            out.push_str("}\n");
+        }
         IrStmt::Loop { body, .. } => {
             out.push_str("loop {\n");
             dump_block(body, depth + 1, out);
@@ -432,6 +515,31 @@ fn dump_expr_inline(e: &IrExpr) -> String {
         IrExprKind::PlaceRead(p) => format!("place({:?})", p),
         IrExprKind::Field { base, offset } => format!("field@{} {}", offset, dump_expr_inline(base)),
         IrExprKind::Match { scrut, arms } => format!("match {} [{} arms]", dump_expr_inline(scrut), arms.len()),
+        IrExprKind::ArrayLit { agg, elems } => format!(
+            "array#{}[{}]",
+            agg,
+            elems.iter().map(dump_expr_inline).collect::<Vec<_>>().join(", ")
+        ),
+        IrExprKind::ArrayRepeat { agg, value, count } => {
+            format!("array#{}[{}; {}]", agg, dump_expr_inline(value), count)
+        }
+        IrExprKind::Len { base } => format!("len({})", dump_expr_inline(base)),
+        IrExprKind::Index { base, index, checked } => format!(
+            "index{}[{}][{}]",
+            if *checked { "" } else { "_nocheck" },
+            dump_expr_inline(base),
+            dump_expr_inline(index)
+        ),
+        IrExprKind::SliceExpr { base, lo, hi, inclusive } => format!(
+            "slice{}{}[{}]{}[{}]",
+            if *inclusive { "=" } else { "" },
+            lo.as_ref().map(|e| dump_expr_inline(e)).unwrap_or_default(),
+            dump_expr_inline(base),
+            hi.as_ref().map(|e| dump_expr_inline(e)).unwrap_or_default(),
+            if *inclusive { "=" } else { "" }
+        ),
+        IrExprKind::SliceFrom { base } => format!("slicefrom({})", dump_expr_inline(base)),
+        IrExprKind::Sizeof(n) => format!("sizeof={}", n),
     }
 }
 
@@ -468,8 +576,10 @@ struct Lower<'a> {
     building: HashSet<AggKey>,
     failed: bool,
     current_fn_node: u32,
+    current_ret_ty: Option<Ty>,
     added_locals: HashSet<u32>,
     next_synthetic_local: u32,
+    bce_loops: Vec<BceLoop>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -477,6 +587,24 @@ enum AggKey {
     Struct(u32),
     Tuple(Vec<IrType>),
     Enum(u32, bool),
+    Array(IrType, u64),
+    Bounded(IrType, u64),
+    Slice(IrType, bool),
+}
+
+#[derive(Clone, Debug)]
+struct BceLoop {
+    local: u32,
+    start_const: Option<u64>,
+    end: BceEnd,
+    inclusive: bool,
+}
+
+#[derive(Clone, Debug)]
+enum BceEnd {
+    Const(u64),
+    LenOfLocal(u32),
+    Unknown,
 }
 
 pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
@@ -490,8 +618,10 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         building: HashSet::new(),
         failed: false,
         current_fn_node: u32::MAX,
+        current_ret_ty: None,
         added_locals: HashSet::new(),
         next_synthetic_local: checked.locals.len() as u32,
+        bce_loops: Vec::new(),
     };
     l.check_value_cycles();
     if !l.diags.is_empty() {
@@ -557,7 +687,7 @@ impl<'a> Lower<'a> {
                 }
             }
             Ty::Array { elem, .. } => self.type_edges(elem, out),
-            Ty::ArraySeq { elem, kind: levy_sema::types::SeqKindTy::Bounded(_) } => {
+            Ty::ArraySeq { elem, kind: levy_sema::types::SeqKindTy::Bounded(Some(_)) } => {
                 self.type_edges(elem, out)
             }
             Ty::Optional(inner) => self.type_edges(inner, out),
@@ -727,7 +857,8 @@ impl<'a> Lower<'a> {
         let name = self.checked.ty_string(ty);
         let ms = match ty.strip_refined() {
             Ty::Struct(_) | Ty::Enum { .. } | Ty::Tuple(_) => "M6",
-            Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. } => "M7",
+            Ty::ArraySeq { .. } => "M8",
+            Ty::Array { .. } | Ty::Slice { .. } => "M7",
             Ty::Optional(_) | Ty::ErrorUnion(..) => "M9",
             Ty::Ref { .. } => "M8",
             _ => "M6",
@@ -748,6 +879,24 @@ impl<'a> Lower<'a> {
                     tys.push(self.ir_type(e, span)?);
                 }
                 self.intern_tuple(tys, span)
+            }
+            Ty::Array { elem, len } => {
+                let et = self.ir_type(elem, span)?;
+                self.intern_array(et, *len, span)
+            }
+            Ty::ArraySeq { elem, kind } => match kind {
+                levy_sema::types::SeqKindTy::Bounded(Some(cap)) => {
+                    let et = self.ir_type(elem, span)?;
+                    self.intern_bounded(et, *cap, span)
+                }
+                _ => {
+                    self.unsupported_type(ty.strip_refined(), span);
+                    None
+                }
+            },
+            Ty::Slice { is_const, inner } => {
+                let et = self.ir_type(inner, span)?;
+                self.intern_slice(et, *is_const, span)
             }
             Ty::Error => None,
             other => {
@@ -957,12 +1106,87 @@ impl<'a> Lower<'a> {
         Some(IrType::Agg(idx))
     }
 
+    fn intern_array(&mut self, elem: IrType, len: u64, span: Span) -> Option<IrType> {
+        let key = AggKey::Array(elem, len);
+        if let Some(&id) = self.agg_keys.get(&key) {
+            return Some(IrType::Agg(id));
+        }
+        let _ = span;
+        let (elem_size, _) = self.ir_size_align(elem);
+        let idx = self.aggregates.len() as u32;
+        let c_name = self.unique_c_name(&format!("Arr_{}_{}", idx, len), idx);
+        let size = elem_size.saturating_mul(len).max(1);
+        self.aggregates.push(IrAgg {
+            c_name,
+            size,
+            align: 1,
+            kind: IrAggKind::Array { elem, elem_size, len },
+        });
+        self.agg_keys.insert(key, idx);
+        Some(IrType::Agg(idx))
+    }
+
+    fn intern_bounded(&mut self, elem: IrType, cap: u64, span: Span) -> Option<IrType> {
+        let key = AggKey::Bounded(elem, cap);
+        if let Some(&id) = self.agg_keys.get(&key) {
+            return Some(IrType::Agg(id));
+        }
+        let _ = span;
+        let (elem_size, _) = self.ir_size_align(elem);
+        let len_size: u64 = if cap <= u8::MAX as u64 {
+            1
+        } else if cap <= u16::MAX as u64 {
+            2
+        } else if cap <= u32::MAX as u64 {
+            4
+        } else {
+            8
+        };
+        let idx = self.aggregates.len() as u32;
+        let c_name = self.unique_c_name(&format!("Bnd_{}_{}", idx, cap), idx);
+        let size = len_size.saturating_add(elem_size.saturating_mul(cap)).max(1);
+        self.aggregates.push(IrAgg {
+            c_name,
+            size,
+            align: 1,
+            kind: IrAggKind::Bounded { elem, elem_size, cap, len_size },
+        });
+        self.agg_keys.insert(key, idx);
+        Some(IrType::Agg(idx))
+    }
+
+    fn intern_slice(&mut self, elem: IrType, is_const: bool, span: Span) -> Option<IrType> {
+        let key = AggKey::Slice(elem, is_const);
+        if let Some(&id) = self.agg_keys.get(&key) {
+            return Some(IrType::Agg(id));
+        }
+        let _ = span;
+        let (elem_size, _) = self.ir_size_align(elem);
+        let idx = self.aggregates.len() as u32;
+        let c_name = self.unique_c_name(&format!("Slice_{}", idx), idx);
+        self.aggregates.push(IrAgg {
+            c_name,
+            size: 16,
+            align: 8,
+            kind: IrAggKind::Slice { elem, elem_size, is_const },
+        });
+        self.agg_keys.insert(key, idx);
+        Some(IrType::Agg(idx))
+    }
+
+    fn array_like(&self, t: IrType) -> Option<ArrayLikeInfo> {
+        array_like_info(&self.aggregates, t)
+    }
+
     fn agg_fields(&self, t: IrType) -> Option<&[IrField]> {
         match t {
             IrType::Agg(i) => match &self.aggregates.get(i as usize)?.kind {
                 IrAggKind::Struct { fields, .. } => Some(fields),
                 IrAggKind::Tuple { fields } => Some(fields),
-                IrAggKind::Enum { .. } => None,
+                IrAggKind::Enum { .. }
+                | IrAggKind::Array { .. }
+                | IrAggKind::Bounded { .. }
+                | IrAggKind::Slice { .. } => None,
             },
             _ => None,
         }
@@ -1018,7 +1242,34 @@ impl<'a> Lower<'a> {
             self.ensure_local_with_ty(p.local.0, t, &name, decl_span, true, fn_node.0);
             params.push(IrParam { local: p.local.0, ty: t });
         }
-        let body = info.body.map(|b| self.lower_block(module, b));
+        self.current_ret_ty = Some(info.ret.clone());
+        let body = info.body.map(|b| {
+            let mut blk = self.lower_block(module, b);
+            if let Some(tail_node) = self
+                .checked
+                .loaded
+                .modules[module]
+                .ast
+                .block(b)
+                .and_then(|bl| bl.tail)
+            {
+                if let Some(t) = blk.tail.take() {
+                    let tail_ty = self.checked.node_ty(module, tail_node).clone();
+                    let c = self
+                        .coerce_to(module, *t, &tail_ty, &info.ret, info.span)
+                        .unwrap_or_else(|| IrExpr {
+                            kind: IrExprKind::Error,
+                            ty: self
+                                .ir_type(&info.ret, info.span)
+                                .unwrap_or(IrType::Unit),
+                            span: info.span,
+                        });
+                    blk.tail = Some(Box::new(c));
+                }
+            }
+            blk
+        });
+        self.current_ret_ty = None;
         if self.failed {
             return None;
         }
@@ -1036,6 +1287,141 @@ impl<'a> Lower<'a> {
             is_entry,
             fn_node: fn_node.0,
         })
+    }
+
+    fn coerce_to(
+        &mut self,
+        module: usize,
+        e: IrExpr,
+        from: &Ty,
+        to: &Ty,
+        span: Span,
+    ) -> Option<IrExpr> {
+        let from_s = from.strip_refined();
+        let to_s = to.strip_refined();
+        if from_s.is_error() || to_s.is_error() || from_s == to_s {
+            return Some(e);
+        }
+        if matches!(from_s, Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. })
+            && matches!(to_s, Ty::Slice { .. })
+        {
+            let target_ty = self.ir_type(to, span)?;
+            if e.ty == target_ty {
+                return Some(e);
+            }
+            return Some(IrExpr {
+                kind: IrExprKind::SliceFrom { base: Box::new(e) },
+                ty: target_ty,
+                span,
+            });
+        }
+        Some(e)
+    }
+
+    fn lower_expr_as(
+        &mut self,
+        module: usize,
+        node: levy_ast::NodeId,
+        expected: &Ty,
+    ) -> Option<IrExpr> {
+        let actual = self.checked.node_ty(module, node).clone();
+        let span = self.checked.loaded.modules[module].ast.span(node);
+        let e = self.lower_expr(module, node)?;
+        self.coerce_to(module, e, &actual, expected, span)
+    }
+
+    fn const_int(&self, module: usize, node: levy_ast::NodeId) -> Option<i64> {
+        let ast = &self.checked.loaded.modules[module].ast;
+        match ast.kind(node) {
+            levy_ast::NodeKind::Expr(levy_ast::ExprKind::IntLit { value, .. }) => {
+                if *value <= i64::MAX as u64 { Some(*value as i64) } else { None }
+            }
+            levy_ast::NodeKind::Expr(levy_ast::ExprKind::CharLit(v)) => Some(*v as i64),
+            levy_ast::NodeKind::Expr(levy_ast::ExprKind::Unary { op, expr }) => match op {
+                levy_ast::UnaryOp::Neg => Some(-self.const_int(module, *expr)?),
+                levy_ast::UnaryOp::BitNot => Some(!self.const_int(module, *expr)?),
+                _ => None,
+            },
+            levy_ast::NodeKind::Expr(levy_ast::ExprKind::Binary { op, lhs, rhs, .. }) => {
+                let a = self.const_int(module, *lhs)?;
+                let b = self.const_int(module, *rhs)?;
+                Some(match op {
+                    levy_ast::BinOp::Add => a.checked_add(b)?,
+                    levy_ast::BinOp::Sub => a.checked_sub(b)?,
+                    levy_ast::BinOp::Mul => a.checked_mul(b)?,
+                    levy_ast::BinOp::Div => {
+                        if b == 0 { return None; }
+                        a.checked_div(b)?
+                    }
+                    levy_ast::BinOp::Rem => {
+                        if b == 0 { return None; }
+                        a.checked_rem(b)?
+                    }
+                    levy_ast::BinOp::Shl => a.checked_shl(b as u32)?,
+                    levy_ast::BinOp::Shr => a.checked_shr(b as u32)?,
+                    levy_ast::BinOp::BitAnd => a & b,
+                    levy_ast::BinOp::BitOr => a | b,
+                    levy_ast::BinOp::BitXor => a ^ b,
+                    _ => return None,
+                })
+            }
+            levy_ast::NodeKind::Expr(levy_ast::ExprKind::Path { .. }) => {
+                if let Resolution::Def(def) = self.checked.resolution(module, node) {
+                    if let DefKind::Global(g) = self.checked.def(def).kind.clone() {
+                        if g.kind == levy_ast::BindingKind::Const {
+                            if let Some(init) = g.init {
+                                return self.const_int(self.checked.def(def).module, init);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn bce_safe_index(&self, module: usize, base_node: levy_ast::NodeId, index_node: levy_ast::NodeId) -> bool {
+        let ast = &self.checked.loaded.modules[module].ast;
+        let idx_local = match ast.expr(index_node) {
+            levy_ast::ExprKind::Path { qual, .. } if qual.len() == 1 => match self.checked.resolution(module, index_node) {
+                Resolution::Local(l) => l.0,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(loopc) = self.bce_loops.last() else { return false };
+        if loopc.local != idx_local || loopc.inclusive {
+            return false;
+        }
+        let Some(_) = loopc.start_const else { return false };
+        let base_ty = self.checked.node_ty(module, base_node).clone();
+        match &loopc.end {
+            BceEnd::Const(n) => {
+                if let Ty::Array { len, .. } = base_ty.strip_refined() {
+                    *n <= *len
+                } else {
+                    false
+                }
+            }
+            BceEnd::LenOfLocal(end_local) => {
+                let base_local = match ast.expr(base_node) {
+                    levy_ast::ExprKind::Path { qual, .. } if qual.len() == 1 => match self.checked.resolution(module, base_node) {
+                        Resolution::Local(l) => l,
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                if base_local.0 != *end_local {
+                    return false;
+                }
+                // The bound expression is evaluated once; require the base
+                // binding itself not be reassigned inside the loop.
+                let info = self.checked.local(base_local);
+                !info.mutable && matches!(base_ty.strip_refined(), Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. })
+            }
+            BceEnd::Unknown => false,
+        }
     }
 
     fn lower_block(&mut self, module: usize, block: levy_ast::NodeId) -> IrBlock {
@@ -1154,7 +1540,7 @@ impl<'a> Lower<'a> {
                     let lfn = self.checked.local(local).fn_node.map(|n| n.0).unwrap_or(self.current_fn_node);
                     self.ensure_local_with_ty(local.0, ity, &lname, ldecl, false, lfn);
                     let init_ir = match init {
-                        Some(e) => match self.lower_expr(module, e) {
+                        Some(e) => match self.lower_expr_as(module, e, &lty) {
                             Some(x) => Some(x),
                             None => return,
                         },
@@ -1192,13 +1578,15 @@ impl<'a> Lower<'a> {
                 let lhs_ast = self.checked.loaded.modules[module].ast.expr(lhs).clone();
                 if matches!(lhs_ast, levy_ast::ExprKind::Path { .. }) {
                     if let Resolution::Local(local) = self.checked.resolution(module, lhs) {
-                        let Some(r) = self.lower_expr(module, rhs) else { return };
+                        let lty = self.checked.local(local).ty.clone();
+                        let Some(r) = self.lower_expr_as(module, rhs, &lty) else { return };
                         out.push(IrStmt::Assign { local: local.0, op, rhs: r, span });
                         return;
                     }
                 }
+                let lhs_ty = self.checked.node_ty(module, lhs).clone();
                 let Some(place) = self.lower_place(module, lhs) else { return };
-                let Some(r) = self.lower_expr(module, rhs) else { return };
+                let Some(r) = self.lower_expr_as(module, rhs, &lhs_ty) else { return };
                 out.push(IrStmt::AssignPlace { place, op, rhs: r, span });
             }
             levy_ast::StmtKind::Expr { expr, .. } => {
@@ -1313,10 +1701,17 @@ impl<'a> Lower<'a> {
         match ek {
             levy_ast::ExprKind::Return(e) => {
                 let x = match e {
-                    Some(v) => match self.lower_expr(module, v) {
-                        Some(x) => Some(x),
-                        None => return,
-                    },
+                    Some(v) => {
+                        let x = if let Some(ret) = self.current_ret_ty.clone() {
+                            self.lower_expr_as(module, v, &ret)
+                        } else {
+                            self.lower_expr(module, v)
+                        };
+                        match x {
+                            Some(x) => Some(x),
+                            None => return,
+                        }
+                    }
                     None => None,
                 };
                 out.push(IrStmt::Return { expr: x, span });
@@ -1341,11 +1736,22 @@ impl<'a> Lower<'a> {
             levy_ast::ExprKind::For { binding, iter, range_end, body, .. } => {
                 if let Some((end, inclusive)) = range_end {
                     let local_id = self.find_local_by_span(module, &binding.first.text, binding.first.span);
-                    let Some(lid) = local_id else {
-                        self.not_impl("M5", "for-range loop binding", span);
-                        return;
+                    let lid = match local_id {
+                        Some(l) => l,
+                        None if binding.first_wildcard => {
+                            let lo_ty = self.checked.node_ty(module, iter).clone();
+                            let ity = self.ir_type(&lo_ty, binding.first.span).unwrap_or(IrType::I64);
+                            let id = self.new_synthetic_local(ity, "_loop", binding.first.span);
+                            levy_sema::types::LocalId(id)
+                        }
+                        None => {
+                            self.not_impl("M5", "for-range loop binding", span);
+                            return;
+                        }
                     };
-                    self.ensure_local(lid.0, span);
+                    if self.checked.locals.get(lid.0 as usize).is_some() {
+                        self.ensure_local(lid.0, span);
+                    }
                     let start = match self.lower_expr(module, iter) {
                         Some(x) => x,
                         None => return,
@@ -1354,7 +1760,29 @@ impl<'a> Lower<'a> {
                         Some(x) => x,
                         None => return,
                     };
+                    let start_const = self.const_int(module, iter).and_then(|v| if v >= 0 { Some(v as u64) } else { None });
+                    let end_bce = if let Some(v) = self.const_int(module, end) {
+                        if v >= 0 { BceEnd::Const(v as u64) } else { BceEnd::Unknown }
+                    } else {
+                        let ast = &self.checked.loaded.modules[module].ast;
+                        if let levy_ast::ExprKind::Field { base, name } = ast.expr(end) {
+                            if name.text == "len" {
+                                let base_ty = self.checked.node_ty(module, *base).clone();
+                                if let Ty::Array { len, .. } = base_ty.strip_refined() {
+                                    BceEnd::Const(*len)
+                                } else if let levy_ast::ExprKind::Path { qual, .. } = ast.expr(*base) {
+                                    if qual.len() == 1 {
+                                        if let Resolution::Local(l) = self.checked.resolution(module, *base) {
+                                            BceEnd::LenOfLocal(l.0)
+                                        } else { BceEnd::Unknown }
+                                    } else { BceEnd::Unknown }
+                                } else { BceEnd::Unknown }
+                            } else { BceEnd::Unknown }
+                        } else { BceEnd::Unknown }
+                    };
+                    self.bce_loops.push(BceLoop { local: lid.0, start_const, end: end_bce, inclusive });
                     let b = self.lower_block(module, body);
+                    self.bce_loops.pop();
                     out.push(IrStmt::ForRange {
                         local: lid.0,
                         start,
@@ -1364,7 +1792,31 @@ impl<'a> Lower<'a> {
                         span,
                     });
                 } else {
-                    self.not_impl("M7", "iteration over arrays/slices in `for`", span);
+                    let iter_ir = match self.lower_expr(module, iter) {
+                        Some(x) => x,
+                        None => return,
+                    };
+                    let local = if binding.first_wildcard {
+                        None
+                    } else {
+                        match self.find_local_by_span(module, &binding.first.text, binding.first.span) {
+                            Some(l) => { self.ensure_local(l.0, span); Some(l.0) }
+                            None => {
+                                self.not_impl("M7", "for-each loop binding", binding.first.span);
+                                return;
+                            }
+                        }
+                    };
+                    let index_local = if let Some(second) = &binding.second {
+                        if binding.second_wildcard { None } else {
+                            match self.find_local_by_span(module, &second.text, second.span) {
+                                Some(l) => { self.ensure_local(l.0, span); Some(l.0) }
+                                None => None,
+                            }
+                        }
+                    } else { None };
+                    let b = self.lower_block(module, body);
+                    out.push(IrStmt::ForEach { local, index_local, iter: iter_ir, body: b, span });
                 }
             }
             levy_ast::ExprKind::Block(bnode) => {
@@ -1427,8 +1879,25 @@ impl<'a> Lower<'a> {
                 };
                 Some(IrPlace::TupleIndex { base: Box::new(bp), index, offset, ty: fity })
             }
+            levy_ast::ExprKind::Index { base, index } => {
+                let bp = self.lower_place(module, base)?;
+                let bty = self.checked.node_ty(module, base).clone();
+                let b_ir = self.ir_type(&bty, span)?;
+                let info = self.array_like(b_ir)?;
+                let idx = self.lower_expr(module, index)?;
+                let fty = self.checked.node_ty(module, node).clone();
+                let ity = self.ir_type(&fty, span)?;
+                let checked = !self.bce_safe_index(module, base, index);
+                Some(IrPlace::Index {
+                    base: Box::new(bp),
+                    index: Box::new(idx),
+                    elem_size: info.elem_size,
+                    checked,
+                    ty: ity,
+                })
+            }
             _ => {
-                self.not_impl("M6", "assignment to this place", span);
+                self.not_impl("M7", "assignment to this place", span);
                 None
             }
         }
@@ -1498,8 +1967,25 @@ impl<'a> Lower<'a> {
                     self.not_impl("M9", "`??` coalescing", span);
                     return None;
                 }
-                let l = self.lower_expr(module, lhs)?;
-                let r = self.lower_expr(module, rhs)?;
+                let lty = self.checked.node_ty(module, lhs).clone();
+                let rty = self.checked.node_ty(module, rhs).clone();
+                let mut l = self.lower_expr(module, lhs)?;
+                let mut r = self.lower_expr(module, rhs)?;
+                if op == levy_ast::BinOp::Eq || op == levy_ast::BinOp::Ne {
+                    let ls = lty.strip_refined();
+                    let rs = rty.strip_refined();
+                    if ls != rs {
+                        if matches!(ls, Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. })
+                            && matches!(rs, Ty::Slice { .. })
+                        {
+                            l = self.coerce_to(module, l, &lty, &rty, span)?;
+                        } else if matches!(rs, Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. })
+                            && matches!(ls, Ty::Slice { .. })
+                        {
+                            r = self.coerce_to(module, r, &rty, &lty, span)?;
+                        }
+                    }
+                }
                 IrExprKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }
             }
             levy_ast::ExprKind::Cast { expr, ty: target, kind } => {
@@ -1517,6 +2003,21 @@ impl<'a> Lower<'a> {
             levy_ast::ExprKind::Call { callee, args } => {
                 let res = self.checked.resolution(module, callee);
                 let callee_ast = self.checked.loaded.modules[module].ast.expr(callee).clone();
+                if let levy_ast::ExprKind::Field { base, name } = &callee_ast {
+                    let bty = self.checked.node_ty(module, *base).clone();
+                    if matches!(bty.strip_refined(), Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. }) {
+                        if name.text == "len" {
+                            let b = self.lower_expr(module, *base)?;
+                            return Some(IrExpr {
+                                kind: IrExprKind::Len { base: Box::new(b) },
+                                ty,
+                                span,
+                            });
+                        }
+                        self.not_impl("M8", &format!("array method `.{}()`", name.text), span);
+                        return None;
+                    }
+                }
                 if let levy_ast::ExprKind::TypeApply { base, args: targs } = &callee_ast {
                     let ast = &self.checked.loaded.modules[module].ast;
                     if let levy_ast::ExprKind::Path { qual, .. } = ast.expr(*base) {
@@ -1542,7 +2043,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 match res {
-                    Resolution::EnumVariant { .. } => {
+                    Resolution::EnumVariant { def, variant } => {
                         let agg = match ty {
                             IrType::Agg(i) => i,
                             _ => {
@@ -1550,23 +2051,34 @@ impl<'a> Lower<'a> {
                                 return None;
                             }
                         };
-                        let variant = match res {
-                            Resolution::EnumVariant { variant, .. } => variant,
-                            _ => 0,
+                        let payload_tys: Vec<Ty> = match self.checked.def(def).kind.clone() {
+                            DefKind::Enum(info) => match info.variants.get(variant as usize).map(|v| &v.kind) {
+                                Some(levy_sema::types::VariantKindInfo::Tuple(ts)) => ts.clone(),
+                                _ => Vec::new(),
+                            },
+                            _ => Vec::new(),
                         };
                         let mut iargs = Vec::new();
-                        for a in args {
-                            iargs.push(self.lower_expr(module, a)?);
+                        for (i, a) in args.iter().enumerate() {
+                            if let Some(pt) = payload_tys.get(i) {
+                                iargs.push(self.lower_expr_as(module, *a, pt)?);
+                            } else {
+                                iargs.push(self.lower_expr(module, *a)?);
+                            }
                         }
                         IrExprKind::EnumLit { agg, variant, fields: iargs }
                     }
                     Resolution::Def(def) => {
                         let d = self.checked.def(def);
                         match d.kind.clone() {
-                            DefKind::Fn(_) => {
+                            DefKind::Fn(fn_info) => {
                                 let mut iargs = Vec::new();
-                                for a in args {
-                                    iargs.push(self.lower_expr(module, a)?);
+                                for (i, a) in args.iter().enumerate() {
+                                    if let Some(p) = fn_info.params.get(i) {
+                                        iargs.push(self.lower_expr_as(module, *a, &p.ty)?);
+                                    } else {
+                                        iargs.push(self.lower_expr(module, *a)?);
+                                    }
                                 }
                                 IrExprKind::Call { def_id: def.0, args: iargs }
                             }
@@ -1579,8 +2091,19 @@ impl<'a> Lower<'a> {
                     Resolution::Builtin(b) => match b {
                         BuiltinKind::Print
                         | BuiltinKind::Println
-                        | BuiltinKind::Eprintln
-                        | BuiltinKind::Str
+                        | BuiltinKind::Eprintln => {
+                            let mut iargs = Vec::new();
+                            let u8_slice = Ty::Slice { is_const: true, inner: Box::new(Ty::Int(levy_sema::types::IntTy::U8)) };
+                            for (i, a) in args.iter().enumerate() {
+                                if i == 0 {
+                                    iargs.push(self.lower_expr_as(module, *a, &u8_slice)?);
+                                } else {
+                                    iargs.push(self.lower_expr(module, *a)?);
+                                }
+                            }
+                            IrExprKind::Builtin { kind: b, args: iargs }
+                        }
+                        BuiltinKind::Str
                         | BuiltinKind::Abort
                         | BuiltinKind::Exit => {
                             let mut iargs = Vec::new();
@@ -1615,14 +2138,24 @@ impl<'a> Lower<'a> {
                     };
                     IrExprKind::EnumLit { agg, variant, fields: Vec::new() }
                 } else {
-                    let b = self.lower_expr(module, base)?;
                     let bty = self.checked.node_ty(module, base).clone();
-                    let agg_ty = self.ir_type(&bty, span)?;
-                    let Some(offset) = self.field_offset(agg_ty, &name.text, span) else {
-                        self.not_impl("M6", "field access in generated code", span);
-                        return None;
-                    };
-                    IrExprKind::Field { base: Box::new(b), offset }
+                    if name.text == "len"
+                        && matches!(
+                            bty.strip_refined(),
+                            Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. }
+                        )
+                    {
+                        let b = self.lower_expr(module, base)?;
+                        IrExprKind::Len { base: Box::new(b) }
+                    } else {
+                        let b = self.lower_expr(module, base)?;
+                        let agg_ty = self.ir_type(&bty, span)?;
+                        let Some(offset) = self.field_offset(agg_ty, &name.text, span) else {
+                            self.not_impl("M6", "field access in generated code", span);
+                            return None;
+                        };
+                        IrExprKind::Field { base: Box::new(b), offset }
+                    }
                 }
             }
             levy_ast::ExprKind::TupleIndex { base, index } => {
@@ -1635,13 +2168,23 @@ impl<'a> Lower<'a> {
                 };
                 IrExprKind::Field { base: Box::new(b), offset }
             }
-            levy_ast::ExprKind::Index { .. } => {
-                self.not_impl("M7", "array/slice indexing in generated code", span);
-                return None;
+            levy_ast::ExprKind::Index { base, index } => {
+                let b = self.lower_expr(module, base)?;
+                let idx = self.lower_expr(module, index)?;
+                let checked = !self.bce_safe_index(module, base, index);
+                IrExprKind::Index { base: Box::new(b), index: Box::new(idx), checked }
             }
-            levy_ast::ExprKind::Slice { .. } => {
-                self.not_impl("M7", "slicing in generated code", span);
-                return None;
+            levy_ast::ExprKind::Slice { base, lo, hi, inclusive } => {
+                let b = self.lower_expr(module, base)?;
+                let lo = match lo {
+                    Some(n) => Some(Box::new(self.lower_expr(module, n)?)),
+                    None => None,
+                };
+                let hi = match hi {
+                    Some(n) => Some(Box::new(self.lower_expr(module, n)?)),
+                    None => None,
+                };
+                IrExprKind::SliceExpr { base: Box::new(b), lo, hi, inclusive }
             }
             levy_ast::ExprKind::Try(_) => {
                 self.not_impl("M9", "`?` propagation in generated code", span);
@@ -1733,8 +2276,16 @@ impl<'a> Lower<'a> {
                     IrExprKind::Zero
                 } else {
                     let mut fs = Vec::new();
-                    for e in elems {
-                        fs.push(self.lower_expr(module, e)?);
+                    let elem_tys = match node_ty.strip_refined() {
+                        Ty::Tuple(ts) => ts.clone(),
+                        _ => Vec::new(),
+                    };
+                    for (i, &e) in elems.iter().enumerate() {
+                        if let Some(et) = elem_tys.get(i) {
+                            fs.push(self.lower_expr_as(module, e, et)?);
+                        } else {
+                            fs.push(self.lower_expr(module, e)?);
+                        }
                     }
                     let agg = match ty {
                         IrType::Agg(i) => i,
@@ -1746,9 +2297,8 @@ impl<'a> Lower<'a> {
                     IrExprKind::AggregateLit { agg, fields: fs }
                 }
             }
-            levy_ast::ExprKind::ArrayLit(_) => {
-                self.not_impl("M7", "array literals in generated code", span);
-                return None;
+            levy_ast::ExprKind::ArrayLit(elems) => {
+                self.lower_array_lit(module, node, &elems, &node_ty, ty, span)?
             }
             levy_ast::ExprKind::Builtin(b) => {
                 match b {
@@ -1757,9 +2307,21 @@ impl<'a> Lower<'a> {
                         self.not_impl("M8", "`copy(...)`", span);
                         return None;
                     }
-                    levy_ast::Builtin::Sizeof(_) => {
-                        self.not_impl("M7", "`sizeof(...)`", span);
-                        return None;
+                    levy_ast::Builtin::Sizeof(t) => {
+                        let t_sema = self.checked.node_ty(module, t).clone();
+                        let ity = self.ir_type(&t_sema, span)?;
+                        let sz = if let Some(info) = self.array_like(ity) {
+                            match info.kind {
+                                ArrayLikeKind::Fixed(n) => info.elem_size.saturating_mul(n),
+                                ArrayLikeKind::Bounded { cap, len_size } => {
+                                    len_size.saturating_add(info.elem_size.saturating_mul(cap))
+                                }
+                                ArrayLikeKind::Slice => 16,
+                            }
+                        } else {
+                            self.ir_size_align(ity).0
+                        };
+                        IrExprKind::Sizeof(sz)
                     }
                     levy_ast::Builtin::Spawn { .. } => {
                         self.not_impl("M14", "`spawn`", span);
@@ -2042,6 +2604,65 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn lower_array_lit(
+        &mut self,
+        module: usize,
+        _node: levy_ast::NodeId,
+        elems: &levy_ast::ArrayElems,
+        node_ty: &Ty,
+        ty: IrType,
+        span: Span,
+    ) -> Option<IrExprKind> {
+        if let Ty::Slice { inner, .. } = node_ty.strip_refined() {
+            if let levy_ast::ArrayElems::List(items) = elems {
+                let elem_sema = (**inner).clone();
+                let elem_ir = self.ir_type(&elem_sema, span)?;
+                let arr_ir = self.intern_array(elem_ir, items.len() as u64, span)?;
+                let arr_agg = match arr_ir {
+                    IrType::Agg(i) => i,
+                    _ => return None,
+                };
+                let mut fields = Vec::new();
+                for &it in items {
+                    fields.push(self.lower_expr_as(module, it, &elem_sema)?);
+                }
+                let base = IrExpr {
+                    kind: IrExprKind::ArrayLit { agg: arr_agg, elems: fields },
+                    ty: arr_ir,
+                    span,
+                };
+                return Some(IrExprKind::SliceFrom { base: Box::new(base) });
+            }
+        }
+        let elem_sema = match node_ty.strip_refined() {
+            Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } => (**elem).clone(),
+            Ty::Slice { inner, .. } => (**inner).clone(),
+            Ty::Error => return Some(IrExprKind::Error),
+            _ => return None,
+        };
+        let agg = match ty {
+            IrType::Agg(i) => i,
+            _ => {
+                self.not_impl("M7", "array literal of this shape", span);
+                return None;
+            }
+        };
+        match elems {
+            levy_ast::ArrayElems::List(items) => {
+                let mut vals = Vec::new();
+                for &it in items {
+                    vals.push(self.lower_expr_as(module, it, &elem_sema)?);
+                }
+                Some(IrExprKind::ArrayLit { agg, elems: vals })
+            }
+            levy_ast::ArrayElems::Repeat(value, count) => {
+                let v = self.lower_expr_as(module, *value, &elem_sema)?;
+                let n = self.const_int(module, *count).unwrap_or(0).max(0) as u64;
+                Some(IrExprKind::ArrayRepeat { agg, value: Box::new(v), count: n })
+            }
+        }
+    }
+
     fn lower_struct_lit(
         &mut self,
         module: usize,
@@ -2084,7 +2705,7 @@ impl<'a> Lower<'a> {
                 for f in &info.fields {
                     let field_ir_ty = self.ir_type(&f.ty, f.span)?;
                     if let Some(&vnode) = explicit.get(&f.name) {
-                        vals.push(self.lower_expr(module, vnode)?);
+                        vals.push(self.lower_expr_as(module, vnode, &f.ty)?);
                     } else if let Some(default) = f.default {
                         vals.push(self.lower_expr(module_def, default)?);
                     } else if rest {
@@ -2119,7 +2740,7 @@ impl<'a> Lower<'a> {
                 for f in &fs {
                     let field_ir_ty = self.ir_type(&f.ty, f.span)?;
                     if let Some(&vnode) = explicit.get(&f.name) {
-                        vals.push(self.lower_expr(module, vnode)?);
+                        vals.push(self.lower_expr_as(module, vnode, &f.ty)?);
                     } else if let Some(default) = f.default {
                         vals.push(self.lower_expr(module_def, default)?);
                     } else {
@@ -2154,5 +2775,95 @@ pub fn sanitize(name: &str) -> String {
         "anon".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use levy_diag::SourceMap;
+    use std::path::Path;
+
+    fn lower_source(name: &str, src: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "levy-ir-{}-{}-{}.levy",
+            name,
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t").replace("::", "_")
+        ));
+        std::fs::write(&path, src).unwrap();
+        let mut sm = SourceMap::new();
+        let checked = levy_sema::analyze(Path::new(&path), &mut sm);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !checked.has_errors(),
+            "unexpected sema diagnostics: {:?}",
+            checked.diagnostics
+        );
+        let (ir, diags) = lower(&checked);
+        assert!(diags.is_empty(), "unexpected IR diagnostics: {:?}", diags);
+        dump_ir(&ir)
+    }
+
+    #[test]
+    fn bce_elides_bounds_checks_for_simple_ranges() {
+        let dump = lower_source(
+            "bce_ok",
+            r#"
+fn main() {
+    let a = [1, 2, 3];
+    var total: i32 = 0;
+    for i in 0..a.len {
+        total += a[i];
+    }
+    let sl: [:]const i32 = a;
+    var total2: i32 = 0;
+    for j in 0..sl.len {
+        total2 += sl[j];
+    }
+    let n: i64 = 2;
+    var other: i32 = 0;
+    for k in 0..n {
+        other += a[k];
+    }
+    let done = other;
+}
+"#,
+        );
+        assert_eq!(
+            dump.matches("index_nocheck").count(),
+            2,
+            "simple array/slice loops should elide checks:\n{}",
+            dump
+        );
+        assert_eq!(
+            dump.matches("index[").count(),
+            1,
+            "unknown bound should keep a checked index:\n{}",
+            dump
+        );
+    }
+
+    #[test]
+    fn bce_keeps_check_for_non_simple_bound() {
+        let dump = lower_source(
+            "bce_bad",
+            r#"
+fn main() {
+    let a = [1, 2, 3];
+    for i in 0..a.len + 1 {
+        let x = a[i];
+    }
+    let done = 0;
+}
+"#,
+        );
+        assert_eq!(
+            dump.matches("index_nocheck").count(),
+            0,
+            "non-simple bound must keep bounds check:\n{}",
+            dump
+        );
+        assert_eq!(dump.matches("index[").count(), 1, "{}", dump);
     }
 }

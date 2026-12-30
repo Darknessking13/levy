@@ -190,3 +190,18 @@ defaults where they conflict.
   `tests/diagnostics/not_implemented/expected.diagnostics` (`[i32; 3]`) and
   `tests/run/control_flow/input.levy` (`total: i32`). These are behavior changes
   from a recorded author decision, not test weakening.
+
+## M7 implementation notes (landed)
+
+- Fixed arrays `[T; N]`, bounded arrays `[..N]T`, and slices `[:]T` execute in
+  M7 with packed byte layouts, `memcpy` element/descriptor access, runtime
+  bounds aborts, slice coercions, formatting/equality, and `sizeof`.
+  `[..]T`, `[]T`, `[+]T`, and `[+-]T` remain deferred to M8 (data stacks/root
+  analysis) and reject with honest E1009 M8 diagnostics rather than
+  miscompiling.
+- BCE unit tests cover `for i in 0..a.len { ... a[i] ... }` for fixed arrays
+  and immutable slices (`index_nocheck`, no bounds abort in generated C) and
+  confirm non-simple bounds such as `0..a.len + 1` retain checked indexing.
+- `tests/diagnostics/not_implemented/input.levy` was retargeted from the M7
+  array fixture to an M8 `[..]i32` fixture now that arrays/slices are
+  implemented; this preserves the diagnostic test without weakening it.

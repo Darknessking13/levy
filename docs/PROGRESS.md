@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after M6 aggregate layouts/match lowering (M7–M18 pending).
+Last updated: after M7 fixed arrays, bounded arrays, slices, bounds checks, and loop-index BCE (M8–M18 pending).
 
 ## Baseline (committed M0–M5)
 
@@ -47,8 +47,8 @@ Remaining from author decisions:
 |---|---|---|
 | M0–M5 | Done | Baseline tests pass; casts/root/contract defaults strengthened. |
 | M6 | Done | Aggregate type table in `levy-ir`, packed/tuple/fixed-enum layouts, extern natural layout, defaults/`..`, safe byte access, composite debug printing/equality, match bindings/guards, recursive-value rejection. Tests: `run_aggregates_fixture`, `aggregates_sanitized_with_multiple_c_compilers`, `sema_recursive_value_diagnostic`. |
-| M7 | Not started | Arrays/slices/indexing rejected with E1009 M7; no bounds codegen/BCE. |
-| M8 | Not started | Data stacks/root inference/runtime `[+]` methods not implemented; queue stubs only. |
+| M7 | Done | `[T; N]`, `[..N]T`, and `[:]T` slices are lowered and code-generated as packed byte-layout aggregates (with `SliceU8` fast path for `[:]u8`), with array literals/repeat, slicing/coercion, indexing read/write, `.len`, `for` iteration, `sizeof`, recursive formatting/equality, runtime `levy_bounds_abort`, and simple range-index BCE. `[..]T`/`[]T`/`[+]T`/`[+-]T` remain honest E1009 M8 diagnostics. Tests: `codegen_arrays_ir_snapshot`, `run_arrays_fixture`, `arrays_sanitized_with_multiple_c_compilers`, `run_bounds_abort_fixture`, `run_slice_bounds_abort_fixture`, `bce_omits_bounds_check_in_generated_c`, plus IR `bce_*` unit tests. |
+| M8 | Not started | Data stacks/root inference/runtime `[+]` methods not implemented; `[..]T`/`[]T`/`[+]T`/`[+-]T` values are rejected with E1009 M8; queue stubs only. |
 | M9 | Not started | Optionals/error unions/`?`/`??`/`!`/defer/bail rejected with E1009 M9. |
 | M10 | Not started | Generics/closures/function values rejected with E1009 M10. |
 | M11 | Not started | Contracts/refinements parse; sema rejects with E1009 M11; runtime contract helpers exist; modes recorded. |
@@ -106,14 +106,62 @@ Remaining from author decisions:
   - `str` rejects unsupported field types with normal sema E1004; several
     types are only printable once their milestone lands.
 
+## M7 array/slice architecture (landed)
+
+- `levy-ir` extends `IrAggKind` with `Array`, `Bounded`, and `Slice`
+  layouts and exports `array_like_info`:
+  - `[T; N]` is a packed byte array of `N * sizeof(T)` bytes;
+  - `[..N]T` is a packed length prefix (`u8`/`u16`/`u32`/`u64`, smallest
+    fitting `N`) followed by `N` element slots;
+  - `[:]T` / `[:]const T` use a 16-byte `{ data, len }` layout; `[:]u8` uses
+    the runtime `levy_slice` fast path.
+- Lowering handles array list/repeat literals, fixed/bounded type shapes,
+  array/slice indexing (read and write), slices `lo..hi`, `lo..=hi`, `..`,
+  `.len`, `sizeof`, `for` iteration (by value for fixed elements; optional
+  index binding), and implicit array/bounded/slice-to-slice coercions at
+  let/assignment/return/call/struct-field/enum-variant/tuple/equality sites.
+- Codegen emits safe unaligned `memcpy` accesses for elements and slice
+  descriptors, bounds checks calling `levy_bounds_abort(__FILE__, __LINE__)`,
+  Rust-debug formatting (`[1, 2, 3]`) and recursive equality for arrays,
+  bounded arrays, and slices. `[:]u8` strings keep byte-slice printing.
+- BCE (bounds-check elimination) elides checks for simple non-inclusive range
+  loops whose index is the loop variable and whose bound is a constant or a
+  fixed/slice `.len` of the same immutable binding (`for i in 0..a.len {
+  x += a[i]; }` emits `index_nocheck` and no `levy_bounds_abort` call).
+  Other ranges keep checked indexing.
+- Sema fixes: fixed-element array/slice `for` bindings are by value in M7;
+  `for &x` reports E1009 M8; array repeat counts must be compile-time
+  constants; bounded literals check length/repeat count against capacity;
+  arrays/slices (including non-`u8` slices) are printable recursively; range
+  literal bounds adapt to the opposite bound's integer type (so `0..a.len`
+  works).
+- Known M7 limits (honest diagnostics or deferred milestones):
+  - `[..]T`, `[]T`, `[+]T`, `[+-]T` value shapes and their grow/push/pop
+    methods await M8 data stacks/root inference and report E1009 M8;
+  - references and mutable slice aliasing/root lifetime analysis are M8;
+  - slice literals use a function-block backing temporary (root/escape rules
+    must be enforced by M8 analysis);
+  - variable-mode enums remain E1009 M7 until their layouts land.
+- Test fixture `tests/diagnostics/not_implemented` now targets the still
+  unimplemented M8 `[..]i32` shape (the previous M7 array fixture now succeeds).
+
 ## Commands run (latest)
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --workspace
+cargo run -q -p levyc -- run tests/run/arrays/input.levy
 cargo run -q -p levyc -- run tests/run/aggregates/input.levy
+./target/debug/levyc run tests/run/bounds/input.levy
+./target/debug/levyc run tests/run/slice_bounds/input.levy
 cc -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_check.o
 cc -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_check.o
 ./target/debug/levyc run examples/01_hello.levy
 python3 tools/check_grammar.py
 ```
+
+M7 test result: 45 tests passed, 0 failed (diag 2, ir 2, lexer 7,
+parser 6, parser-spec 2, levyc 26). The arrays fixture compiles and runs under
+both `gcc` and `clang` with
+`-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
+-fno-sanitize-recover=all`.

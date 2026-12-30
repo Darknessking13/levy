@@ -1,0 +1,6 @@
+import std::io;
+
+fn main() {
+    let a = [1, 2, 3];
+    io::println(str(a[3]));
+}

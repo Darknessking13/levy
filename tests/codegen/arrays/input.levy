@@ -1,0 +1,11 @@
+fn main() {
+    let a = [1, 2, 3];
+    var total: i32 = 0;
+    for i in 0..a.len {
+        total += a[i];
+    }
+    let s = a[1..];
+    var b = [0; 2];
+    b[0] = s[0];
+    let done = total + b[0];
+}

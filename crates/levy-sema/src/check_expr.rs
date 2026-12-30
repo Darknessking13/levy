@@ -703,9 +703,26 @@ fn check_array_lit(
         Some(Ty::Slice { inner, .. }) => Some((**inner).clone()),
         _ => None,
     };
+    let bounded_cap = match expected.as_ref().map(|t| t.strip_refined()) {
+        Some(Ty::ArraySeq { kind: SeqKindTy::Bounded(Some(cap)), .. }) => Some(*cap),
+        _ => None,
+    };
     let mut elem_ty = exp_elem;
     match elems {
         ArrayElems::List(items) => {
+            if let Some(cap) = bounded_cap {
+                if items.len() as u64 > cap {
+                    self.err_pub(
+                        "E1001",
+                        format!(
+                            "array literal has {} elements, exceeding bounded capacity {}",
+                            items.len(),
+                            cap
+                        ),
+                        span,
+                    );
+                }
+            }
             for &it in items {
                 let t = self.check_expr(ctx, it, elem_ty.clone());
                 let t = self.finalize_pub(module, it, &t);
@@ -749,7 +766,29 @@ fn check_array_lit(
             let t = self.check_expr(ctx, *value, elem_ty.clone());
             let t = self.finalize_pub(module, *value, &t);
             let _ = self.check_expr(ctx, *count, Some(Ty::Int(IntTy::Usize)));
-            let n = self.eval_const_int_pub(module, *count).unwrap_or(0).max(0) as u64;
+            let n = match self.eval_const_int_pub(module, *count) {
+                Some(v) => v.max(0) as u64,
+                None => {
+                    self.err_pub(
+                        "E1001",
+                        "array repeat count is not a compile-time constant from the decidable fragment",
+                        self.span_of(module, *count),
+                    );
+                    0
+                }
+            };
+            if let Some(cap) = bounded_cap {
+                if n > cap {
+                    self.err_pub(
+                        "E1001",
+                        format!(
+                            "array repeat count {} exceeds bounded capacity {}",
+                            n, cap
+                        ),
+                        span,
+                    );
+                }
+            }
             let ty = match expected.as_ref().map(|t| t.strip_refined()) {
                 Some(Ty::ArraySeq { kind, .. }) => {
                     Ty::ArraySeq { elem: Box::new(t), kind: kind.clone() }
@@ -1815,7 +1854,7 @@ fn check_builtin_call(
                     self.err_pub(
                         "E1004",
                         format!(
-                            "`str` cannot format value of type `{}` (supported: integers, floats, bool, char, strings, structs, enums, tuples)",
+                            "`str` cannot format value of type `{}` (supported: integers, floats, bool, char, strings, arrays, slices, structs, enums, tuples)",
                             self.ty_str(&t)
                         ),
                         self.span_of(module, a),
@@ -1921,7 +1960,10 @@ fn check_builtin_call(
 fn is_printable(&self, t: &Ty) -> bool {
     match t.strip_refined() {
         Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Bool | Ty::Unit | Ty::Never | Ty::Error => true,
-        Ty::Slice { inner, .. } => matches!(inner.as_ref(), Ty::Int(IntTy::U8)),
+        Ty::Slice { inner, .. } => {
+            matches!(inner.as_ref(), Ty::Int(IntTy::U8)) || self.is_printable(inner)
+        }
+        Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } => self.is_printable(elem),
         Ty::Refined(_) => true,
         Ty::Tuple(ts) => ts.iter().all(|x| self.is_printable(x)),
         Ty::Struct(def) => match self.defs.get(def.0 as usize).map(|d| &d.kind) {
@@ -2828,17 +2870,31 @@ fn check_for(
     let module = ctx.module;
     ctx.scopes.push(HashMap::new());
     if let Some((end_node, _incl)) = range_end {
-        let lo = self.check_expr(ctx, iter, None);
-        let lo = self.finalize_pub(module, iter, &lo);
-        let lo_ty = if matches!(lo, Ty::IntLit) {
-            self.adapt_literal(module, iter, &Ty::Int(IntTy::I64));
+        let lo_raw = self.check_expr(ctx, iter, None);
+        let lo_is_lit = self.lit_value(module, iter).is_some();
+        let lo = self.finalize_pub(module, iter, &lo_raw);
+        let hi_raw = self.check_expr(ctx, end_node, None);
+        let hi_is_lit = self.lit_value(module, end_node).is_some();
+        let hi_pre = self.finalize_pub(module, end_node, &hi_raw);
+        let lo_ty = if lo_is_lit {
+            let target = if hi_pre.is_int() {
+                hi_pre.clone()
+            } else {
+                Ty::Int(IntTy::I64)
+            };
+            self.adapt_literal(module, iter, &target);
             let t = self.expr_ty(module, iter);
-            if t.is_error() { Ty::Int(IntTy::I64) } else { t }
+            if t.is_error() { target } else { t }
         } else {
             lo
         };
-        let hi = self.check_expr(ctx, end_node, Some(lo_ty.clone()));
-        let hi = self.finalize_pub(module, end_node, &hi);
+        let hi = if hi_is_lit && lo_ty.is_int() {
+            self.adapt_literal(module, end_node, &lo_ty);
+            let t = self.expr_ty(module, end_node);
+            if t.is_error() { hi_pre } else { t }
+        } else {
+            hi_pre
+        };
         if !lo_ty.is_int() && !lo_ty.is_error() {
             self.err_pub(
                 "E0303",
@@ -2892,14 +2948,12 @@ fn check_for(
             }
         };
         let bty = if binding.by_ref {
-            Ty::Ref { is_const: false, inner: Box::new(elem_ty) }
+            self.not_impl_pub("M8", "`for &x` reference iteration", binding.first.span);
+            elem_ty
         } else {
-            match it.strip_refined() {
-                Ty::ArraySeq { .. } | Ty::Slice { .. } => {
-                    Ty::Ref { is_const: true, inner: Box::new(elem_ty) }
-                }
-                _ => elem_ty,
-            }
+            // M7 supports fixed-element arrays and slices; fixed elements are
+            // bound by value (variable/resizable element references are M8).
+            elem_ty
         };
         if !binding.first_wildcard {
             self.insert_local(

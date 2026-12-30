@@ -1,0 +1,12 @@
+IrProgram
+  fn levy_fn_m0_main [main]() -> Unit ; entry
+    let l0 = array#0[1:i32, 2:i32, 3:i32]
+    let l1 = 0:i32
+    for l2 in 0:i64..len(l0) {
+      l1 Add= index_nocheck[l0][l2]
+    }
+    let l3 = slice1:i64[l0][]
+    let l4 = array#2[0:i32; 2]
+    place Index { base: Local(4, Agg(2)), index: IrExpr { kind: Int(0), ty: I64, span: Span { source: SourceId(1), start: 158, end: 159 } }, elem_size: 4, checked: true, ty: I32 } Eq= index[l3][0:i64]
+    let l5 = (l1 + index[l4][0:i64])
+

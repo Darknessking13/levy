@@ -1149,14 +1149,8 @@ impl Sema {
             (Ty::Slice { is_const: fc, inner: fi }, Ty::Slice { is_const: tc, inner: ti }) => {
                 (!fc || *tc) && fi == ti
             }
-            (Ty::Slice { is_const: fc, inner: fi }, Ty::Slice { is_const: tc, inner: ti }) => {
-                (!fc || *tc) && fi == ti
-            }
-            (Ty::Array { elem, .. }, Ty::Slice { inner, .. }) => elem == inner,
             (Ty::Array { elem, .. }, Ty::Slice { inner, .. }) => elem == inner,
             (Ty::ArraySeq { elem, .. }, Ty::Slice { inner, .. }) => elem == inner,
-            (Ty::Slice { inner, .. }, Ty::Slice { is_const, inner: ti })
-                if inner == ti && *is_const => true,
             (Ty::Optional(inner), Ty::Optional(ti)) => self.can_coerce(inner, ti),
             (_, Ty::Optional(ti)) => self.can_coerce(from, ti),
             (Ty::Enum { def: a, .. }, Ty::Enum { def: b, .. }) => a == b,

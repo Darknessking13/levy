@@ -337,3 +337,156 @@ fn contract_mode_defaults_by_build() {
     assert!(release.status.success());
     assert!(String::from_utf8_lossy(&release.stdout).contains("levy:contracts=requires"));
 }
+
+#[test]
+fn codegen_arrays_ir_snapshot() {
+    let rel = "tests/codegen/arrays";
+    let (stdout, err, ok) = run_emit(rel, "--emit-ir");
+    assert!(ok, "stderr: {}", err);
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.ir")).unwrap();
+    assert_eq!(stdout, expected);
+}
+
+#[test]
+fn run_arrays_fixture() {
+    let rel = "tests/run/arrays";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn arrays_sanitized_with_multiple_c_compilers() {
+    let rel = "tests/run/arrays";
+    let out = levyc()
+        .arg("check")
+        .arg(format!("{}/input.levy", rel))
+        .arg("--emit-c")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let c_path = format!("/tmp/opencode/levy-test-arrays-{}.c", std::process::id());
+    std::fs::write(&c_path, &out.stdout).unwrap();
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    let rt = root().join("runtime");
+    let mut ran = 0usize;
+    let mut last_err = String::new();
+    for cc in ["gcc", "clang"] {
+        let probe = Command::new(cc).arg("--version").output();
+        if probe.is_err() {
+            continue;
+        }
+        let exe = format!(
+            "/tmp/opencode/levy-test-arrays-{}-{}",
+            std::process::id(),
+            cc
+        );
+        let comp = Command::new(cc)
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-I",
+            ])
+            .arg(&rt)
+            .arg(&c_path)
+            .arg(rt.join("levy_rt.c"))
+            .arg(rt.join("levy_contract.c"))
+            .args(["-lm", "-o", &exe])
+            .output()
+            .unwrap();
+        if !comp.status.success() {
+            last_err = format!(
+                "{} rejected generated C:\n{}",
+                cc,
+                String::from_utf8_lossy(&comp.stderr)
+            );
+            continue;
+        }
+        let run = Command::new(&exe).output().unwrap();
+        if !run.status.success() {
+            last_err = format!(
+                "{} sanitized run failed:\n{}",
+                cc,
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let _ = std::fs::remove_file(&exe);
+            continue;
+        }
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected);
+        let _ = std::fs::remove_file(&exe);
+        ran += 1;
+    }
+    let _ = std::fs::remove_file(&c_path);
+    assert!(last_err.is_empty(), "{}", last_err);
+    assert!(
+        ran >= 2,
+        "expected gcc and clang sanitizer builds, only {} compiler(s) available",
+        ran
+    );
+}
+
+#[test]
+fn run_bounds_abort_fixture() {
+    let rel = "tests/run/bounds";
+    let out = run_fixture(rel);
+    assert!(!out.status.success(), "out-of-bounds index should abort");
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stderr")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
+}
+
+#[test]
+fn run_slice_bounds_abort_fixture() {
+    let rel = "tests/run/slice_bounds";
+    let out = run_fixture(rel);
+    assert!(!out.status.success(), "out-of-bounds slice should abort");
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stderr")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
+}
+
+#[test]
+fn bce_omits_bounds_check_in_generated_c() {
+    let path = format!("/tmp/opencode/levy-bce-c-{}.levy", std::process::id());
+    let src_ok = r#"
+fn main() {
+    let a = [1, 2, 3];
+    var total: i32 = 0;
+    for i in 0..a.len {
+        total += a[i];
+    }
+    let done = total;
+}
+"#;
+    std::fs::write(&path, src_ok).unwrap();
+    let out = levyc().arg("check").arg(&path).arg("--emit-c").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let c = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !c.contains("levy_bounds_abort"),
+        "simple BCE loop should not emit a bounds check:\n{}",
+        c
+    );
+    let src_bad = r#"
+fn main() {
+    let a = [1, 2, 3];
+    for i in 0..a.len + 1 {
+        let x = a[i];
+    }
+    let done = 0;
+}
+"#;
+    std::fs::write(&path, src_bad).unwrap();
+    let out = levyc().arg("check").arg(&path).arg("--emit-c").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let c = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        c.contains("levy_bounds_abort"),
+        "non-simple bound must retain a bounds check:\n{}",
+        c
+    );
+    let _ = std::fs::remove_file(&path);
+}
