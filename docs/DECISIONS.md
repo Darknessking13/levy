@@ -292,3 +292,43 @@ defaults where they conflict.
   M9 `??` coalescing operator to a generic function (`fn id[T](x: T) -> T`),
   which is the next remaining milestone (M10 generic parameters). This keeps
   the diagnostic test active without weakening it.
+
+
+## M10 implementation notes and test fixture retarget (landed)
+
+- `tests/diagnostics/not_implemented/input.levy` and its expected diagnostic
+  were retargeted in a separate preparatory commit from the now-implemented
+  M10 generic-function fixture to `assert true;`, which is an M11 feature and
+  currently emits `E1009: not yet implemented (milestone M11): assert
+  statements`. This preserves the diagnostic regression without weakening or
+  skipping it.
+- Monomorphization is a sema-level instantiation queue: generic templates are
+  symbolically type-checked with their parameter scopes, concrete call sites
+  infer type/const arguments (or accept explicit `.[T, const N]`), and cloned
+  AST bodies are re-checked into synthetic concrete `Def` entries appended
+  after `source_def_count`. Specialized names are mangled with concrete
+  arguments and a disambiguating definition id; `levy-analysis` and `levy-ir`
+  skip generic templates and process the synthetic concrete definitions.
+- Generic structs/enums remain nominal with `GenericArg` metadata and
+  field/variant substitution at every use site (layout interning, literals,
+  patterns, constructors, methods/fields). Symbolic const expressions such as
+  `const N` inside a generic template type application are preserved until
+  substitution; negative explicit const arguments and out-of-fragment array
+  bounds report E0804. Const inference/unification handles type and const
+  parameters together, including expected-result inference for generic calls.
+- Higher-order generic functions with `[F: fn(...)]` parameters remove
+  callable parameters from runtime signatures. Named function arguments are
+  substituted as direct calls; closure arguments synthesize concrete helper
+  functions whose extra hidden parameters are `&T` capture references to the
+  caller's locals. Captures propagate through nested closures; captured path
+  references in helpers are rewritten to hidden-ref dereferences. Call lowering
+  injects capture addresses at the outer HOF call and forwards hidden refs at
+  nested callable calls. Closure block bodies with explicit `return` behave
+  like function bodies, and closure `bail ... to` targets inside specialized
+  generic bodies remap to the concrete specialized definition so M9's
+  call-graph check and runtime frames agree.
+- In v1, function types appear only on generic parameter bounds; storing or
+  using a `fn(...)` value elsewhere and assigning/storing/returning/comparing/
+  passing closures or function items outside callable generic arguments reports
+  E0601 with the spec-style explanation. Diagnostics produced while re-checking
+  cloned specialized/closure bodies are deduplicated by code/message/span/data.

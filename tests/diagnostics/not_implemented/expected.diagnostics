@@ -1,6 +1,6 @@
-error[E1009]: not yet implemented (milestone M10): generic parameters
- --> input.levy:1:7
+error[E1009]: not yet implemented (milestone M11): `assert` statements
+ --> input.levy:2:5
   |
-1 | fn id[T](x: T) -> T {
-  |       ^
+2 |     assert true;
+  |     ^
   |
