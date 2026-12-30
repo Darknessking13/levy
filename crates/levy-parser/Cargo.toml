@@ -1,0 +1,9 @@
+[package]
+name = "levy-parser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+levy-diag = { path = "../levy-diag" }
+levy-lexer = { path = "../levy-lexer" }
+levy-ast = { path = "../levy-ast" }

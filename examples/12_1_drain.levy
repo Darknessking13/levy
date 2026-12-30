@@ -1,0 +1,8 @@
+  fn drain(buf: &[+]i32) -> i64
+      ensures buf.len == 0
+      ensures result == old(buf.len)
+  {
+      let n = buf.len;
+      buf.clear();
+      return n;
+  }

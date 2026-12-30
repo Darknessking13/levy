@@ -1,0 +1,7 @@
+[package]
+name = "levy-ast"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+levy-diag = { path = "../levy-diag" }

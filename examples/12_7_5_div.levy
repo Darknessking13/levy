@@ -1,0 +1,21 @@
+import std::io;
+
+enum MathErr { DivZero }
+
+fn div(a: i64, b: i64) -> i64 ! MathErr
+    requires b >= 0
+    ensures result == a / b
+    ensures_err MathErr.DivZero => err == MathErr.DivZero
+{
+    if b == 0 {
+        return Err(MathErr.DivZero);
+    }
+    return Ok(a / b);
+}
+
+fn main() {
+    match div(10, 0) {
+        Ok(v) => io::println(str("ok=", v)),
+        Err(MathErr.DivZero) => io::println("div by zero"),
+    }
+}

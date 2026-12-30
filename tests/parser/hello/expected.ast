@@ -1,0 +1,15 @@
+Program
+  Import std::io
+  Fn fn main generics=0 self=false
+    Block
+      Stmt let 
+        Pat lang
+        Expr str "Levy"
+      Stmt expr semi=true
+        Expr call args=1
+          Expr path io::println args=0
+          Expr call args=2
+            Expr path str args=0
+            Expr str "hello, "
+            Expr path lang args=0
+

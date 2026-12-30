@@ -1,0 +1,5 @@
+import std::io;
+fn main() {
+    let lang = "Levy";
+    io::println(str("hello, ", lang));
+}

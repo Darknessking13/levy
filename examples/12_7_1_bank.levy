@@ -1,0 +1,18 @@
+import std::io;
+
+type Pos = { x: i32 | x > 0 };
+
+pure fn double(n: i32) -> i32 { return n + n; }
+
+fn deposit(balance: i32, amount: Pos) -> i32
+    requires amount > 0
+    requires balance >= 0
+    ensures result == balance + amount
+{
+    return balance + amount;
+}
+
+fn main() {
+    let after = deposit(100, 25);
+    io::println(str("after=", after));
+}

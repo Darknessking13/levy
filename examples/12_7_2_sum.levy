@@ -1,0 +1,24 @@
+import std::io;
+
+fn sum_to(n: i64) -> i64
+    requires n >= 0
+    ensures result >= 0
+    ensures result == old(n) * (old(n) + 1) / 2
+{
+    var i: i64 = 0;
+    var acc: i64 = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant acc == i * (i + 1) / 2
+        decreases n - i
+    {
+        i += 1;
+        acc += i;
+        assert acc == i * (i + 1) / 2;
+    }
+    return acc;
+}
+
+fn main() {
+    io::println(str("sum=", sum_to(10)));
+}

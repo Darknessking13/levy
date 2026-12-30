@@ -1,0 +1,12 @@
+import std::io;
+
+fn double(n: i32) -> i32
+    requires n > 0
+    ensures result == n + n + 1
+{
+    return n + n;
+}
+
+fn main() {
+    io::println(str("got=", double(5)));
+}

@@ -1,0 +1,38 @@
+import std::io;
+
+struct Node {
+    val: i64,
+    left: i64?,
+    right: i64?,
+}
+
+struct WalkCtx {
+    nodes: &const [+]Node,
+    scratch: &[+-]i64,
+}
+
+recursive fn sum_depths(ctx: WalkCtx, idx: i64, depth: i64) -> i64 {
+    let mark = ctx.scratch.len;
+    ctx.scratch.push(ctx.nodes[idx].val * depth);
+    var total = ctx.scratch[mark];
+    if let Some(l) = ctx.nodes[idx].left {
+        total += sum_depths(ctx, l, depth + 1);
+    }
+    if let Some(r) = ctx.nodes[idx].right {
+        total += sum_depths(ctx, r, depth + 1);
+    }
+    ctx.scratch.truncate(mark); // balanced shrink restores scratch
+    return total;
+}
+
+fn main() {
+    var nodes: [+]Node = [];
+    nodes.push(Node { val: 10, left: 1, right: 2 });
+    nodes.push(Node { val: 5, left: null, right: null });
+    nodes.push(Node { val: 8, left: null, right: null });
+
+    var scratch: [+-]i64 = [];
+    let ctx = WalkCtx { nodes: &const nodes, scratch: &scratch };
+    let ans = sum_depths(ctx, 0, 1);
+    io::println(str("weighted sum=", ans, " scratch_len=", scratch.len));
+}

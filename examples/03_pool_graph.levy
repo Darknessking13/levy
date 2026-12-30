@@ -1,0 +1,36 @@
+import std::io;
+
+struct Entity {
+    name: [..16]u8,
+    hp: i32,
+    target: Entity@?,
+}
+
+fn main() {
+    var pool = Pool.[Entity].new();
+
+    var h_name: [..16]u8 = [];
+    h_name.append("Hero");
+    let hero = pool.alloc(Entity { name: h_name, hp: 100, target: null });
+
+    var g_name: [..16]u8 = [];
+    g_name.append("Goblin");
+    let goblin = pool.alloc(Entity { name: g_name, hp: 30, target: hero });
+
+    pool[hero].target = goblin;
+    pool[goblin].hp -= 15;
+
+    if let Some(t_handle) = pool[hero].target {
+        if let Some(t) = pool.get(t_handle) {
+            io::println(str(t.name, " hp=", t.hp));
+        }
+    }
+
+    pool.free(goblin);
+    let hp_or_default = match pool.get(goblin) {
+        Some(e) => e.hp,
+        null => -1,
+    };
+    io::println(str("stale lookup = ", hp_or_default));
+    io::println(str("try_free again = ", pool.try_free(goblin)));
+}

@@ -1,0 +1,15 @@
+import std::io;
+
+fn first[T, const N: usize](a: [T; N]) -> T
+    requires N > 0
+    ensures result == a[0]
+{
+    return a[0];
+}
+
+fn main() {
+    let xs: [i32; 3] = [7, 8, 9];
+    let a = first(xs);
+    let b = first.[i32, const 3](xs);
+    io::println(str(a, ",", b));
+}
