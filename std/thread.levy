@@ -1,0 +1,4 @@
+// std::thread — built-in module stubs; full Levy implementation lands in M16.
+
+pub fn hardware_threads() -> i64;
+pub fn sleep_ms(ms: i64);

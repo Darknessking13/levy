@@ -1,0 +1,9 @@
+[package]
+name = "levy-analysis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+levy-diag = { path = "../levy-diag" }
+levy-ast = { path = "../levy-ast" }
+levy-sema = { path = "../levy-sema" }

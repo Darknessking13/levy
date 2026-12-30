@@ -1,0 +1,16 @@
+// std::str — built-in module stubs; full Levy implementation lands in M16.
+
+pub enum ParseErr { Empty, InvalidDigit, Overflow }
+
+pub fn len(s: [:]const u8) -> i64;
+pub fn eq(a: [:]const u8, b: [:]const u8) -> bool;
+pub fn trim(s: [:]const u8) -> [:]const u8;
+pub fn starts_with(s: [:]const u8, p: [:]const u8) -> bool;
+pub fn ends_with(s: [:]const u8, suf: [:]const u8) -> bool;
+pub fn find(s: [:]const u8, pat: [:]const u8) -> i64?;
+pub fn contains(s: [:]const u8, pat: [:]const u8) -> bool;
+pub fn split(s: [:]const u8, sep: u8) -> [+][:]const u8;
+pub fn words(s: [:]const u8) -> [+][:]const u8;
+pub fn is_valid_utf8(s: [:]const u8) -> bool;
+pub fn parse_i64(s: [:]const u8) -> i64 ! ParseErr;
+pub fn parse_f64(s: [:]const u8) -> f64 ! ParseErr;

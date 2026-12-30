@@ -1,0 +1,58 @@
+# Testing
+
+All tests are local, deterministic, and require no network access. Rust unit
+and integration tests run with:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --workspace
+```
+
+## What is covered
+
+- **Unit tests** in `levy-diag` (source normalization, diagnostic rendering)
+  and `levy-lexer` (token classes, spans, literals, errors), plus parser unit
+  tests (precedence, context-sensitive rules, recovery).
+- **Spec parse test** (`crates/levy-parser/tests/spec_blocks.rs`): extracts
+  every ` ```levy ` block from `spec/LEVY_SPEC.md`, explicitly classifies the
+  five informative §8 listings and the §9.5 non-program snippet, parses the
+  rest, and parses every file in `examples/` and `std/`.
+- **Snapshot/end-to-end fixtures** under `tests/<stage>/<case>/`:
+  `input.levy` plus one or more expected files:
+  - `expected.tokens` (`--emit-tokens`)
+  - `expected.ast` (`--emit-ast`)
+  - `expected.ir` (`--emit-ir`)
+  - `expected.diagnostics` (exact rendered diagnostics)
+  - `expected.stdout` / `expected.stderr` (`levyc run`)
+  Covered cases: lexer literals/comments, parser hello AST, mixed-width
+  arithmetic E0302, immutable borrow E0205, non-exhaustive match E0401,
+  generated-IR snapshot, hello build/run, control flow (`for`/`while`/`loop`,
+  break/continue, recursion), Euclidean modulo/arithmetic, debug overflow
+  abort, release overflow wrap, strict C compile (`-std=c11 -Wall -Wextra
+  -Werror`) and `#line`/`levy_` checks, CLI help/bad-flag/missing-file/E0809.
+- **Honest unsupported diagnostics:** checking array/index code yields E1009
+  with milestone and span; checking later examples reports M10/M11/M12/M14/M16
+  diagnostics rather than panics.
+- **Runtime strict compile:** `tools/run_tests.sh` compiles `levy_rt.c` and
+  `levy_contract.c` with `-std=c11 -Wall -Wextra -Werror`.
+
+## Grammar checker
+
+```sh
+python3 tools/check_grammar.py
+```
+
+It converts `spec/grammar.ebnf` to `tools/levy.lark` (126 rules), reports the
+documented LALR reduce/reduce conflict groups (CS-1 block-ended statements and
+`defer` vs block), checks left recursion, and parses every spec ` ```levy `
+block with Lark Earley. Known informative §8 listings and the §9.5 snippet are
+reported as `KNOWN-INFORMATIVE`; unexpected failures cause a non-zero exit.
+
+## Full test script
+
+```sh
+./tools/run_tests.sh
+```
+
+Runs workspace tests, strict runtime compilation, grammar checking, and a
+hello-world `levyc run` smoke check.

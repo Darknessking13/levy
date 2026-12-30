@@ -1,0 +1,8 @@
+// std::arr — generic helpers; full Levy implementation lands in M16.
+
+pub fn swap[T](a: &T, b: &T);
+pub fn find[T, F: fn(&const T) -> bool](xs: [:]const T, pred: F) -> i64?;
+pub fn filter[T, F: fn(&const T) -> bool](xs: [:]const T, pred: F) -> [+]T;
+pub fn map[T, U, F: fn(&const T) -> U](xs: [:]const T, f: F) -> [+]U;
+pub fn fold[T, A, F: fn(A, &const T) -> A](xs: [:]const T, init: A, f: F) -> A;
+pub fn sort[T, F: fn(&const T, &const T) -> bool](xs: [:]T, less: F);

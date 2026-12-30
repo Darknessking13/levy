@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/levy-diag",
+    "crates/levy-lexer",
+    "crates/levy-ast",
+    "crates/levy-parser",
+    "crates/levy-sema",
+    "crates/levy-ir",
+    "crates/levy-analysis",
+    "crates/levy-codegen-c",
+    "crates/levyc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

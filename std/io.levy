@@ -1,0 +1,13 @@
+// std::io — built-in module in M5 (print/println/eprintln); full Levy
+// implementation lands in M16.
+//! Surface signatures from LEVY_SPEC.md §8.4 (declarations without bodies).
+
+pub enum IoErr { NotFound, PermissionDenied, IoFailure, InvalidUtf8 }
+
+pub fn print(s: [:]const u8);
+pub fn println(s: [:]const u8);
+pub fn eprintln(s: [:]const u8);
+pub fn read_file(path: [:]const u8) -> [+]u8 ! IoErr;
+pub fn write_file(path: [:]const u8, data: [:]const u8) -> () ! IoErr;
+pub fn append_file(path: [:]const u8, data: [:]const u8) -> () ! IoErr;
+pub fn read_line() -> [+]u8 ! IoErr;

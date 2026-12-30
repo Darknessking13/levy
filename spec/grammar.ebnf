@@ -1,0 +1,438 @@
+(* ============================================================================
+ * Levy Language Formal Grammar (ISO-style EBNF, v1.1)
+ *
+ * Designed for deterministic LL(k)/Pratt recursive-descent parsing without
+ * unbounded lookahead. All context-sensitive rules are marked [CS-*] and
+ * documented in LEVY_SPEC.md §2.
+ *
+ * Revision v1.1 [v-contracts] changes made in this pass (full before/after
+ * log in CHANGELOG_CONTRACTS.md):
+ *   MODIFIED Expr / NoStructExpr     quantifiers moved to the top of the
+ *                                    expression grammar (lowest precedence),
+ *                                    matching LEVY_SPEC.md §1.4 level 15.
+ *   MODIFIED PrimaryExpr / PrimaryExprNoStruct
+ *                                    removed QuantExpr/QuantExprNoStruct
+ *                                    (now only reachable at Expr/NoStructExpr).
+ *   MODIFIED RangeExpr               bounds are CoalesceExprNoStruct (no nested
+ *                                    quantifier, no struct literal).
+ *   MODIFIED TypeArg                 added "const" <const-expr> generic
+ *                                    argument form for value-indexed generics.
+ *   MODIFIED CoalesceRhs / CoalesceRhsNoStruct
+ *                                    removed duplicated JumpExpr alternative
+ *                                    (JumpExpr is already a PrimaryExpr).
+ *   MODIFIED ClosureBody             removed duplicated Block alternative.
+ *   MODIFIED PrimType                added "never" bottom type.
+ *   ADDED    [CS-5]                  contextual contract names result/old/err.
+ *
+ * Contract-related rules present in this revision: ContractClause,
+ * ErrorContractTarget, LoopContract, AssertStmt, QuantExpr, QuantExprNoStruct,
+ * RefinementType, pure/spec modifiers, const generic parameters.
+ *
+ * Notation:
+ *   =       definition
+ *   ,       concatenation
+ *   |       alternation
+ *   [ ... ] optional (0 or 1)
+ *   { ... } repetition (0 or more)
+ *   ( ... ) grouping
+ *   "..."   literal terminal
+ *   UPPER   lexical token produced by the lexer
+ * ============================================================================ *)
+
+(* ----------------------------------------------------------------------------
+ * 1. Program Structure and Declarations
+ * ---------------------------------------------------------------------------- *)
+
+Program        = { ImportDecl } , { TopDecl } ;
+
+ImportDecl     = [ "pub" ] , "import" , ModulePath , [ ImportSpec ] , ";" ;
+ModulePath     = IDENT , { "::" , IDENT } ;
+ImportSpec     = "as" , IDENT
+               | "::" , "{" , IdentList , "}" ;
+IdentList      = IDENT , { "," , IDENT } , [ "," ] ;
+
+TopDecl        = StructDecl
+               | EnumDecl
+               | ImplDecl
+               | TypeAliasDecl
+               | FnDecl
+               | ExternBlock
+               | GlobalDecl ;
+
+StructDecl     = [ "pub" ] , [ "extern" ] , "struct" , IDENT , [ GenericParams ] ,
+                 "{" , [ FieldList ] , "}" ;
+FieldList      = FieldDecl , { "," , FieldDecl } , [ "," ] ;
+FieldDecl      = [ "pub" ] , IDENT , ":" , Type , [ "=" , Expr ] ;
+
+EnumDecl       = [ "pub" ] , "enum" , IDENT , [ GenericParams ] ,
+                 "{" , [ VariantList ] , "}" ;
+VariantList    = VariantDecl , { "," , VariantDecl } , [ "," ] ;
+VariantDecl    = IDENT , [ "(" , TupleFieldList , ")" | "{" , FieldList , "}" ] ;
+TupleFieldList = Type , { "," , Type } , [ "," ] ;
+
+ImplDecl       = "impl" , [ GenericParams ] , QualIdent , [ GenericArgs ] ,
+                 "{" , { MethodDecl } , "}" ;
+MethodDecl     = [ "pub" ] , [ "pure" | "spec" ] , [ "recursive" ] , "fn" , IDENT , [ GenericParams ] ,
+                 "(" , [ MethodParamList ] , ")" , [ "->" , Type ] ,
+                 { ContractClause } , Block ;
+MethodParamList
+               = SelfParam , [ "," , [ ParamList ] ]
+               | ParamList ;
+SelfParam      = [ "&" , [ "const" ] ] , "self" , [ ":" , Type ] ;
+
+TypeAliasDecl  = [ "pub" ] , "type" , IDENT , [ GenericParams ] , "=" , Type , ";" ;
+
+FnDecl         = [ "pub" ] , [ FnModifier ] , [ "pure" | "spec" ] , [ "recursive" ] , "fn" , IDENT ,
+                 [ GenericParams ] , "(" , [ ParamList ] , ")" , [ "->" , Type ] ,
+                 { ContractClause } , FnBody ;
+FnModifier     = "extern" , [ STRING_LIT ]
+               | "export" , [ STRING_LIT ]
+               | "thread" ;
+FnBody         = Block
+               | "=" , STRING_LIT , ";"
+               | ";" ;
+
+ContractClause = "requires" , NoStructExpr
+               | "ensures" , NoStructExpr
+               | "ensures_err" , ErrorContractTarget , "=>" , NoStructExpr ;
+                 (* Multiple clauses of each kind are allowed; they combine with
+                    logical AND (LEVY_SPEC.md §12.1). *)
+ErrorContractTarget
+               = "_"                     (* any error exit *)
+               | QualIdent , [ "." , IDENT ] ; (* error type, or Type.Variant *)
+
+ExternBlock    = "extern" , STRING_LIT , "{" , { ExternMember } , "}" ;
+ExternMember   = [ "pure" ] , "fn" , IDENT , "(" , [ ParamList ] , ")" , [ "->" , Type ] ,
+                 { ContractClause } , [ "=" , STRING_LIT ] , ";" ;
+
+GlobalDecl     = [ "pub" ] , ( "let" | "var" | "const" ) , IDENT ,
+                 [ ":" , Type ] , [ "=" , Expr ] , ";" ;
+
+GenericParams  = "[" , GenericParam , { "," , GenericParam } , [ "," ] , "]" ;
+GenericParam   = "const" , IDENT , ":" , Type
+               | IDENT , [ ":" , FnType ] ;
+
+ParamList      = Param , { "," , Param } , [ "," ] ;
+Param          = [ "var" ] , IDENT , ":" , Type , [ "=" , Expr ] ;
+
+(* ----------------------------------------------------------------------------
+ * 2. Types
+ * ---------------------------------------------------------------------------- *)
+
+Type           = OptType , [ "!" , OptType ] ;
+OptType        = PrefixType , [ "?" ] ;
+
+PrefixType     = "&" , [ "const" ] , PrefixType
+               | "[" , "]" , PrefixType
+               | "[" , ":" , "]" , [ "const" ] , PrefixType
+               | "[" , "+" , "]" , PrefixType
+               | "[" , "+" , "-" , "]" , PrefixType
+               | "[" , ".." , "]" , PrefixType
+               | "[" , ".." , Expr , "]" , PrefixType
+               | "[" , Type , ";" , Expr , "]"
+               | HandleType ;
+
+HandleType     = BaseType , [ "@" ] ;
+
+BaseType       = PrimType
+               | QualIdent , [ GenericArgs ] , [ ".." ]
+               | RefinementType
+               | "(" , [ TupleTypeInner ] , ")"
+               | FnType ;
+
+RefinementType = "{" , IDENT , ":" , Type , "|" , NoStructExpr , "}" ;
+
+(* Note: "()" is unit; "(T)" is parenthesized Type; "(T,)" is a 1-tuple. *)
+TupleTypeInner = Type , [ "," , [ Type , { "," , Type } , [ "," ] ] ] ;
+
+FnType         = "fn" , "(" , [ TypeList ] , ")" , [ "->" , Type ] ;
+TypeList       = Type , { "," , Type } , [ "," ] ;
+
+GenericArgs    = "[" , TypeArg , { "," , TypeArg } , [ "," ] , "]" ;
+TypeArg        = Type
+               | "const" , NoStructExpr ;
+                 (* Value-indexed generic arguments: `f.[i32, const 4](arr)`.
+                    The leading "const" keyword keeps TypeArg LL(1): no Type
+                    can begin with the keyword "const". *)
+
+PrimType       = "bool"
+               | "i8" | "i16" | "i32" | "i64" | "isize"
+               | "u8" | "u16" | "u32" | "u64" | "usize"
+               | "f32" | "f64"
+               | "c_ptr"
+               | "never" ;   (* bottom type, LEVY_SPEC §3.2; added v1.1 *)
+
+QualIdent      = IDENT , { "::" , IDENT } ;
+
+(* ----------------------------------------------------------------------------
+ * 3. Statements and Blocks
+ * ---------------------------------------------------------------------------- *)
+
+Block          = "{" , { Stmt } , [ Expr ] , "}" ;
+
+Stmt           = VarDeclStmt
+               | DeferStmt
+               | GuardStmt
+               | AssertStmt
+               | AssignOrExprStmt ;
+
+AssertStmt     = "assert" , Expr , ";" ;
+
+VarDeclStmt    = ( "let" | "var" | "const" ) , Pattern ,
+                 [ ":" , Type ] , [ "=" , Expr ] , ";" ;
+
+DeferStmt      = "defer" , ( Block | AssignOrExprNoBlock ) ;
+
+GuardStmt      = "guard" , ( "let" , Pattern , "=" , NoStructExpr , "else" , Block
+                           | NoStructExpr , ( "else" , Block | ";" ) ) ;
+
+(* [CS-1] A statement beginning with a block-ended expression (if, match, while,
+   for, loop, block, {...}) terminates at its closing "}" with an optional ";"
+   and cannot continue with binary operators or assignment. *)
+AssignOrExprStmt
+               = BlockEndedExpr , [ ";" ]
+               | AssignOrExprNoBlock ;
+
+AssignOrExprNoBlock
+               = Expr , [ AssignOp , Expr ] , ";" ;
+                 (* Semantic check: LHS of AssignOp must be a valid PlaceExpr. *)
+
+AssignOp       = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+               | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+
+(* ----------------------------------------------------------------------------
+ * 4. Expressions (Pratt / Precedence Climbing)
+ * ---------------------------------------------------------------------------- *)
+
+Expr           = QuantExpr | CoalesceExpr ;
+NoStructExpr   = QuantExprNoStruct | CoalesceExprNoStruct ;
+                 (* [CS-2] Disallows unparenthesized StructLit and variant struct
+                    literals directly inside control-flow headers, contract clauses,
+                    loop contracts, quantifier ranges, and refinement predicates.
+
+                    Quantifiers sit at the TOP of Expr (lowest binding power,
+                    right-extending body, LEVY_SPEC.md §1.4 level 15), not in
+                    PrimaryExpr. To use a quantifier as an operand of a binary
+                    operator or as a call argument, parenthesize it. *)
+
+CoalesceExpr   = OrExpr , [ "??" , CoalesceRhs ] ;
+CoalesceRhs    = CoalesceExpr ;
+                 (* JumpExpr is already a PrimaryExpr, so `a ?? bail ... to f`
+                    and `a ?? return e` need no duplicate alternative here. *)
+
+CoalesceExprNoStruct
+               = OrExprNoStruct , [ "??" , CoalesceRhsNoStruct ] ;
+CoalesceRhsNoStruct
+               = CoalesceExprNoStruct ;
+
+OrExpr         = AndExpr , { "||" , AndExpr } ;
+AndExpr        = EqExpr , { "&&" , EqExpr } ;
+EqExpr         = RelExpr , [ ( "==" | "!=" ) , RelExpr ] ;
+RelExpr        = BitOrExpr , [ ( "<" | "<=" | ">" | ">=" ) , BitOrExpr ] ;
+BitOrExpr      = BitXorExpr , { "|" , BitXorExpr } ;
+BitXorExpr     = BitAndExpr , { "^" , BitAndExpr } ;
+BitAndExpr     = ShiftExpr , { "&" , ShiftExpr } ;
+ShiftExpr      = AddExpr , { ( "<<" | ">>" ) , AddExpr } ;
+AddExpr        = MulExpr , { ( "+" | "-" | "+%" | "-%" ) , MulExpr } ;
+MulExpr        = CastExpr , { ( "*" | "/" | "%" | "*%" ) , CastExpr } ;
+
+CastExpr       = UnaryExpr , { ( "as" | "as!" ) , CastTargetType } ;
+CastTargetType = PrimType | QualIdent , [ GenericArgs ] | RefinementType ;
+
+UnaryExpr      = ( "-" | "!" | "~" | "*" | "&" , [ "const" ] ) , UnaryExpr
+               | PostfixExpr ;
+
+PostfixExpr    = PrimaryExpr , { PostfixOp } ;
+
+PostfixOp      = "(" , [ ArgList ] , ")"
+               | "[" , IndexOrSlice , "]"
+               | "." , GenericArgs , ( "(" , [ ArgList ] , ")"
+                                     | StructLitBody
+                                     | "." , IDENT , [ "(" , [ ArgList ] , ")" | StructLitBody ] )
+               | "." , IDENT , [ "." , GenericArgs ] , [ "(" , [ ArgList ] , ")" | StructLitBody ]
+               | "." , INT_LIT
+               | "." , FLOAT_LIT_TUPLE_PAIR (* [CS-3] Splits e.g. t.0.1 into .0 and .1 *)
+               | "?"
+               | "!" ;
+
+IndexOrSlice   = ".." , [ "=" ] , [ Expr ]
+               | Expr , [ ".." , [ "=" ] , [ Expr ] ] ;
+
+PrimaryExpr    = Literal
+               | "self"
+               | QualIdent , [ StructLitBody ]
+               | TupleOrParenExpr
+               | ArrayLit
+               | ClosureExpr
+               | ControlExpr
+               | JumpExpr
+               | BuiltinExpr ;
+
+(* NoStructExpr mirrors OrExpr..PrimaryExpr with StructLitBody omitted from
+   QualIdent and PostfixOp. *)
+OrExprNoStruct     = AndExprNoStruct , { "||" , AndExprNoStruct } ;
+AndExprNoStruct    = EqExprNoStruct , { "&&" , EqExprNoStruct } ;
+EqExprNoStruct     = RelExprNoStruct , [ ( "==" | "!=" ) , RelExprNoStruct ] ;
+RelExprNoStruct    = BitOrExprNoStruct , [ ( "<" | "<=" | ">" | ">=" ) , BitOrExprNoStruct ] ;
+BitOrExprNoStruct  = BitXorExprNoStruct , { "|" , BitXorExprNoStruct } ;
+BitXorExprNoStruct = BitAndExprNoStruct , { "^" , BitAndExprNoStruct } ;
+BitAndExprNoStruct = ShiftExprNoStruct , { "&" , ShiftExprNoStruct } ;
+ShiftExprNoStruct  = AddExprNoStruct , { ( "<<" | ">>" ) , AddExprNoStruct } ;
+AddExprNoStruct    = MulExprNoStruct , { ( "+" | "-" | "+%" | "-%" ) , MulExprNoStruct } ;
+MulExprNoStruct    = CastExprNoStruct , { ( "*" | "/" | "%" | "*%" ) , CastExprNoStruct } ;
+CastExprNoStruct   = UnaryExprNoStruct , { ( "as" | "as!" ) , CastTargetType } ;
+UnaryExprNoStruct  = ( "-" | "!" | "~" | "*" | "&" , [ "const" ] ) , UnaryExprNoStruct
+                   | PostfixExprNoStruct ;
+PostfixExprNoStruct
+                   = PrimaryExprNoStruct , { PostfixOpNoStruct } ;
+PostfixOpNoStruct  = "(" , [ ArgList ] , ")"
+                   | "[" , IndexOrSlice , "]"
+                   | "." , GenericArgs , ( "(" , [ ArgList ] , ")"
+                                         | "." , IDENT , [ "(" , [ ArgList ] , ")" ] )
+                   | "." , IDENT , [ "." , GenericArgs ] , [ "(" , [ ArgList ] , ")" ]
+                   | "." , INT_LIT
+                   | "." , FLOAT_LIT_TUPLE_PAIR
+                   | "?"
+                   | "!" ;
+PrimaryExprNoStruct
+                   = Literal
+                   | "self"
+                   | QualIdent
+                   | TupleOrParenExpr
+                   | ArrayLit
+                   | ClosureExpr
+                   | ControlExpr
+                   | JumpExpr
+                   | BuiltinExpr ;
+
+QuantExpr         = ( "forall" | "exists" ) , IDENT , "in" , RangeExpr , ":" , Expr ;
+QuantExprNoStruct = ( "forall" | "exists" ) , IDENT , "in" , RangeExpr , ":" , NoStructExpr ;
+RangeExpr         = CoalesceExprNoStruct , ".." , [ "=" ] , CoalesceExprNoStruct ;
+                    (* Quantifier bounds are pure integer expressions from the
+                       decidable fragment (LEVY_SPEC.md §12.5); they may not
+                       contain struct literals or nested quantifiers. *)
+
+StructLitBody  = "{" , [ FieldInitList ] , "}" ;
+FieldInitList  = ".."
+               | FieldInit , { "," , FieldInit } , [ "," , [ ".." ] ] ;
+FieldInit      = [ IDENT , ":" ] , Expr ;
+
+TupleOrParenExpr
+               = "(" , [ Expr , [ "," , [ Expr , { "," , Expr } , [ "," ] ] ] ] , ")" ;
+
+ArrayLit       = "[" , [ Expr , ( ";" , Expr | { "," , Expr } , [ "," ] ) ] , "]" ;
+ArgList        = Expr , { "," , Expr } , [ "," ] ;
+
+ClosureExpr    = "||" , ClosureBody
+               | "|" , [ ClosureParams ] , "|" , ClosureBody ;
+ClosureParams  = ClosureParam , { "," , ClosureParam } , [ "," ] ;
+ClosureParam   = IDENT , [ ":" , Type ] ;
+ClosureBody    = Expr ;  (* a `{ ... }` body is the Block form of Expr *)
+
+BuiltinExpr    = "copy" , "(" , Expr , ")"
+               | "default" , "." , GenericArgs , "(" , ")"
+               | "sizeof" , "(" , Type , ")"
+               | "spawn" , QualIdent , [ "." , GenericArgs ] , "(" , [ ArgList ] , ")"
+               | "spawn_contained" , QualIdent , [ "." , GenericArgs ] , "(" , [ ArgList ] , ")" ;
+
+ControlExpr    = BlockEndedExpr ;
+BlockEndedExpr = IfExpr
+               | MatchExpr
+               | WhileExpr
+               | ForExpr
+               | LoopExpr
+               | BlockExpr
+               | Block ;
+
+IfExpr         = "if" , ( "let" , Pattern , "=" , NoStructExpr | NoStructExpr ) ,
+                 Block , [ "else" , ( IfExpr | Block ) ] ;
+
+MatchExpr      = "match" , NoStructExpr , "{" , [ MatchArmList ] , "}" ;
+MatchArmList   = MatchArm , { "," , MatchArm } , [ "," ] ;
+MatchArm       = Pattern , [ "if" , Expr ] , "=>" , Expr ;
+
+WhileExpr      = "while" , ( "let" , Pattern , "=" , NoStructExpr | NoStructExpr ) ,
+                 { LoopContract } , Block ;
+ForExpr        = "for" , ForBinding , "in" , ForIter ,
+                 { LoopContract } , Block ;
+LoopContract   = "invariant" , NoStructExpr
+               | "decreases" , NoStructExpr ;
+ForBinding     = [ "&" ] , ( IDENT | "_" ) , [ ":" , Type ] , [ "," , ( IDENT | "_" ) , [ ":" , Type ] ] ;
+ForIter        = NoStructExpr , [ ( ".." | "..=" ) , NoStructExpr ] ;
+
+LoopExpr       = "loop" , Block ;
+BlockExpr      = "block" , Block ;
+
+(* [CS-4] "to" is contextual after Expr inside a bail expression;
+   Expr parsing terminates before an unparenthesized identifier "to". *)
+
+(* [CS-5] Contract-scoped contextual names. `result`, `old` and `err` are
+   ordinary identifiers outside contract clauses. Inside `ensures`/`ensures_err`
+   a bare `result` denotes the return value; `old ( <expr> )` is the snapshot
+   operator (recognized in Ensures/EnsuresErr clause parsing only, before
+   resolving the ident as a normal function call); `err` denotes the error value
+   of an `ensures_err` clause. The parser resolves these names by clause kind,
+   with no lookahead beyond the identifier token itself. *)
+JumpExpr       = "return" , [ Expr ]
+               | "bail" , Expr , "to" , QualIdent
+               | "break" , [ Expr ]
+               | "continue" ;
+
+(* ----------------------------------------------------------------------------
+ * 5. Patterns
+ * ---------------------------------------------------------------------------- *)
+
+Pattern        = OrPattern ;
+OrPattern      = SinglePattern , { "|" , SinglePattern } ;
+
+SinglePattern  = "_"
+               | "null"
+               | "true"
+               | "false"
+               | PatternBound , [ ( ".." | "..=" ) , PatternBound ]
+               | CHAR_LIT , [ ( ".." | "..=" ) , CHAR_LIT ]
+               | STRING_LIT
+               | RAW_STRING_LIT
+               | "(" , [ PatternList ] , ")"
+               | QualIdent , [ "." , IDENT ] , [ "(" , [ PatternList ] , ")"
+                                               | "{" , [ FieldPatList ] , "}" ] ;
+
+PatternBound   = [ "-" ] , INT_LIT ;
+PatternList    = Pattern , { "," , Pattern } , [ "," ] ;
+FieldPatList   = ".."
+               | FieldPat , { "," , FieldPat } , [ "," , [ ".." ] ] ;
+FieldPat       = IDENT , [ ":" , Pattern ] ;
+
+(* ----------------------------------------------------------------------------
+ * 6. Literals & Lexical Structure
+ * ---------------------------------------------------------------------------- *)
+
+Literal        = INT_LIT
+               | FLOAT_LIT
+               | CHAR_LIT
+               | STRING_LIT
+               | RAW_STRING_LIT
+               | MULTILINE_STRING_LIT
+               | "true"
+               | "false"
+               | "null" ;
+
+(* Lexical definitions (informative regex-style EBNF):
+   WHITESPACE           = { " " | "\t" | "\r" | "\n" } ;
+   LINE_COMMENT         = "//" , { any char except "\n" } ;
+   BLOCK_COMMENT        = "/*" , { BLOCK_COMMENT | any char } , "*/" ; (* nested *)
+   IDENT                = ( "A".."Z" | "a".."z" | "_" ) , { "A".."Z" | "a".."z" | "0".."9" | "_" } ;
+   DEC_DIGITS           = "0".."9" , { [ "_" ] , "0".."9" } ;
+   HEX_DIGITS           = HEX , { [ "_" ] , HEX } ;
+   INT_LIT              = DEC_DIGITS
+                        | "0x" , HEX_DIGITS
+                        | "0b" , ( "0" | "1" ) , { [ "_" ] , ( "0" | "1" ) }
+                        | "0o" , "0".."7" , { [ "_" ] , "0".."7" } ;
+   FLOAT_LIT            = DEC_DIGITS , "." , DEC_DIGITS , [ ( "e" | "E" ) , [ "+" | "-" ] , DEC_DIGITS ]
+                        | DEC_DIGITS , ( "e" | "E" ) , [ "+" | "-" ] , DEC_DIGITS ;
+   CHAR_LIT             = "'" , ( escape_seq | single char except "'" "\" "\n" ) , "'" ;
+   STRING_LIT           = '"' , { escape_seq | any char except '"' "\" "\n" } , '"' ;
+   RAW_STRING_LIT       = "r" , '"' , { any char except '"' } , '"'
+                        | "r" , "#" , { "#" } , '"' , ... , '"' , "#" , { "#" } ;
+   MULTILINE_STRING_LIT = '"""' , newline , { char } , indent , '"""' ;
+*)
