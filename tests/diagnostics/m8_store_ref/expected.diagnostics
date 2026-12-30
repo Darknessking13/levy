@@ -1,0 +1,10 @@
+error[E0107]: cannot store reference into grow-shrink array `stack` inside `Holder`
+ --> input.levy:6:25
+  |
+4 |     var stack: [+-]i32 = [1, 2, 3];
+  |         ----- `stack` is a grow-shrink `[+-]` array
+6 |     let h = Holder { r: top_ref };
+  |                         ------- stored into `Holder`
+  |
+  = note: views into `[+-]T` may only live in local variables/parameters because pops retype stack memory
+  = help: change `stack` to grow-only `[+]` array, or copy the scalar value `*top_ref`

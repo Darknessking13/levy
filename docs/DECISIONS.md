@@ -205,3 +205,64 @@ defaults where they conflict.
 - `tests/diagnostics/not_implemented/input.levy` was retargeted from the M7
   array fixture to an M8 `[..]i32` fixture now that arrays/slices are
   implemented; this preserves the diagnostic test without weakening it.
+
+## M8 implementation notes (landed)
+
+- Dynamic arrays use a 32-byte packed header
+  `{ data @0, len @8, cap @16, stack_id @24 }` backed by compiler-assigned
+  data stacks (one stack per non-fixed local plus one temporary stack per
+  function). Growth is bump allocation; scope exit restores saved stack tops.
+  `[]T` is frozen at construction, `[..]T` uses runtime capacity, `[+]T` grows
+  by bump, and `[+-]T` grows/shrinks. Bounded `[..N]T` arrays share the grow /
+  pop method surface but use their fixed inline capacity.
+- POSIX builds reserve stack address space with `mmap` and append a
+  `PROT_NONE` guard page; other platforms fall back to `malloc`. Exhausting a
+  stack or bounded capacity aborts with deterministic runtime diagnostics
+  (`data stack overflow`, `array capacity overflow`, `pop from empty array`,
+  `out-of-bounds access`).
+- NRVO is implemented by passing the caller's destination stack id for
+  functions returning non-fixed values. A single returned local on all paths
+  is allocated directly on `RET_DST_STACK`; other return paths copy once into
+  the destination stack. The marked `if`-branch fixtures verify multi-branch
+  builders.
+- `copy(x)` performs a deep clone for non-fixed containers (`[+]T`, `[+-]T`,
+  `[]T`, nested arrays/structs/tuples/enums) onto the destination stack.
+  Per the clarified semantics, `copy(slice)` copies only the fat-pointer
+  header and shares backing memory (shallow); element mutations through the
+  copied slice are visible through the original and vice versa.
+- M8 reference/slice root analysis is intentionally conservative at the
+  function-local level: roots propagate through locals, borrows, indexing,
+  fields, slices, calls returning views, and container literals; borrowed
+  places through `&T`/slices inherit the reference's root chain. R3/R4 shrink
+  checks use last-use spans, view-creation origins, views rooted through
+  references/fields, and storage diagnostics (E0107). Element assignments are
+  not treated as whole-array reassignment shrinks. R6 rejects non-fixed locals
+  live across recursive calls and local references stored in
+  recursive-function containers.
+- R4 permits storing the `&[+-]T` array-handle reference itself (needed by the
+  spec's `WalkCtx { scratch: &[+-]i64 }` pattern) while still rejecting element
+  references and slices into `[+-]T`; handle references do not count as live
+  element views for E0104. Local balanced `truncate(mark)` calls where
+  `mark = arr.len` was captured earlier allow views created before `mark`
+  (their elements lie below the restored length) and reject views created
+  after `mark`.
+- Block and loop scope stack restores are emitted on `break`/`continue` paths
+  as well as normal block exit, so loop-local dynamic arrays are reclaimed
+  every iteration. Range loops with `continue` route through a loop-continue
+  label before the increment/end check; a harmless `if (0) goto label;` keeps
+  generated C warning-free under `-Wall -Wextra -Werror`.
+- Variable-mode enums (`Enum..`) remain honest E1009 M7 diagnostics; full
+  variable-mode layouts and R5 interior-ref support are deferred rather than
+  miscompiled. Cross-function `[+-]` shrink effect summaries are not inferred
+  beyond local direct/through-reference shrink checks and local balanced
+  `truncate(mark)` calls. Nesting a resizable array directly inside another
+  resizable array (`[+][+]T`) is accepted as an extension, but only locals and
+  resizable struct tail fields are guaranteed the one-resizable-value-per-stack
+  top invariant; growing a non-top inner resizable element may relocate its
+  backing buffer.
+- The diagnostic fixture `tests/diagnostics/not_implemented` was retargeted
+  from the now-implemented M8 `[..]i32` shape to the still-unimplemented M9
+  `??` optional-coalescing expression. This preserves the test without
+  weakening it. M8 fixtures added for all five mandated diagnostics
+  (E0101/E0104/E0107/E0201/E0503), growable-array behavior, stack overflow
+  abort, and gcc+clang ASan/UBSan compilation of the dynamic-array fixture.

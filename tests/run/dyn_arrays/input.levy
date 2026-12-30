@@ -1,0 +1,161 @@
+import std::io;
+
+fn make_seq(n: i64, flag: bool) -> [+]i64 {
+    if flag {
+        var a: [+]i64 = [];
+        for i in 0..n {
+            a.push(i * 2);
+        }
+        return a;
+    }
+    var b: [+]i64 = [100, 200];
+    b.push(n);
+    return b;
+}
+
+recursive fn sum_shapes(n: i64) -> i64 {
+    var acc: i64 = 0;
+    {
+        var tmp: [+]i64 = [];
+        for i in 0..n {
+            tmp.push(i);
+        }
+        acc = tmp.len + tmp[0];
+    }
+    if n <= 1 {
+        return acc;
+    }
+    return acc + sum_shapes(n - 1);
+}
+
+struct Bag {
+    tag: i32,
+    items: [+]i32,
+}
+
+fn first_ref(a: &[+]i32) -> &i32 {
+    &a[0]
+}
+
+fn main() {
+    var a: [+]i32 = [];
+    a.reserve(8);
+    a.push(1);
+    a.push(2);
+    a.append([3, 4, 5]);
+    io::println(str(a));
+    io::println(str(a.len));
+    io::println(str(a.capacity()));
+    io::println(str(a.is_empty()));
+    let r2 = &a[2];
+    io::println(str(a.index_of(r2)));
+    io::println(str(*r2));
+    a.push(6);
+    io::println(str(*r2));
+    io::println(str(a.pop()));
+    a.pop_n(2);
+    io::println(str(a));
+    a.truncate(2);
+    io::println(str(a));
+    a.clear();
+    io::println(str(a.len));
+    io::println(str(a.is_empty()));
+
+    var gs: [+-]i32 = [10, 20, 30];
+    gs.pop();
+    gs.push(40);
+    io::println(str(gs));
+
+    var br: [..]i32 = [1, 2, 3];
+    br.pop();
+    br.push(9);
+    io::println(str(br));
+    io::println(str(br.capacity()));
+
+    var fr: []i32 = [7, 8];
+    io::println(str(fr));
+    io::println(str(fr.len));
+
+    var nested: [+][+]i32 = [];
+    for i in 0..3 {
+        var inner: [+]i32 = [];
+        let v = i as i32;
+        inner.push(v);
+        inner.push(v + 10);
+        nested.push(copy(inner));
+    }
+    for &inner_ref in nested {
+        inner_ref.push(99);
+    }
+    for x in nested {
+        io::println(str(*x));
+    }
+
+    var cloned = copy(nested);
+    nested[0].push(77);
+    io::println(str(nested[0]));
+    io::println(str(cloned[0]));
+
+    var bag = Bag { tag: 5, items: [4, 5] };
+    let first = &bag.items[0];
+    bag.items.push(6);
+    io::println(str(*first));
+    io::println(str(bag.items));
+    io::println(str(bag.tag));
+
+    let seq = make_seq(4, true);
+    let seq2 = make_seq(3, false);
+    io::println(str(seq));
+    io::println(str(seq2));
+    io::println(str(sum_shapes(4)));
+
+    var sl_owner: [+]i32 = [1, 2, 3];
+    let sl: [:]i32 = &sl_owner;
+    let sl_copy = copy(sl);
+    sl_copy[1] = 42;
+    io::println(str(sl));
+    io::println(str(sl_owner));
+
+    let first = first_ref(&sl_owner);
+    sl_owner.push(4);
+    io::println(str(*first));
+
+    var loop_total: i64 = 0;
+    for i in 0..1000 {
+        var tmp: [+]i32 = [];
+        tmp.push(i as i32);
+        loop_total += *first_ref(&tmp) as i64;
+    }
+    io::println(str(loop_total));
+
+    var ubytes: [+]u8 = [10, 20, 30];
+    let usl: [:]u8 = &ubytes;
+    let ucopy = copy(usl);
+    ucopy[0] = 11;
+    io::println(str(ucopy.len));
+    io::println(str(ubytes[0]));
+    var nested_copy_src: [+][+]i32 = [];
+    nested_copy_src.push(copy(ubytes_as_i32()));
+    io::println(str(nested_copy_src.len));
+
+    // Scope rewinds must also happen on `continue`/`break`: without the
+    // restore, millions of loop-local pushes would exhaust the stack.
+    var jump_total: i64 = 0;
+    for j in 0..5000000 {
+        var slot: [+]i64 = [];
+        slot.push(j as i64);
+        if j % 2 == 0 {
+            continue;
+        }
+        if j == 4999999 {
+            jump_total += slot[0];
+            break;
+        }
+        jump_total += slot[0];
+    }
+    io::println(str(jump_total));
+}
+
+fn ubytes_as_i32() -> [+]i32 {
+    [1, 2]
+}

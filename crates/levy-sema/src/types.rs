@@ -171,6 +171,43 @@ impl Ty {
             other => other,
         }
     }
+
+    /// Whether this type is fixed-size (safe to copy implicitly, R7 bounded
+    /// arrays are fixed even though their length varies at runtime).
+    pub fn is_fixed(&self) -> bool {
+        match self.strip_refined() {
+            Ty::Error | Ty::Never | Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_)
+            | Ty::CPtr | Ty::Ref { .. } | Ty::Slice { .. } | Ty::Refined(_)
+            | Ty::Handle(_) => true,
+            Ty::Array { elem, .. } => elem.is_fixed(),
+            Ty::ArraySeq { elem, kind } => {
+                matches!(kind, SeqKindTy::Bounded(Some(_))) && elem.is_fixed()
+            }
+            Ty::Optional(inner) => inner.is_fixed(),
+            Ty::ErrorUnion(ok, err) => ok.is_fixed() && err.is_fixed(),
+            Ty::Tuple(elems) => elems.iter().all(Ty::is_fixed),
+            Ty::Struct(_) => false, // refined below when definitions are available
+            Ty::Enum { .. } => false,
+            Ty::Pool(_) | Ty::Queue(_) | Ty::Fn { .. } => false,
+            Ty::IntLit => true,
+        }
+    }
+
+    /// Non-fixed values require an explicit `copy(x)` before implicit copy.
+    pub fn requires_explicit_copy(&self) -> bool {
+        match self.strip_refined() {
+            Ty::ArraySeq { elem, kind } => {
+                !matches!(kind, SeqKindTy::Bounded(Some(_))) || elem.requires_explicit_copy()
+            }
+            Ty::Array { elem, .. } => elem.requires_explicit_copy(),
+            Ty::Tuple(elems) => elems.iter().any(Ty::requires_explicit_copy),
+            Ty::Optional(inner) => inner.requires_explicit_copy(),
+            Ty::ErrorUnion(a, b) => a.requires_explicit_copy() || b.requires_explicit_copy(),
+            Ty::Struct(_) | Ty::Enum { .. } => true,
+            Ty::Pool(_) | Ty::Queue(_) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +265,7 @@ pub struct FnInfo {
     pub name: String,
     pub params: Vec<ParamInfo>,
     pub ret: Ty,
+    pub is_recursive: bool,
     pub body: Option<NodeId>,
     pub purity: Purity,
     pub span: Span,

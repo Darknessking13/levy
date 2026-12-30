@@ -30,6 +30,8 @@ pub enum IrType {
     Never,
     /// Index into `IrProgram::aggregates` (struct, tuple, or fixed enum).
     Agg(u32),
+    /// Pointer/reference `&T` / `&const T`, index into `IrProgram::refs`.
+    Ref(u32),
 }
 
 impl IrType {
@@ -106,6 +108,17 @@ pub enum IrAggKind {
     Bounded { elem: IrType, elem_size: u64, cap: u64, len_size: u64 },
     /// Slice `[:]T` / `[:]const T`: ABI-compatible with `levy_slice`.
     Slice { elem: IrType, elem_size: u64, is_const: bool },
+    /// Runtime-sized sequence `[]T`, `[..]T`, `[+]T`, `[+-]T`: 32-byte
+    /// header `{ data @0, len @8, cap @16, stack_id @24 }`.
+    DynArray { elem: IrType, elem_size: u64, seq: DynSeqKind },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DynSeqKind {
+    Frozen,
+    Grow,
+    GrowShrink,
+    BoundedRuntime,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +133,7 @@ pub enum ArrayLikeKind {
     Fixed(u64),
     Bounded { cap: u64, len_size: u64 },
     Slice,
+    DynArray { seq: DynSeqKind },
 }
 
 /// Describe an array/slice IR type. `SliceU8` is the built-in byte-slice fast
@@ -149,6 +163,11 @@ pub fn array_like_info(aggs: &[IrAgg], ty: IrType) -> Option<ArrayLikeInfo> {
             elem_size: *elem_size,
             kind: ArrayLikeKind::Slice,
         }),
+        IrAggKind::DynArray { elem, elem_size, seq } => Some(ArrayLikeInfo {
+            elem: *elem,
+            elem_size: *elem_size,
+            kind: ArrayLikeKind::DynArray { seq: *seq },
+        }),
         _ => None,
     }
 }
@@ -162,11 +181,19 @@ pub struct IrAgg {
 }
 
 #[derive(Clone, Debug)]
+pub struct IrRef {
+    pub inner: IrType,
+    pub is_const: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum IrPlace {
     Local(u32, IrType),
     Field { base: Box<IrPlace>, offset: u64, ty: IrType },
     TupleIndex { base: Box<IrPlace>, index: u32, offset: u64, ty: IrType },
     Index { base: Box<IrPlace>, index: Box<IrExpr>, elem_size: u64, checked: bool, ty: IrType },
+    /// `*ptr` as an assignable place (through `&T` / `&mut T`).
+    Deref { base: Box<IrExpr>, ty: IrType },
 }
 
 impl IrPlace {
@@ -176,6 +203,7 @@ impl IrPlace {
             IrPlace::Field { ty, .. } => *ty,
             IrPlace::TupleIndex { ty, .. } => *ty,
             IrPlace::Index { ty, .. } => *ty,
+            IrPlace::Deref { ty, .. } => *ty,
         }
     }
 }
@@ -208,6 +236,9 @@ pub struct IrLocal {
     pub span: Span,
     pub is_param: bool,
     pub fn_node: u32,
+    /// Static data-stack id for non-fixed locals; `None` for ordinary locals.
+    /// `Some(u32::MAX)` is the hidden NRVO destination stack parameter.
+    pub stack_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +260,11 @@ pub struct IrFunction {
     pub signature_span: Span,
     pub is_entry: bool,
     pub fn_node: u32,
+    pub stack_base: u32,
+    pub stack_count: u32,
+    pub temp_stack: u32,
+    pub ret_stack_param: bool,
+    pub nrvo_local: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,6 +272,9 @@ pub struct IrBlock {
     pub stmts: Vec<IrStmt>,
     pub tail: Option<Box<IrExpr>>,
     pub span: Span,
+    /// Static stacks whose locals are declared directly in this block; the
+    /// backend saves/restores their watermark around the block.
+    pub scope_stacks: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +290,7 @@ pub enum IrStmt {
         index_local: Option<u32>,
         iter: IrExpr,
         body: IrBlock,
+        by_ref: bool,
         span: Span,
     },
     Loop { body: IrBlock, span: Span },
@@ -306,7 +346,7 @@ pub enum IrExprKind {
     Unary { op: UnaryOp, expr: Box<IrExpr> },
     Binary { op: BinOp, lhs: Box<IrExpr>, rhs: Box<IrExpr> },
     Cast { expr: Box<IrExpr>, from: IrType, to: IrType, mode: CastMode },
-    Call { def_id: u32, args: Vec<IrExpr> },
+    Call { def_id: u32, args: Vec<IrExpr>, dst_stack: Option<u32> },
     Builtin { kind: BuiltinKind, args: Vec<IrExpr> },
     If { cond: Box<IrExpr>, then_block: IrBlock, else_branch: Option<Box<IrExpr>> },
     Block(IrBlock),
@@ -328,6 +368,27 @@ pub enum IrExprKind {
     },
     /// Implicit array/bounded/slice coercion into a slice type.
     SliceFrom { base: Box<IrExpr> },
+    /// Explicit deep copy (`copy(x)`), allocated on `stack`.
+    Copy { expr: Box<IrExpr>, stack: u32 },
+    /// `&place` / `&const place`.
+    AddrOfPlace(IrPlace),
+    /// `&const expr` where expr is an rvalue temporary.
+    AddrOfExpr { expr: Box<IrExpr> },
+    /// `*r` dereference read.
+    Deref { expr: Box<IrExpr> },
+    /// Runtime-sized array literal directly on a data stack.
+    DynArrayLit { agg: u32, elems: Vec<IrExpr>, stack: u32 },
+    DynArrayRepeat { agg: u32, value: Box<IrExpr>, count: u64, stack: u32 },
+    ArrayPush { base: Box<IrExpr>, value: Box<IrExpr> },
+    ArrayAppend { base: Box<IrExpr>, value: Box<IrExpr> },
+    ArrayPop { base: Box<IrExpr> },
+    ArrayPopN { base: Box<IrExpr>, n: Box<IrExpr> },
+    ArrayTruncate { base: Box<IrExpr>, len: Box<IrExpr> },
+    ArrayClear { base: Box<IrExpr> },
+    ArrayReserve { base: Box<IrExpr>, cap: Box<IrExpr> },
+    ArrayCapacity { base: Box<IrExpr> },
+    ArrayIsEmpty { base: Box<IrExpr> },
+    ArrayIndexOf { base: Box<IrExpr>, value: Box<IrExpr> },
     Sizeof(u64),
 }
 
@@ -337,6 +398,8 @@ pub struct IrProgram {
     pub strings: Vec<Vec<u8>>,
     pub locals: Vec<IrLocal>,
     pub aggregates: Vec<IrAgg>,
+    pub refs: Vec<IrRef>,
+    pub n_stacks: usize,
 }
 
 impl IrProgram {
@@ -477,7 +540,7 @@ fn dump_expr_inline(e: &IrExpr) -> String {
             dump_expr_inline(expr),
             to
         ),
-        IrExprKind::Call { def_id, args } => format!(
+        IrExprKind::Call { def_id, args, .. } => format!(
             "call#{}[{}]",
             def_id,
             args.iter().map(dump_expr_inline).collect::<Vec<_>>().join(", ")
@@ -539,6 +602,30 @@ fn dump_expr_inline(e: &IrExpr) -> String {
             if *inclusive { "=" } else { "" }
         ),
         IrExprKind::SliceFrom { base } => format!("slicefrom({})", dump_expr_inline(base)),
+        IrExprKind::Copy { expr, .. } => format!("copy({})", dump_expr_inline(expr)),
+        IrExprKind::AddrOfPlace(_) => "addr(place)".to_string(),
+        IrExprKind::AddrOfExpr { expr } => format!("addr({})", dump_expr_inline(expr)),
+        IrExprKind::Deref { expr } => format!("*({})", dump_expr_inline(expr)),
+        IrExprKind::DynArrayLit { agg, elems, stack } => format!(
+            "dynarray#{}[{}]@s{}",
+            agg,
+            elems.iter().map(dump_expr_inline).collect::<Vec<_>>().join(", "),
+            stack
+        ),
+        IrExprKind::DynArrayRepeat { agg, value, count, stack } => format!(
+            "dynarray#{}[{}; {}]@s{}",
+            agg, dump_expr_inline(value), count, stack
+        ),
+        IrExprKind::ArrayPush { base, value } => format!("push({}, {})", dump_expr_inline(base), dump_expr_inline(value)),
+        IrExprKind::ArrayAppend { base, value } => format!("append({}, {})", dump_expr_inline(base), dump_expr_inline(value)),
+        IrExprKind::ArrayPop { base } => format!("pop({})", dump_expr_inline(base)),
+        IrExprKind::ArrayPopN { base, n } => format!("pop_n({}, {})", dump_expr_inline(base), dump_expr_inline(n)),
+        IrExprKind::ArrayTruncate { base, len } => format!("truncate({}, {})", dump_expr_inline(base), dump_expr_inline(len)),
+        IrExprKind::ArrayClear { base } => format!("clear({})", dump_expr_inline(base)),
+        IrExprKind::ArrayReserve { base, cap } => format!("reserve({}, {})", dump_expr_inline(base), dump_expr_inline(cap)),
+        IrExprKind::ArrayCapacity { base } => format!("capacity({})", dump_expr_inline(base)),
+        IrExprKind::ArrayIsEmpty { base } => format!("is_empty({})", dump_expr_inline(base)),
+        IrExprKind::ArrayIndexOf { base, value } => format!("index_of({}, {})", dump_expr_inline(base), dump_expr_inline(value)),
         IrExprKind::Sizeof(n) => format!("sizeof={}", n),
     }
 }
@@ -563,6 +650,7 @@ fn ty_tag(t: IrType) -> &'static str {
         IrType::SliceU8 => "slice_u8",
         IrType::Never => "never",
         IrType::Agg(n) => return Box::leak(format!("agg{}", n).into_boxed_str()),
+        IrType::Ref(n) => return Box::leak(format!("ref{}", n).into_boxed_str()),
     }
 }
 
@@ -573,6 +661,8 @@ struct Lower<'a> {
     locals: Vec<IrLocal>,
     aggregates: Vec<IrAgg>,
     agg_keys: HashMap<AggKey, u32>,
+    refs: Vec<IrRef>,
+    ref_keys: HashMap<(IrType, bool), u32>,
     building: HashSet<AggKey>,
     failed: bool,
     current_fn_node: u32,
@@ -580,7 +670,15 @@ struct Lower<'a> {
     added_locals: HashSet<u32>,
     next_synthetic_local: u32,
     bce_loops: Vec<BceLoop>,
+    plan: levy_analysis::StackPlan,
+    current_temp_stack: u32,
+    dest_stack: Option<u32>,
+    current_nrvo_local: Option<u32>,
+    scope_stack_stack: Vec<Vec<u32>>,
+    current_fn_has_ret_stack: bool,
 }
+
+pub const RET_DST_STACK: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum AggKey {
@@ -590,6 +688,7 @@ enum AggKey {
     Array(IrType, u64),
     Bounded(IrType, u64),
     Slice(IrType, bool),
+    DynArray(IrType, DynSeqKind),
 }
 
 #[derive(Clone, Debug)]
@@ -608,6 +707,7 @@ enum BceEnd {
 }
 
 pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
+    let plan = levy_analysis::build_stack_plan(checked);
     let mut l = Lower {
         checked,
         diags: Vec::new(),
@@ -615,6 +715,8 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         locals: Vec::new(),
         aggregates: Vec::new(),
         agg_keys: HashMap::new(),
+        refs: Vec::new(),
+        ref_keys: HashMap::new(),
         building: HashSet::new(),
         failed: false,
         current_fn_node: u32::MAX,
@@ -622,6 +724,12 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         added_locals: HashSet::new(),
         next_synthetic_local: checked.locals.len() as u32,
         bce_loops: Vec::new(),
+        plan,
+        current_temp_stack: 0,
+        dest_stack: None,
+        current_nrvo_local: None,
+        scope_stack_stack: Vec::new(),
+        current_fn_has_ret_stack: false,
     };
     l.check_value_cycles();
     if !l.diags.is_empty() {
@@ -631,6 +739,8 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
                 strings: Vec::new(),
                 locals: Vec::new(),
                 aggregates: Vec::new(),
+                refs: Vec::new(),
+                n_stacks: 1,
             },
             l.diags,
         );
@@ -654,6 +764,8 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
             strings: l.strings,
             locals: l.locals,
             aggregates: l.aggregates,
+            refs: l.refs,
+            n_stacks: l.plan.n_stacks as usize,
         },
         l.diags,
     )
@@ -802,6 +914,7 @@ impl<'a> Lower<'a> {
             IrType::I64 | IrType::U64 | IrType::Isize | IrType::Usize | IrType::F64 => (8, 8),
             IrType::CPtr => (8, 8),
             IrType::SliceU8 => (16, 8),
+            IrType::Ref(_) => (8, 8),
             IrType::Agg(_) => (0, 1),
         }
     }
@@ -884,19 +997,33 @@ impl<'a> Lower<'a> {
                 let et = self.ir_type(elem, span)?;
                 self.intern_array(et, *len, span)
             }
-            Ty::ArraySeq { elem, kind } => match kind {
-                levy_sema::types::SeqKindTy::Bounded(Some(cap)) => {
-                    let et = self.ir_type(elem, span)?;
-                    self.intern_bounded(et, *cap, span)
-                }
-                _ => {
-                    self.unsupported_type(ty.strip_refined(), span);
-                    None
+            Ty::ArraySeq { elem, kind } => {
+                let et = self.ir_type(elem, span)?;
+                match kind {
+                    levy_sema::types::SeqKindTy::Bounded(Some(cap)) => {
+                        self.intern_bounded(et, *cap, span)
+                    }
+                    levy_sema::types::SeqKindTy::Frozen => {
+                        self.intern_dyn(et, DynSeqKind::Frozen, span)
+                    }
+                    levy_sema::types::SeqKindTy::Grow => {
+                        self.intern_dyn(et, DynSeqKind::Grow, span)
+                    }
+                    levy_sema::types::SeqKindTy::GrowShrink => {
+                        self.intern_dyn(et, DynSeqKind::GrowShrink, span)
+                    }
+                    levy_sema::types::SeqKindTy::Bounded(None) => {
+                        self.intern_dyn(et, DynSeqKind::BoundedRuntime, span)
+                    }
                 }
             },
             Ty::Slice { is_const, inner } => {
                 let et = self.ir_type(inner, span)?;
                 self.intern_slice(et, *is_const, span)
+            }
+            Ty::Ref { is_const, inner } => {
+                let it = self.ir_type(inner, span)?;
+                Some(self.intern_ref(it, *is_const))
             }
             Ty::Error => None,
             other => {
@@ -1155,6 +1282,25 @@ impl<'a> Lower<'a> {
         Some(IrType::Agg(idx))
     }
 
+    fn intern_dyn(&mut self, elem: IrType, seq: DynSeqKind, span: Span) -> Option<IrType> {
+        let key = AggKey::DynArray(elem, seq);
+        if let Some(&id) = self.agg_keys.get(&key) {
+            return Some(IrType::Agg(id));
+        }
+        let _ = span;
+        let (elem_size, _) = self.ir_size_align(elem);
+        let idx = self.aggregates.len() as u32;
+        let c_name = self.unique_c_name(&format!("Dyn_{}", idx), idx);
+        self.aggregates.push(IrAgg {
+            c_name,
+            size: 32,
+            align: 8,
+            kind: IrAggKind::DynArray { elem, elem_size, seq },
+        });
+        self.agg_keys.insert(key, idx);
+        Some(IrType::Agg(idx))
+    }
+
     fn intern_slice(&mut self, elem: IrType, is_const: bool, span: Span) -> Option<IrType> {
         let key = AggKey::Slice(elem, is_const);
         if let Some(&id) = self.agg_keys.get(&key) {
@@ -1174,6 +1320,17 @@ impl<'a> Lower<'a> {
         Some(IrType::Agg(idx))
     }
 
+    fn intern_ref(&mut self, inner: IrType, is_const: bool) -> IrType {
+        let key = (inner, is_const);
+        if let Some(&id) = self.ref_keys.get(&key) {
+            return IrType::Ref(id);
+        }
+        let id = self.refs.len() as u32;
+        self.refs.push(IrRef { inner, is_const });
+        self.ref_keys.insert(key, id);
+        IrType::Ref(id)
+    }
+
     fn array_like(&self, t: IrType) -> Option<ArrayLikeInfo> {
         array_like_info(&self.aggregates, t)
     }
@@ -1186,7 +1343,8 @@ impl<'a> Lower<'a> {
                 IrAggKind::Enum { .. }
                 | IrAggKind::Array { .. }
                 | IrAggKind::Bounded { .. }
-                | IrAggKind::Slice { .. } => None,
+                | IrAggKind::Slice { .. }
+                | IrAggKind::DynArray { .. } => None,
             },
             _ => None,
         }
@@ -1218,10 +1376,19 @@ impl<'a> Lower<'a> {
         self.failed = false;
         self.current_fn_node = fn_node.0;
         let span = info.span;
+        let ret_stack_param = levy_analysis::type_needs_stack(self.checked, &info.ret);
+        self.current_fn_has_ret_stack = ret_stack_param;
+        self.current_temp_stack = self.plan.temp_stack.get(&fn_node.0).copied().unwrap_or(0);
         let ret = match self.ir_type(&info.ret, info.signature_span) {
             Some(t) => t,
             None => return None,
         };
+        let nrvo_local = if ret_stack_param {
+            info.body.and_then(|b| self.find_nrvo_local(module, b, &info.ret, fn_node.0))
+        } else {
+            None
+        };
+        self.current_nrvo_local = nrvo_local;
         let mut params = Vec::new();
         for p in &info.params {
             let Some(t) = self.ir_type(&p.ty, p.span) else {
@@ -1243,6 +1410,10 @@ impl<'a> Lower<'a> {
             params.push(IrParam { local: p.local.0, ty: t });
         }
         self.current_ret_ty = Some(info.ret.clone());
+        let saved_dest = self.dest_stack;
+        if ret_stack_param {
+            self.dest_stack = Some(RET_DST_STACK);
+        }
         let body = info.body.map(|b| {
             let mut blk = self.lower_block(module, b);
             if let Some(tail_node) = self
@@ -1269,11 +1440,17 @@ impl<'a> Lower<'a> {
             }
             blk
         });
+        self.dest_stack = saved_dest;
         self.current_ret_ty = None;
+        self.current_nrvo_local = None;
+        self.current_fn_has_ret_stack = false;
         if self.failed {
             return None;
         }
         let is_entry = module == self.checked.loaded.entry && info.name == "main";
+        let stack_base = self.plan.fn_base.get(&fn_node.0).copied().unwrap_or(0);
+        let stack_count = self.plan.fn_count.get(&fn_node.0).copied().unwrap_or(1);
+        let temp_stack = self.plan.temp_stack.get(&fn_node.0).copied().unwrap_or(stack_base);
         Some(IrFunction {
             def_id,
             module,
@@ -1286,12 +1463,149 @@ impl<'a> Lower<'a> {
             signature_span: info.signature_span,
             is_entry,
             fn_node: fn_node.0,
+            stack_base,
+            stack_count,
+            temp_stack,
+            ret_stack_param,
+            nrvo_local,
         })
+    }
+
+    fn find_nrvo_local(&self, module: usize, body: levy_ast::NodeId, ret_ty: &Ty, fn_node: u32) -> Option<u32> {
+        fn walk(
+            checked: &CheckedProgram,
+            module: usize,
+            node: levy_ast::NodeId,
+            out: &mut Vec<u32>,
+        ) {
+            let ast = &checked.loaded.modules[module].ast;
+            match ast.kind(node) {
+                levy_ast::NodeKind::Block(b) => {
+                    for &s in &b.stmts {
+                        walk(checked, module, s, out);
+                    }
+                    if let Some(t) = b.tail {
+                        walk(checked, module, t, out);
+                    }
+                }
+                levy_ast::NodeKind::Stmt(st) => match st {
+                    levy_ast::StmtKind::Let { init, .. } => {
+                        if let Some(i) = init {
+                            walk(checked, module, *i, out);
+                        }
+                    }
+                    levy_ast::StmtKind::Assign { lhs, rhs, .. } => {
+                        walk(checked, module, *lhs, out);
+                        walk(checked, module, *rhs, out);
+                    }
+                    levy_ast::StmtKind::Expr { expr, .. } => walk(checked, module, *expr, out),
+                    levy_ast::StmtKind::Defer { body, .. } => walk(checked, module, *body, out),
+                    levy_ast::StmtKind::Guard { kind, .. } => match kind {
+                        levy_ast::GuardKind::Let { expr, else_block, .. } => {
+                            walk(checked, module, *expr, out);
+                            walk(checked, module, *else_block, out);
+                        }
+                        levy_ast::GuardKind::Expr { cond, else_block, .. } => {
+                            walk(checked, module, *cond, out);
+                            if let Some(e) = else_block {
+                                walk(checked, module, *e, out);
+                            }
+                        }
+                    },
+                    levy_ast::StmtKind::Assert { cond, .. } => walk(checked, module, *cond, out),
+                },
+                levy_ast::NodeKind::Expr(e) => match e {
+                    levy_ast::ExprKind::Return(Some(inner)) => {
+                        let id = match ast.expr(*inner) {
+                            levy_ast::ExprKind::Path { qual, .. } if qual.len() == 1 => {
+                                match checked.resolution(module, *inner) {
+                                    Resolution::Local(l) => l.0,
+                                    _ => u32::MAX,
+                                }
+                            }
+                            _ => u32::MAX,
+                        };
+                        out.push(id);
+                        walk(checked, module, *inner, out);
+                    }
+                    levy_ast::ExprKind::Return(None) => out.push(u32::MAX),
+                    levy_ast::ExprKind::Block(b) => walk(checked, module, *b, out),
+                    levy_ast::ExprKind::If { cond, then_block, else_branch, .. } => {
+                        walk(checked, module, *cond, out);
+                        walk(checked, module, *then_block, out);
+                        if let Some(e) = else_branch {
+                            walk(checked, module, *e, out);
+                        }
+                    }
+                    levy_ast::ExprKind::Match { scrut, arms } => {
+                        walk(checked, module, *scrut, out);
+                        for &a in arms {
+                            if let levy_ast::NodeKind::MatchArm(arm) = ast.kind(a) {
+                                walk(checked, module, arm.body, out);
+                            }
+                        }
+                    }
+                    levy_ast::ExprKind::While { cond, body, .. } => {
+                        walk(checked, module, *cond, out);
+                        walk(checked, module, *body, out);
+                    }
+                    levy_ast::ExprKind::Loop { body } => walk(checked, module, *body, out),
+                    levy_ast::ExprKind::For { iter, range_end, body, .. } => {
+                        walk(checked, module, *iter, out);
+                        if let Some((e, _)) = range_end {
+                            walk(checked, module, *e, out);
+                        }
+                        walk(checked, module, *body, out);
+                    }
+                    levy_ast::ExprKind::Binary { lhs, rhs, .. } => {
+                        walk(checked, module, *lhs, out);
+                        walk(checked, module, *rhs, out);
+                    }
+                    levy_ast::ExprKind::Unary { expr, .. } => walk(checked, module, *expr, out),
+                    levy_ast::ExprKind::Call { callee, args } => {
+                        walk(checked, module, *callee, out);
+                        for &a in args {
+                            walk(checked, module, a, out);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let mut ids = Vec::new();
+        walk(self.checked, module, body, &mut ids);
+        // Also include the function body tail as a return path.
+        if let Some(b) = self.checked.loaded.modules[module].ast.block(body) {
+            if let Some(t) = b.tail {
+                if let levy_ast::ExprKind::Path { qual, .. } = self.checked.loaded.modules[module].ast.expr(t) {
+                    if qual.len() == 1 {
+                        if let Resolution::Local(l) = self.checked.resolution(module, t) {
+                            ids.push(l.0);
+                        }
+                    }
+                } else if !matches!(self.checked.loaded.modules[module].ast.expr(t), levy_ast::ExprKind::Return(_)) {
+                    ids.push(u32::MAX);
+                }
+            }
+        }
+        let first = *ids.first()?;
+        if first == u32::MAX || ids.iter().any(|x| *x != first) {
+            return None;
+        }
+        let l = self.checked.locals.get(first as usize)?;
+        if l.fn_node.map(|n| n.0) != Some(fn_node) {
+            return None;
+        }
+        if l.ty != *ret_ty {
+            return None;
+        }
+        Some(first)
     }
 
     fn coerce_to(
         &mut self,
-        module: usize,
+        _module: usize,
         e: IrExpr,
         from: &Ty,
         to: &Ty,
@@ -1302,7 +1616,13 @@ impl<'a> Lower<'a> {
         if from_s.is_error() || to_s.is_error() || from_s == to_s {
             return Some(e);
         }
-        if matches!(from_s, Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. })
+        let ref_to_array = matches!(
+            from_s,
+            Ty::Ref { inner, .. }
+                if matches!(inner.strip_refined(), Ty::Array { .. } | Ty::ArraySeq { .. })
+        );
+        if (matches!(from_s, Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. })
+            || ref_to_array)
             && matches!(to_s, Ty::Slice { .. })
         {
             let target_ty = self.ir_type(to, span)?;
@@ -1431,6 +1751,7 @@ impl<'a> Lower<'a> {
             .cloned()
             .unwrap_or(levy_ast::Block { stmts: Vec::new(), tail: None, span: Span::dummy() });
         let mut stmts = Vec::new();
+        self.scope_stack_stack.push(Vec::new());
         for sid in b.stmts {
             if self.failed {
                 break;
@@ -1445,7 +1766,10 @@ impl<'a> Lower<'a> {
                     levy_ast::ExprKind::Return(_)
                     | levy_ast::ExprKind::Break(_)
                     | levy_ast::ExprKind::Continue
-                    | levy_ast::ExprKind::Bail { .. } => {
+                    | levy_ast::ExprKind::Bail { .. }
+                    | levy_ast::ExprKind::For { .. }
+                    | levy_ast::ExprKind::While { .. }
+                    | levy_ast::ExprKind::Loop { .. } => {
                         self.lower_stmt_expr(module, tid, &mut stmts);
                     }
                     _ => {
@@ -1454,7 +1778,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        IrBlock { stmts, tail, span: b.span }
+        let scope_stacks = self.scope_stack_stack.pop().unwrap_or_default();
+        IrBlock { stmts, tail, span: b.span, scope_stacks }
     }
 
     fn ensure_local_with_ty(
@@ -1470,6 +1795,11 @@ impl<'a> Lower<'a> {
             return;
         }
         self.added_locals.insert(id);
+        let stack_id = if self.current_nrvo_local == Some(id) && self.current_fn_has_ret_stack {
+            Some(RET_DST_STACK)
+        } else {
+            self.plan.local_stack(levy_sema::types::LocalId(id))
+        };
         self.locals.push(IrLocal {
             id,
             name: name.to_string(),
@@ -1477,6 +1807,7 @@ impl<'a> Lower<'a> {
             span,
             is_param,
             fn_node,
+            stack_id,
         });
     }
 
@@ -1499,11 +1830,6 @@ impl<'a> Lower<'a> {
         self.next_synthetic_local += 1;
         self.ensure_local_with_ty(id, ty, name, span, false, self.current_fn_node);
         id
-    }
-
-    fn new_synthetic_expr_local(&mut self, ty: IrType, name: &str, span: Span, span_expr: Span) -> IrExpr {
-        let id = self.new_synthetic_local(ty, name, span);
-        IrExpr { kind: IrExprKind::Local(id), ty, span: span_expr }
     }
 
     fn find_local_by_span(&self, module: usize, name: &str, span: Span) -> Option<LocalId> {
@@ -1539,13 +1865,28 @@ impl<'a> Lower<'a> {
                     let ldecl = self.checked.local(local).decl_span;
                     let lfn = self.checked.local(local).fn_node.map(|n| n.0).unwrap_or(self.current_fn_node);
                     self.ensure_local_with_ty(local.0, ity, &lname, ldecl, false, lfn);
+                    let lid_stack = self.locals.iter().find(|l| l.id == local.0).and_then(|l| l.stack_id);
+                    if let Some(sid) = lid_stack {
+                        if sid != RET_DST_STACK {
+                            if let Some(top) = self.scope_stack_stack.last_mut() {
+                                if !top.contains(&sid) {
+                                    top.push(sid);
+                                }
+                            }
+                        }
+                    }
+                    let saved_dest = self.dest_stack;
+                    if lid_stack.is_some() {
+                        self.dest_stack = lid_stack;
+                    }
                     let init_ir = match init {
                         Some(e) => match self.lower_expr_as(module, e, &lty) {
                             Some(x) => Some(x),
-                            None => return,
+                            None => { self.dest_stack = saved_dest; return; }
                         },
                         None => None,
                     };
+                    self.dest_stack = saved_dest;
                     let _ = (kind, ity);
                     out.push(IrStmt::Let { local: local.0, init: init_ir, span });
                     return;
@@ -1579,7 +1920,15 @@ impl<'a> Lower<'a> {
                 if matches!(lhs_ast, levy_ast::ExprKind::Path { .. }) {
                     if let Resolution::Local(local) = self.checked.resolution(module, lhs) {
                         let lty = self.checked.local(local).ty.clone();
-                        let Some(r) = self.lower_expr_as(module, rhs, &lty) else { return };
+                        self.ensure_local(local.0, span);
+                        let lid_stack = self.locals.iter().find(|l| l.id == local.0).and_then(|l| l.stack_id);
+                        let saved_dest = self.dest_stack;
+                        if lid_stack.is_some() {
+                            self.dest_stack = lid_stack;
+                        }
+                        let r = self.lower_expr_as(module, rhs, &lty);
+                        self.dest_stack = saved_dest;
+                        let Some(r) = r else { return };
                         out.push(IrStmt::Assign { local: local.0, op, rhs: r, span });
                         return;
                     }
@@ -1700,6 +2049,22 @@ impl<'a> Lower<'a> {
         let span = ast.span(expr);
         match ek {
             levy_ast::ExprKind::Return(e) => {
+                let saved_dest = self.dest_stack;
+                if self.current_fn_has_ret_stack {
+                    self.dest_stack = Some(RET_DST_STACK);
+                }
+                let mut is_nrvo = false;
+                if let Some(v) = e {
+                    if let levy_ast::ExprKind::Path { qual, .. } = ast.expr(v) {
+                        if qual.len() == 1 {
+                            if let Resolution::Local(l) = self.checked.resolution(module, v) {
+                                if self.current_nrvo_local == Some(l.0) {
+                                    is_nrvo = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 let x = match e {
                     Some(v) => {
                         let x = if let Some(ret) = self.current_ret_ty.clone() {
@@ -1708,12 +2073,22 @@ impl<'a> Lower<'a> {
                             self.lower_expr(module, v)
                         };
                         match x {
-                            Some(x) => Some(x),
-                            None => return,
+                            Some(mut x) => {
+                                if self.current_fn_has_ret_stack && !is_nrvo && matches!(x.kind, IrExprKind::Local(_)) {
+                                    x = IrExpr {
+                                        ty: x.ty,
+                                        span: x.span,
+                                        kind: IrExprKind::Copy { expr: Box::new(x), stack: RET_DST_STACK },
+                                    };
+                                }
+                                Some(x)
+                            }
+                            None => { self.dest_stack = saved_dest; return; }
                         }
                     }
                     None => None,
                 };
+                self.dest_stack = saved_dest;
                 out.push(IrStmt::Return { expr: x, span });
             }
             levy_ast::ExprKind::Break(e) => {
@@ -1816,7 +2191,11 @@ impl<'a> Lower<'a> {
                         }
                     } else { None };
                     let b = self.lower_block(module, body);
-                    out.push(IrStmt::ForEach { local, index_local, iter: iter_ir, body: b, span });
+                    let by_ref = binding.by_ref || local
+                        .and_then(|id| self.locals.iter().find(|l| l.id == id).map(|l| l.ty))
+                        .map(|t| matches!(t, IrType::Ref(_)))
+                        .unwrap_or(false);
+                    out.push(IrStmt::ForEach { local, index_local, iter: iter_ir, body: b, by_ref, span });
                 }
             }
             levy_ast::ExprKind::Block(bnode) => {
@@ -1839,6 +2218,30 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn lower_base_place(
+        &mut self,
+        module: usize,
+        base: levy_ast::NodeId,
+        span: Span,
+    ) -> Option<(IrPlace, Ty)> {
+        let bty = self.checked.node_ty(module, base).clone();
+        match bty.strip_refined() {
+            Ty::Ref { inner, .. } => {
+                let inner_ty = (**inner).clone();
+                let ir_inner = self.ir_type(&inner_ty, span)?;
+                let ptr = self.lower_expr(module, base)?;
+                Some((
+                    IrPlace::Deref { base: Box::new(ptr), ty: ir_inner },
+                    inner_ty.deref_for_access().clone(),
+                ))
+            }
+            _ => {
+                let bp = self.lower_place(module, base)?;
+                Some((bp, bty.deref_for_access().clone()))
+            }
+        }
+    }
+
     fn lower_place(&mut self, module: usize, node: levy_ast::NodeId) -> Option<IrPlace> {
         let ast = &self.checked.loaded.modules[module].ast;
         let ek = ast.expr(node).clone();
@@ -1857,9 +2260,14 @@ impl<'a> Lower<'a> {
                 self.ensure_local_with_ty(l.0, ity, &lname, ldecl, false, lfn);
                 Some(IrPlace::Local(l.0, ity))
             }
+            levy_ast::ExprKind::Unary { op: levy_ast::UnaryOp::Deref, expr } => {
+                let ptr = self.lower_expr(module, expr)?;
+                let fty = self.checked.node_ty(module, node).clone();
+                let ity = self.ir_type(&fty, span)?;
+                Some(IrPlace::Deref { base: Box::new(ptr), ty: ity })
+            }
             levy_ast::ExprKind::Field { base, name } => {
-                let bp = self.lower_place(module, base)?;
-                let bty = self.checked.node_ty(module, base).clone();
+                let (bp, bty) = self.lower_base_place(module, base, span)?;
                 let agg_ty = self.ir_type(&bty, span)?;
                 let Some(offset) = self.field_offset(agg_ty, &name.text, span) else {
                     self.not_impl("M6", "field access in generated code", span);
@@ -1870,8 +2278,7 @@ impl<'a> Lower<'a> {
                 Some(IrPlace::Field { base: Box::new(bp), offset, ty: ity })
             }
             levy_ast::ExprKind::TupleIndex { base, index } => {
-                let bp = self.lower_place(module, base)?;
-                let bty = self.checked.node_ty(module, base).clone();
+                let (bp, bty) = self.lower_base_place(module, base, span)?;
                 let agg_ty = self.ir_type(&bty, span)?;
                 let Some((offset, fity)) = self.tuple_field_offset(agg_ty, index) else {
                     self.not_impl("M6", "tuple indexing in generated code", span);
@@ -1880,8 +2287,7 @@ impl<'a> Lower<'a> {
                 Some(IrPlace::TupleIndex { base: Box::new(bp), index, offset, ty: fity })
             }
             levy_ast::ExprKind::Index { base, index } => {
-                let bp = self.lower_place(module, base)?;
-                let bty = self.checked.node_ty(module, base).clone();
+                let (bp, bty) = self.lower_base_place(module, base, span)?;
                 let b_ir = self.ir_type(&bty, span)?;
                 let info = self.array_like(b_ir)?;
                 let idx = self.lower_expr(module, index)?;
@@ -1959,8 +2365,37 @@ impl<'a> Lower<'a> {
                 }
             },
             levy_ast::ExprKind::Unary { op, expr } => {
-                let e = self.lower_expr(module, expr)?;
-                IrExprKind::Unary { op, expr: Box::new(e) }
+                match op {
+                    levy_ast::UnaryOp::Deref => {
+                        let e = self.lower_expr(module, expr)?;
+                        IrExprKind::Deref { expr: Box::new(e) }
+                    }
+                    levy_ast::UnaryOp::Addr | levy_ast::UnaryOp::AddrConst => {
+                        let place_like = matches!(
+                            self.checked.loaded.modules[module].ast.expr(expr),
+                            levy_ast::ExprKind::Path { .. }
+                                | levy_ast::ExprKind::Field { .. }
+                                | levy_ast::ExprKind::TupleIndex { .. }
+                                | levy_ast::ExprKind::Index { .. }
+                                | levy_ast::ExprKind::Unary { op: levy_ast::UnaryOp::Deref, .. }
+                        );
+                        if place_like {
+                            if let Some(place) = self.lower_place(module, expr) {
+                                IrExprKind::AddrOfPlace(place)
+                            } else {
+                                let e = self.lower_expr(module, expr)?;
+                                IrExprKind::AddrOfExpr { expr: Box::new(e) }
+                            }
+                        } else {
+                            let e = self.lower_expr(module, expr)?;
+                            IrExprKind::AddrOfExpr { expr: Box::new(e) }
+                        }
+                    }
+                    _ => {
+                        let e = self.lower_expr(module, expr)?;
+                        IrExprKind::Unary { op, expr: Box::new(e) }
+                    }
+                }
             }
             levy_ast::ExprKind::Binary { op, lhs, rhs, .. } => {
                 if op == levy_ast::BinOp::Coalesce {
@@ -2005,7 +2440,8 @@ impl<'a> Lower<'a> {
                 let callee_ast = self.checked.loaded.modules[module].ast.expr(callee).clone();
                 if let levy_ast::ExprKind::Field { base, name } = &callee_ast {
                     let bty = self.checked.node_ty(module, *base).clone();
-                    if matches!(bty.strip_refined(), Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. }) {
+                    let acc_ty = bty.deref_for_access().clone();
+                    if matches!(acc_ty.strip_refined(), Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. }) {
                         if name.text == "len" {
                             let b = self.lower_expr(module, *base)?;
                             return Some(IrExpr {
@@ -2014,8 +2450,91 @@ impl<'a> Lower<'a> {
                                 span,
                             });
                         }
-                        self.not_impl("M8", &format!("array method `.{}()`", name.text), span);
-                        return None;
+                        let elem_ty = match acc_ty.strip_refined() {
+                            Ty::Array { elem, .. }
+                            | Ty::ArraySeq { elem, .. }
+                            | Ty::Slice { inner: elem, .. } => (**elem).clone(),
+                            _ => Ty::Error,
+                        };
+                        let b = {
+                            let ast = &self.checked.loaded.modules[module].ast;
+                            let is_lvalue_place = matches!(
+                                ast.expr(*base),
+                                levy_ast::ExprKind::Index { .. }
+                                    | levy_ast::ExprKind::Field { .. }
+                                    | levy_ast::ExprKind::TupleIndex { .. }
+                                    | levy_ast::ExprKind::Unary { op: levy_ast::UnaryOp::Deref, .. }
+                            );
+                            if is_lvalue_place {
+                                if let Some(place) = self.lower_place(module, *base) {
+                                    let pty = place.ty();
+                                    IrExpr {
+                                        kind: IrExprKind::PlaceRead(place),
+                                        ty: pty,
+                                        span,
+                                    }
+                                } else {
+                                    self.lower_expr(module, *base)?
+                                }
+                            } else {
+                                self.lower_expr(module, *base)?
+                            }
+                        };
+                        let kind = match name.text.as_str() {
+                            "push" => {
+                                let v = match args.first() {
+                                    Some(a) => self.lower_expr_as(module, *a, &elem_ty)?,
+                                    None => self.zero_expr(ty, span),
+                                };
+                                IrExprKind::ArrayPush { base: Box::new(b), value: Box::new(v) }
+                            }
+                            "append" => {
+                                let src_ty = Ty::Slice { is_const: true, inner: Box::new(elem_ty) };
+                                let v = match args.first() {
+                                    Some(a) => self.lower_expr_as(module, *a, &src_ty)?,
+                                    None => self.zero_expr(ty, span),
+                                };
+                                IrExprKind::ArrayAppend { base: Box::new(b), value: Box::new(v) }
+                            }
+                            "pop" => IrExprKind::ArrayPop { base: Box::new(b) },
+                            "pop_n" => {
+                                let n = match args.first() {
+                                    Some(a) => self.lower_expr_as(module, *a, &Ty::Int(IntTy::I64))?,
+                                    None => self.zero_expr(IrType::I64, span),
+                                };
+                                IrExprKind::ArrayPopN { base: Box::new(b), n: Box::new(n) }
+                            }
+                            "truncate" => {
+                                let n = match args.first() {
+                                    Some(a) => self.lower_expr_as(module, *a, &Ty::Int(IntTy::I64))?,
+                                    None => self.zero_expr(IrType::I64, span),
+                                };
+                                IrExprKind::ArrayTruncate { base: Box::new(b), len: Box::new(n) }
+                            }
+                            "clear" => IrExprKind::ArrayClear { base: Box::new(b) },
+                            "reserve" => {
+                                let n = match args.first() {
+                                    Some(a) => self.lower_expr_as(module, *a, &Ty::Int(IntTy::I64))?,
+                                    None => self.zero_expr(IrType::I64, span),
+                                };
+                                IrExprKind::ArrayReserve { base: Box::new(b), cap: Box::new(n) }
+                            }
+                            "capacity" => IrExprKind::ArrayCapacity { base: Box::new(b) },
+                            "is_empty" => IrExprKind::ArrayIsEmpty { base: Box::new(b) },
+                            "index_of" => {
+                                let vty = Ty::Ref { is_const: true, inner: Box::new(elem_ty) };
+                                let v = match args.first() {
+                                    Some(a) => self.lower_expr_as(module, *a, &vty)?,
+                                    None => self.zero_expr(IrType::CPtr, span),
+                                };
+                                IrExprKind::ArrayIndexOf { base: Box::new(b), value: Box::new(v) }
+                            }
+                            other => {
+                                self.not_impl("M8", &format!("array method `.{}()`", other), span);
+                                return None;
+                            }
+                        };
+                        return Some(IrExpr { kind, ty, span });
                     }
                 }
                 if let levy_ast::ExprKind::TypeApply { base, args: targs } = &callee_ast {
@@ -2075,12 +2594,26 @@ impl<'a> Lower<'a> {
                                 let mut iargs = Vec::new();
                                 for (i, a) in args.iter().enumerate() {
                                     if let Some(p) = fn_info.params.get(i) {
-                                        iargs.push(self.lower_expr_as(module, *a, &p.ty)?);
+                                        let saved = self.dest_stack;
+                                        if levy_analysis::type_needs_stack(self.checked, &p.ty) {
+                                            // By-value non-fixed argument rvalue is built on a temp stack.
+                                            if self.dest_stack.is_none() {
+                                                self.dest_stack = Some(self.current_temp_stack);
+                                            }
+                                        }
+                                        let arg = self.lower_expr_as(module, *a, &p.ty);
+                                        self.dest_stack = saved;
+                                        iargs.push(arg?);
                                     } else {
                                         iargs.push(self.lower_expr(module, *a)?);
                                     }
                                 }
-                                IrExprKind::Call { def_id: def.0, args: iargs }
+                                let dst_stack = if levy_analysis::type_needs_stack(self.checked, &fn_info.ret) {
+                                    Some(self.dest_stack.unwrap_or(self.current_temp_stack))
+                                } else {
+                                    None
+                                };
+                                IrExprKind::Call { def_id: def.0, args: iargs, dst_stack }
                             }
                             _ => {
                                 self.not_impl("M6", "struct/enum constructors in generated code", span);
@@ -2139,14 +2672,21 @@ impl<'a> Lower<'a> {
                     IrExprKind::EnumLit { agg, variant, fields: Vec::new() }
                 } else {
                     let bty = self.checked.node_ty(module, base).clone();
+                    let acc_ty = bty.deref_for_access().clone();
                     if name.text == "len"
                         && matches!(
-                            bty.strip_refined(),
+                            acc_ty.strip_refined(),
                             Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. }
                         )
                     {
                         let b = self.lower_expr(module, base)?;
                         IrExprKind::Len { base: Box::new(b) }
+                    } else if matches!(bty.strip_refined(), Ty::Ref { .. }) {
+                        let Some(place) = self.lower_place(module, node) else {
+                            self.not_impl("M8", "field access through reference", span);
+                            return None;
+                        };
+                        IrExprKind::PlaceRead(place)
                     } else {
                         let b = self.lower_expr(module, base)?;
                         let agg_ty = self.ir_type(&bty, span)?;
@@ -2159,20 +2699,38 @@ impl<'a> Lower<'a> {
                 }
             }
             levy_ast::ExprKind::TupleIndex { base, index } => {
-                let b = self.lower_expr(module, base)?;
-                let bty = self.checked.node_ty(module, base).clone();
-                let agg_ty = self.ir_type(&bty, span)?;
-                let Some((offset, _)) = self.tuple_field_offset(agg_ty, index) else {
-                    self.not_impl("M6", "tuple indexing in generated code", span);
-                    return None;
-                };
-                IrExprKind::Field { base: Box::new(b), offset }
+                let bty0 = self.checked.node_ty(module, base).clone();
+                if matches!(bty0.strip_refined(), Ty::Ref { .. }) {
+                    let Some(place) = self.lower_place(module, node) else {
+                        self.not_impl("M8", "tuple access through reference", span);
+                        return None;
+                    };
+                    IrExprKind::PlaceRead(place)
+                } else {
+                    let b = self.lower_expr(module, base)?;
+                    let bty = self.checked.node_ty(module, base).clone();
+                    let agg_ty = self.ir_type(&bty, span)?;
+                    let Some((offset, _)) = self.tuple_field_offset(agg_ty, index) else {
+                        self.not_impl("M6", "tuple indexing in generated code", span);
+                        return None;
+                    };
+                    IrExprKind::Field { base: Box::new(b), offset }
+                }
             }
             levy_ast::ExprKind::Index { base, index } => {
-                let b = self.lower_expr(module, base)?;
-                let idx = self.lower_expr(module, index)?;
-                let checked = !self.bce_safe_index(module, base, index);
-                IrExprKind::Index { base: Box::new(b), index: Box::new(idx), checked }
+                let bty0 = self.checked.node_ty(module, base).clone();
+                if matches!(bty0.strip_refined(), Ty::Ref { .. }) {
+                    let Some(place) = self.lower_place(module, node) else {
+                        self.not_impl("M8", "index through reference", span);
+                        return None;
+                    };
+                    IrExprKind::PlaceRead(place)
+                } else {
+                    let b = self.lower_expr(module, base)?;
+                    let idx = self.lower_expr(module, index)?;
+                    let checked = !self.bce_safe_index(module, base, index);
+                    IrExprKind::Index { base: Box::new(b), index: Box::new(idx), checked }
+                }
             }
             levy_ast::ExprKind::Slice { base, lo, hi, inclusive } => {
                 let b = self.lower_expr(module, base)?;
@@ -2303,9 +2861,10 @@ impl<'a> Lower<'a> {
             levy_ast::ExprKind::Builtin(b) => {
                 match b {
                     levy_ast::Builtin::Default { .. } => IrExprKind::Zero,
-                    levy_ast::Builtin::Copy(_) => {
-                        self.not_impl("M8", "`copy(...)`", span);
-                        return None;
+                    levy_ast::Builtin::Copy(inner) => {
+                        let e = self.lower_expr(module, inner)?;
+                        let stack = self.dest_stack.unwrap_or(self.current_temp_stack);
+                        IrExprKind::Copy { expr: Box::new(e), stack }
                     }
                     levy_ast::Builtin::Sizeof(t) => {
                         let t_sema = self.checked.node_ty(module, t).clone();
@@ -2317,6 +2876,7 @@ impl<'a> Lower<'a> {
                                     len_size.saturating_add(info.elem_size.saturating_mul(cap))
                                 }
                                 ArrayLikeKind::Slice => 16,
+                                ArrayLikeKind::DynArray { .. } => 32,
                             }
                         } else {
                             self.ir_size_align(ity).0
@@ -2384,7 +2944,7 @@ impl<'a> Lower<'a> {
             }
         } else {
             IrExpr {
-                kind: IrExprKind::Block(IrBlock { stmts: Vec::new(), tail: None, span }),
+                kind: IrExprKind::Block(IrBlock { stmts: Vec::new(), tail: None, span, scope_stacks: Vec::new() }),
                 ty: IrType::Unit,
                 span,
             }
@@ -2405,8 +2965,8 @@ impl<'a> Lower<'a> {
         module: usize,
         scrut_ast: levy_ast::NodeId,
         arms: &[levy_ast::NodeId],
-        ty: IrType,
-        span: Span,
+        _ty: IrType,
+        _span: Span,
     ) -> Option<IrExprKind> {
         let scrut = self.lower_expr(module, scrut_ast)?;
         let scrut_ty = self.checked.node_ty(module, scrut_ast).clone();
@@ -2640,6 +3200,11 @@ impl<'a> Lower<'a> {
             Ty::Error => return Some(IrExprKind::Error),
             _ => return None,
         };
+        let is_dyn = matches!(
+            node_ty.strip_refined(),
+            Ty::ArraySeq { kind, .. }
+                if !matches!(kind, levy_sema::types::SeqKindTy::Bounded(Some(_)))
+        );
         let agg = match ty {
             IrType::Agg(i) => i,
             _ => {
@@ -2647,18 +3212,27 @@ impl<'a> Lower<'a> {
                 return None;
             }
         };
+        let stack = self.dest_stack.unwrap_or(self.current_temp_stack);
         match elems {
             levy_ast::ArrayElems::List(items) => {
                 let mut vals = Vec::new();
                 for &it in items {
                     vals.push(self.lower_expr_as(module, it, &elem_sema)?);
                 }
-                Some(IrExprKind::ArrayLit { agg, elems: vals })
+                if is_dyn {
+                    Some(IrExprKind::DynArrayLit { agg, elems: vals, stack })
+                } else {
+                    Some(IrExprKind::ArrayLit { agg, elems: vals })
+                }
             }
             levy_ast::ArrayElems::Repeat(value, count) => {
                 let v = self.lower_expr_as(module, *value, &elem_sema)?;
                 let n = self.const_int(module, *count).unwrap_or(0).max(0) as u64;
-                Some(IrExprKind::ArrayRepeat { agg, value: Box::new(v), count: n })
+                if is_dyn {
+                    Some(IrExprKind::DynArrayRepeat { agg, value: Box::new(v), count: n, stack })
+                } else {
+                    Some(IrExprKind::ArrayRepeat { agg, value: Box::new(v), count: n })
+                }
             }
         }
     }

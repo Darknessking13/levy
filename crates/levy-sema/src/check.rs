@@ -19,13 +19,12 @@ struct ModuleScope {
     modules: HashMap<String, usize>,
 }
 
-struct FnCtx {
+pub(crate) struct FnCtx {
     module: usize,
     fn_node: NodeId,
     ret: Ty,
     loop_depth: usize,
     scopes: Vec<HashMap<String, LocalId>>,
-    in_contract: bool,
 }
 
 impl FnCtx {
@@ -696,6 +695,7 @@ impl Sema {
             name: decl.name.text.clone(),
             params,
             ret,
+            is_recursive: decl.is_recursive,
             body,
             purity: decl.purity,
             span: decl.span,
@@ -829,7 +829,6 @@ impl Sema {
                     ret: Ty::Unit,
                     loop_depth: 0,
                     scopes: vec![HashMap::new()],
-                    in_contract: false,
                 };
                 let lid = self.new_local(
                     module,
@@ -1137,10 +1136,8 @@ impl Sema {
         if matches!(from, Ty::Never) {
             return true;
         }
-        if matches!(from, Ty::IntLit) {
-            if let Ty::Int(i) = to {
-                return true;
-            }
+        if matches!(from, Ty::IntLit) && matches!(to, Ty::Int(_)) {
+            return true;
         }
         match (from, to) {
             (Ty::Ref { is_const: fc, inner: fi }, Ty::Ref { is_const: tc, inner: ti }) => {
@@ -1151,6 +1148,16 @@ impl Sema {
             }
             (Ty::Array { elem, .. }, Ty::Slice { inner, .. }) => elem == inner,
             (Ty::ArraySeq { elem, .. }, Ty::Slice { inner, .. }) => elem == inner,
+            (
+                Ty::Ref { is_const: rc, inner },
+                Ty::Slice { is_const: sc, inner: ti },
+            ) => {
+                let elem = match inner.strip_refined() {
+                    Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } => elem,
+                    _ => return false,
+                };
+                (!*rc || *sc) && elem == ti
+            }
             (Ty::Optional(inner), Ty::Optional(ti)) => self.can_coerce(inner, ti),
             (_, Ty::Optional(ti)) => self.can_coerce(from, ti),
             (Ty::Enum { def: a, .. }, Ty::Enum { def: b, .. }) => a == b,
@@ -1246,24 +1253,6 @@ impl Sema {
         false
     }
 
-    fn check_expected(
-        &mut self,
-        ctx: &mut FnCtx,
-        node: NodeId,
-        ty: Ty,
-        expected: Option<&Ty>,
-    ) -> Ty {
-        let ty = self.finalize_node(ctx.module, node, &ty);
-        if let Some(exp) = expected {
-            if !self.coerce_node(ctx, node, &ty, exp) {
-                let sp = self.loaded.modules[ctx.module].ast.span(node);
-                self.type_mismatch(sp, exp, &ty);
-                return Ty::Error;
-            }
-        }
-        ty
-    }
-
     // ------------------------------------------------------------------
     // Shared hooks used by `crate::check_expr` module functions
     // ------------------------------------------------------------------
@@ -1278,10 +1267,6 @@ impl Sema {
 
     pub(crate) fn set_expr_res(&mut self, module: usize, node: NodeId, res: Resolution) {
         self.set_res(module, node, res);
-    }
-
-    pub(crate) fn ast_clone_expr(&self, module: usize, node: NodeId) -> ExprKind {
-        self.loaded.modules[module].ast.expr(node).clone()
     }
 
     pub(crate) fn span_of(&self, module: usize, node: NodeId) -> Span {
@@ -1332,10 +1317,6 @@ impl Sema {
 
     pub(crate) fn lookup_local_ctx(&self, ctx: &FnCtx, name: &str) -> Option<LocalId> {
         ctx.lookup_local(name)
-    }
-
-    pub(crate) fn ctx_module(ctx: &FnCtx) -> usize {
-        ctx.module
     }
 
     pub(crate) fn resolve_path_expr(
@@ -1391,10 +1372,6 @@ impl Sema {
         self.module_scopes[module].own.get(name).copied()
     }
 
-    pub(crate) fn module_info_mut(&mut self, module: usize) -> &mut CheckedModule {
-        &mut self.module_infos[module]
-    }
-
     pub(crate) fn resolve_type_pub(&mut self, module: usize, node: NodeId) -> Ty {
         self.resolve_type(module, node)
     }
@@ -1425,8 +1402,113 @@ impl Sema {
         self.defs[id.0 as usize].clone()
     }
 
-    pub(crate) fn defs_len(&self) -> usize {
-        self.defs.len()
+    /// M8 size-class check with struct/enum definitions available.
+    pub(crate) fn ty_is_fixed(&self, ty: &Ty) -> bool {
+        self.ty_is_fixed_rec(ty, &mut Vec::new())
+    }
+
+    fn ty_is_fixed_rec(&self, ty: &Ty, seen: &mut Vec<DefId>) -> bool {
+        match ty.strip_refined() {
+            Ty::Error | Ty::Never | Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_)
+            | Ty::CPtr | Ty::Ref { .. } | Ty::Slice { .. } | Ty::Handle(_)
+            | Ty::IntLit => true,
+            Ty::Array { elem, .. } => self.ty_is_fixed_rec(elem, seen),
+            Ty::ArraySeq { elem, kind } => {
+                matches!(kind, crate::types::SeqKindTy::Bounded(Some(_)))
+                    && self.ty_is_fixed_rec(elem, seen)
+            }
+            Ty::Optional(inner) => self.ty_is_fixed_rec(inner, seen),
+            Ty::ErrorUnion(a, b) => {
+                self.ty_is_fixed_rec(a, seen) && self.ty_is_fixed_rec(b, seen)
+            }
+            Ty::Tuple(ts) => ts.iter().all(|t| self.ty_is_fixed_rec(t, seen)),
+            Ty::Struct(def) => {
+                if seen.contains(def) { return true; }
+                seen.push(*def);
+                let r = match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+                    Some(DefKind::Struct(info)) => info
+                        .fields
+                        .iter()
+                        .all(|f| self.ty_is_fixed_rec(&f.ty, seen)),
+                    _ => false,
+                };
+                seen.pop();
+                r
+            }
+            Ty::Enum { def, .. } => {
+                if seen.contains(def) { return true; }
+                seen.push(*def);
+                let r = match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+                    Some(DefKind::Enum(info)) => info.variants.iter().all(|v| match &v.kind {
+                        VariantKindInfo::Unit => true,
+                        VariantKindInfo::Tuple(ts) => {
+                            ts.iter().all(|t| self.ty_is_fixed_rec(t, seen))
+                        }
+                        VariantKindInfo::Struct(fs) => {
+                            fs.iter().all(|f| self.ty_is_fixed_rec(&f.ty, seen))
+                        }
+                    }),
+                    _ => false,
+                };
+                seen.pop();
+                r
+            }
+            Ty::Pool(_) | Ty::Queue(_) | Ty::Fn { .. } => false,
+            Ty::Refined(_) => true,
+        }
+    }
+
+    pub(crate) fn ty_requires_copy(&self, ty: &Ty) -> bool {
+        !self.ty_is_fixed(ty)
+    }
+
+    /// Emit E0201 when a non-fixed lvalue is copied implicitly (by-value let,
+    /// assignment, call argument, or struct/array literal element).
+    pub(crate) fn check_implicit_copy(&mut self, module: usize, node: NodeId, dst_ty: &Ty) {
+        if matches!(dst_ty.strip_refined(), Ty::Ref { .. } | Ty::Slice { .. }) {
+            return;
+        }
+        if !self.ty_requires_copy(dst_ty) {
+            return;
+        }
+        let ast = &self.loaded.modules[module].ast;
+        let ek = ast.expr(node).clone();
+        // Explicit copy(...) and rvalue constructors do not copy an lvalue.
+        let (name, span, src_ty) = match ek {
+            ExprKind::Path { ref qual, .. } if qual.len() == 1 => {
+                let lid = match self.module_infos[module].resolutions[node.0 as usize] {
+                    Resolution::Local(l) => l,
+                    _ => return,
+                };
+                let info = self.local_info(lid).clone();
+                (info.name, ast.span(node), info.ty)
+            }
+            ExprKind::Field { base, ref name } => {
+                let t = self.module_infos[module].node_types[node.0 as usize].clone();
+                let root = match ast.expr(base) {
+                    ExprKind::Path { qual, .. } if qual.len() == 1 => qual[0].text.clone(),
+                    _ => name.text.clone(),
+                };
+                (root, ast.span(node), t)
+            }
+            _ => return,
+        };
+        if !self.ty_requires_copy(&src_ty) {
+            return;
+        }
+        let ty_s = self.ty_string(&src_ty);
+        let span = if span.is_dummy() { ast.span(node) } else { span };
+        let d = levy_diag::Diagnostic::error(
+            "E0201",
+            format!("cannot implicitly copy non-fixed value `{}` of type `{}`", name, ty_s),
+            span,
+        )
+        .label(span, "copying a non-fixed array is O(n) and must be explicit")
+        .help(format!(
+            "write `let copy_{} = copy({});` to clone, or `let r = &{};` to borrow",
+            name, name, name
+        ));
+        self.diagnostics.push(d);
     }
 
     // ------------------------------------------------------------------
@@ -1458,7 +1540,6 @@ impl Sema {
                         ret: Ty::Unit,
                         loop_depth: 0,
                         scopes: Vec::new(),
-                        in_contract: false,
                     };
                     let ty = self.check_expr(&mut ctx, default_node, Some(f.ty.clone()));
                     if !self.coerce_node(&mut ctx, default_node, &ty, &f.ty) {
@@ -1478,7 +1559,6 @@ impl Sema {
                     ret: Ty::Unit,
                     loop_depth: 0,
                     scopes: Vec::new(),
-                    in_contract: false,
                 };
                 if let Some(init) = info.init {
                     let ty = self.check_expr(&mut ctx, init, info.ty.clone());
@@ -1518,7 +1598,6 @@ impl Sema {
                 ret: fn_info.ret.clone(),
                 loop_depth: 0,
                 scopes: vec![HashMap::new()],
-                in_contract: false,
             };
             for p in &fn_info.params {
                 ctx.scopes[0].insert(p.name.clone(), p.local);

@@ -1,6 +1,6 @@
-error[E1009]: not yet implemented (milestone M8): values of type `[..]i32` in generated code
- --> input.levy:2:5
+error[E1009]: not yet implemented (milestone M9): `??` optional coalescing
+ --> input.levy:2:15
   |
-2 |     let xs: [..]i32 = [1];
-  |     ^
+2 |     let x = 1 ?? 2;
+  |               ^
   |

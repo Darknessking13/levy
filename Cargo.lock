@@ -36,6 +36,7 @@ version = "0.1.0"
 name = "levy-ir"
 version = "0.1.0"
 dependencies = [
+ "levy-analysis",
  "levy-ast",
  "levy-diag",
  "levy-sema",

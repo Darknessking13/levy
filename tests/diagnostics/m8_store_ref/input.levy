@@ -1,0 +1,8 @@
+import std::io;
+struct Holder { r: &i32 }
+fn main() {
+    var stack: [+-]i32 = [1, 2, 3];
+    let top_ref = &stack[2];
+    let h = Holder { r: top_ref };
+    io::println(str(*h.r));
+}

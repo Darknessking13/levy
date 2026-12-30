@@ -1,0 +1,4 @@
+fn main() {
+    var xs: [+]i32 = [1, 2];
+    let ys = xs;
+}

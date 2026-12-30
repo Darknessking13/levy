@@ -40,6 +40,7 @@ typedef struct {
     unsigned char *top;  /* next free byte; grows upward toward the guard page */
     unsigned char *base; /* first byte of the reservation */
     size_t reserved;     /* size of the reservation in bytes */
+    size_t mapped_len;   /* POSIX mmap length including guard page; 0 = malloc */
 } levy_stack;
 
 /* Program instance ("context"). The compiler emits exactly one of these per
@@ -47,6 +48,7 @@ typedef struct {
 typedef struct {
     size_t n_stacks; /* number of data stacks, N; compile-time constant */
     levy_stack *stacks; /* control blocks; worker programs index via their base */
+    size_t stack_reserve; /* bytes reserved per stack */
     void *globals;   /* program globals struct, one per instance */
     /* Multi-frame error return discriminant (LEVY_SPEC §0.2 C1, §6.2).
      * 0 = normal; otherwise the compile-time ID of the target frame of an
@@ -68,10 +70,14 @@ void levy_ctx_destroy(levy_ctx *ctx);
  * so the guard-page fault handler can let allocation proceed. Internal. */
 bool levy_stack_commit(levy_stack *s, size_t offset);
 
+/* Abort helper for exhausted/small data stacks. */
+void levy_stack_overflow_abort(const char *file, int line);
+bool levy_stack_ensure(levy_ctx *ctx, size_t i);
+
 /* Rewind stack `i` of `ctx` to `top`. Scope exit restores the watermark saved
  * at scope entry; this is the only "free" operation the language has. */
 static inline void levy_stack_restore(levy_ctx *ctx, size_t i, unsigned char *top) {
-    ctx->stacks[i].top = top;
+    if (levy_stack_ensure(ctx, i)) ctx->stacks[i].top = top;
 }
 
 /* Align `size` up to a multiple of `align` (a power of two). Used before each
@@ -80,15 +86,38 @@ static inline size_t levy_align_up(size_t size, size_t align) {
     return (size + (align - 1)) & ~(align - 1);
 }
 
-/* Bump-allocate `size` bytes on stack `i`, returning the address. The caller
- * (generated code) writes the value there. May hit the guard page: that turns
- * into a safe abort via the fault handler, never corruption. */
-static inline void *levy_stack_alloc(levy_ctx *ctx, size_t i, size_t size) {
-    levy_stack *s = &ctx->stacks[i];
-    void *p = s->top;
-    s->top = s->top + levy_align_up(size, 1); /* alignment handled by caller layout */
-    return p;
-}
+unsigned char *levy_stack_top(levy_ctx *ctx, size_t i);
+void *levy_stack_alloc(levy_ctx *ctx, size_t i, size_t size,
+                       const char *file, int line);
+
+/* Dynamic arrays (`[]T`, `[..]T`, `[+]T`, `[+-]T`).  Header layout is a
+ * 32-byte packed aggregate: { void *data @0; int64_t len @8; int64_t cap @16;
+ * int64_t stack_id @24 }.  Element storage is bump-allocated on the data stack
+ * named by stack_id.  `mode`: 0 frozen, 1 grow, 2 grow-shrink, 3 bounded
+ * runtime capacity. */
+void levy_capacity_abort(const char *file, int line);
+void levy_pop_empty_abort(const char *file, int line);
+void levy_dyn_init(levy_ctx *ctx, unsigned char *hdr, size_t elem_size,
+                   int64_t cap, int mode, int64_t stack_id,
+                   const char *file, int line);
+void *levy_dyn_push(levy_ctx *ctx, unsigned char *hdr, const void *val,
+                    size_t elem_size, int mode, const char *file, int line);
+void levy_dyn_append(levy_ctx *ctx, unsigned char *hdr, const void *src,
+                     int64_t src_len, size_t elem_size, int mode,
+                     const char *file, int line);
+void levy_dyn_pop(levy_ctx *ctx, unsigned char *hdr, void *out,
+                  size_t elem_size, int mode, const char *file, int line);
+void levy_dyn_shrink(levy_ctx *ctx, unsigned char *hdr, size_t elem_size,
+                     int mode, int64_t new_len, const char *file, int line);
+void levy_dyn_clear(levy_ctx *ctx, unsigned char *hdr, size_t elem_size,
+                    int mode);
+int64_t levy_array_index_of(const unsigned char *data, int64_t len,
+                            size_t elem_size, const void *ptr);
+void levy_dyn_clone(levy_ctx *ctx, unsigned char *dst, int64_t dst_stack,
+                    const unsigned char *src, size_t elem_size, int mode,
+                    const char *file, int line);
+void levy_dyn_reserve(levy_ctx *ctx, unsigned char *hdr, size_t elem_size,
+                      int64_t new_cap, int mode, const char *file, int line);
 
 /* ------------------------------------------------------------------ */
 /* Slices                                                              */

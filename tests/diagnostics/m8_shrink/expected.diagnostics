@@ -1,0 +1,11 @@
+error[E0104]: cannot shrink `items` while slice `head` is still live
+ --> input.levy:5:5
+  |
+4 |     let head = items[..2];
+  |         ---- `head` borrows from `items` here
+5 |     items.clear();
+  |     ------------- shrinks `items` while `head` is live
+6 |     io::println(str(head));
+  |                     ---- `head` is later used here
+  |
+  = help: finish using `head` before shrinking `items` (`.clear`), or use `copy(head)` if owned bytes are needed

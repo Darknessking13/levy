@@ -66,6 +66,9 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
                     Ty::Error
                 }
             };
+            if let Some(init_node) = init {
+                self.check_implicit_copy(ctx.module, init_node, &bind_ty);
+            }
             let mutable = bkind == BindingKind::Var;
             let is_const = bkind == BindingKind::Const;
             let mut binds = Vec::new();
@@ -119,6 +122,7 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
                 self.check_assignable(ctx, lhs, span);
                 let rt = self.check_expr(ctx, rhs, Some(lhs_ty.clone()));
                 let rt = self.finalize_pub(ctx.module, rhs, &rt);
+                self.check_implicit_copy(ctx.module, rhs, &lhs_ty);
                 if !self.coerce_pub(ctx, rhs, &rt, &lhs_ty) {
                     let sp = self.span_of(ctx.module, rhs);
                     self.mismatch(sp, &lhs_ty, &rt);
@@ -159,6 +163,22 @@ fn check_assignable(&mut self, ctx: &mut FnCtx, lhs: NodeId, span: Span) {
             );
         }
     }
+}
+
+fn check_receiver_assignable(&mut self, ctx: &mut FnCtx, base: NodeId, span: Span) {
+    let module = ctx.module;
+    let ty = self.module_infos[module].node_types[base.0 as usize].clone();
+    if let Ty::Ref { is_const, .. } = ty.strip_refined() {
+        if *is_const {
+            self.err_pub(
+                "E0204",
+                "cannot mutate through `&const` reference",
+                span,
+            );
+        }
+        return;
+    }
+    self.check_assignable(ctx, base, span);
 }
 
 fn collect_let_pattern(
@@ -428,10 +448,13 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
                 let t = self.check_expr(ctx, e, e_exp);
                 let t = self.finalize_pub(module, e, &t);
                 if let Some(ex) = exp_elems.as_ref().and_then(|ts| ts.get(i)) {
+                    self.check_implicit_copy(module, e, ex);
                     if !self.coerce_pub(ctx, e, &t, ex) {
                         let sp = self.span_of(module, e);
                         self.mismatch(sp, ex, &t);
                     }
+                } else {
+                    self.check_implicit_copy(module, e, &t);
                 }
                 tys.push(t);
             }
@@ -457,6 +480,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
         ExprKind::TupleIndex { base, index } => {
             let bt = self.check_expr(ctx, base, None);
             let bt = self.finalize_pub(module, base, &bt);
+            let bt = bt.deref_for_access().clone();
             let ty = match bt.strip_refined() {
                 Ty::Tuple(ts) => match ts.get(index as usize) {
                     Some(t) => t.clone(),
@@ -485,6 +509,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
         ExprKind::Index { base, index } => {
             let bt = self.check_expr(ctx, base, None);
             let bt = self.finalize_pub(module, base, &bt);
+            let bt = bt.deref_for_access().clone();
             let it = self.check_expr(ctx, index, Some(Ty::Int(IntTy::I64)));
             let it = self.finalize_pub(module, index, &it);
             if !it.is_int() && !it.is_error() {
@@ -519,6 +544,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
         ExprKind::Slice { base, lo, hi, inclusive: _ } => {
             let bt = self.check_expr(ctx, base, None);
             let bt = self.finalize_pub(module, base, &bt);
+            let bt = bt.deref_for_access().clone();
             for b in [lo, hi].into_iter().flatten() {
                 let t = self.check_expr(ctx, b, Some(Ty::Int(IntTy::I64)));
                 let t = self.finalize_pub(module, b, &t);
@@ -750,6 +776,11 @@ fn check_array_lit(
                     }
                 },
             };
+            if let ArrayElems::List(items) = elems {
+                for &it in items {
+                    self.check_implicit_copy(module, it, &elem);
+                }
+            }
             let ty = match expected.as_ref().map(|t| t.strip_refined()) {
                 Some(Ty::ArraySeq { kind, .. }) => {
                     Ty::ArraySeq { elem: Box::new(elem), kind: kind.clone() }
@@ -765,6 +796,7 @@ fn check_array_lit(
         ArrayElems::Repeat(value, count) => {
             let t = self.check_expr(ctx, *value, elem_ty.clone());
             let t = self.finalize_pub(module, *value, &t);
+            self.check_implicit_copy(module, *value, &t);
             let _ = self.check_expr(ctx, *count, Some(Ty::Int(IntTy::Usize)));
             let n = match self.eval_const_int_pub(module, *count) {
                 Some(v) => v.max(0) as u64,
@@ -1387,6 +1419,7 @@ fn check_struct_lit(
         seen.push(fname.clone());
         let vt = self.check_expr(ctx, value_node, Some(finfo.ty.clone()));
         let vt = self.finalize_pub(module, value_node, &vt);
+        self.check_implicit_copy(module, value_node, &finfo.ty);
         if !self.coerce_pub(ctx, value_node, &vt, &finfo.ty) {
             let sp = self.span_of(module, value_node);
             self.mismatch(sp, &finfo.ty, &vt);
@@ -1471,6 +1504,7 @@ fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Na
     }
     let bt = self.check_expr(ctx, base, None);
     let bt = self.finalize_pub(module, base, &bt);
+    let bt = bt.deref_for_access().clone();
     let ty = match bt.strip_refined() {
         Ty::Struct(def) => {
             let info = match self.def_clone(*def).kind {
@@ -1592,6 +1626,9 @@ fn check_call(
                             if let Some(p) = f.params.get(i) {
                                 let at = self.check_expr(ctx, a, Some(p.ty.clone()));
                                 let at = self.finalize_pub(module, a, &at);
+                                if !matches!(p.ty.strip_refined(), Ty::Ref { .. } | Ty::Slice { .. }) {
+                                    self.check_implicit_copy(module, a, &p.ty);
+                                }
                                 if !self.coerce_pub(ctx, a, &at, &p.ty) {
                                     let sp = self.span_of(module, a);
                                     self.mismatch(sp, &p.ty, &at);
@@ -1700,6 +1737,7 @@ fn check_call(
                             if let Some(pt) = tys.get(i) {
                                 let at = self.check_expr(ctx, a, Some(pt.clone()));
                                 let at = self.finalize_pub(module, a, &at);
+                                self.check_implicit_copy(module, a, pt);
                                 if !self.coerce_pub(ctx, a, &at, pt) {
                                     let sp = self.span_of(module, a);
                                     self.mismatch(sp, pt, &at);
@@ -1985,7 +2023,7 @@ fn is_printable(&self, t: &Ty) -> bool {
 fn check_method_call(
     &mut self,
     ctx: &mut FnCtx,
-    node: NodeId,
+    _node: NodeId,
     base: NodeId,
     name: &Name,
     args: &[NodeId],
@@ -2001,6 +2039,18 @@ fn check_method_call(
         | Ty::ArraySeq { elem, .. }
         | Ty::Slice { inner: elem, .. } => {
             let elem = (**elem).clone();
+            let resizable = matches!(
+                rbase.strip_refined(),
+                Ty::ArraySeq { kind: crate::types::SeqKindTy::Grow, .. }
+                    | Ty::ArraySeq { kind: crate::types::SeqKindTy::GrowShrink, .. }
+                    | Ty::ArraySeq { kind: crate::types::SeqKindTy::Bounded(_), .. }
+            );
+            let mutable_receiver = matches!(
+                rbase.strip_refined(),
+                Ty::ArraySeq { kind: crate::types::SeqKindTy::Grow, .. }
+                    | Ty::ArraySeq { kind: crate::types::SeqKindTy::GrowShrink, .. }
+                    | Ty::ArraySeq { kind: crate::types::SeqKindTy::Bounded(_), .. }
+            );
             match m {
                 "len" => {
                     if !args.is_empty() {
@@ -2009,41 +2059,142 @@ fn check_method_call(
                     Ty::Int(IntTy::I64)
                 }
                 "push" | "append" => {
-                    if args.len() != 1 {
-                        self.err_pub("E1006", format!("`{}` expects 1 argument", m), span);
+                    if !resizable {
+                        self.err_pub(
+                            "E1004",
+                            format!(
+                                "method `{}` is not available on frozen/fixed type `{}`",
+                                m,
+                                self.ty_str(&rbase)
+                            ),
+                            span,
+                        );
+                    } else if mutable_receiver {
+                        self.check_receiver_assignable(ctx, base, span);
                     }
-                    if let Some(&a) = args.first() {
-                        let at = self.check_expr(ctx, a, Some(elem.clone()));
-                        let at = self.finalize_pub(module, a, &at);
-                        if !self.coerce_pub(ctx, a, &at, &elem) {
-                            let sp = self.span_of(module, a);
-                            self.mismatch(sp, &elem, &at);
+                    if m == "push" {
+                        if args.len() != 1 {
+                            self.err_pub("E1006", "`push` expects 1 argument", span);
                         }
+                        if let Some(&a) = args.first() {
+                            let at = self.check_expr(ctx, a, Some(elem.clone()));
+                            let at = self.finalize_pub(module, a, &at);
+                            self.check_implicit_copy(module, a, &elem);
+                            if !self.coerce_pub(ctx, a, &at, &elem) {
+                                let sp = self.span_of(module, a);
+                                self.mismatch(sp, &elem, &at);
+                            }
+                        }
+                    } else {
+                        if args.len() != 1 {
+                            self.err_pub("E1006", "`append` expects 1 argument", span);
+                        }
+                        let src_ty = Ty::Slice {
+                            is_const: true,
+                            inner: Box::new(elem.clone()),
+                        };
+                        if let Some(&a) = args.first() {
+                            let at = self.check_expr(ctx, a, Some(src_ty.clone()));
+                            let at = self.finalize_pub(module, a, &at);
+                            if !self.coerce_pub(ctx, a, &at, &src_ty) {
+                                let sp = self.span_of(module, a);
+                                self.mismatch(sp, &src_ty, &at);
+                            }
+                        }
+                    }
+                    if m == "push" {
+                        Ty::Ref { is_const: false, inner: Box::new(elem) }
+                    } else {
+                        Ty::Unit
+                    }
+                }
+                "clear" => {
+                    if !args.is_empty() {
+                        self.err_pub("E1006", "`clear` expects no arguments", span);
+                    }
+                    if !resizable {
+                        self.err_pub(
+                            "E1004",
+                            format!("method `clear` is not available on type `{}`", self.ty_str(&rbase)),
+                            span,
+                        );
+                    } else if mutable_receiver {
+                        self.check_receiver_assignable(ctx, base, span);
                     }
                     Ty::Unit
                 }
-                "clear" | "truncate" | "reserve" => {
-                    if m == "truncate" {
-                        if args.len() != 1 {
-                            self.err_pub("E1006", "`truncate` expects 1 argument", span);
-                        }
-                        for &a in args {
-                            let _ = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
-                        }
-                    } else if m == "reserve" {
-                        for &a in args {
-                            let _ = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
-                        }
+                "truncate" | "pop_n" => {
+                    if !resizable {
+                        self.err_pub(
+                            "E1004",
+                            format!("method `{}` is not available on type `{}`", m, self.ty_str(&rbase)),
+                            span,
+                        );
+                    } else if mutable_receiver {
+                        self.check_receiver_assignable(ctx, base, span);
+                    }
+                    if args.len() != 1 {
+                        self.err_pub("E1006", format!("`{}` expects 1 argument", m), span);
+                    }
+                    for &a in args {
+                        let t = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
+                        let t = self.finalize_pub(module, a, &t);
+                        let _ = t;
+                    }
+                    Ty::Unit
+                }
+                "reserve" => {
+                    if !resizable {
+                        self.err_pub(
+                            "E1004",
+                            format!("method `reserve` is not available on type `{}`", self.ty_str(&rbase)),
+                            span,
+                        );
+                    } else if mutable_receiver {
+                        self.check_receiver_assignable(ctx, base, span);
+                    }
+                    for &a in args {
+                        let _ = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
                     }
                     Ty::Unit
                 }
                 "pop" => {
+                    if !resizable {
+                        self.err_pub(
+                            "E1004",
+                            format!("method `pop` is not available on type `{}`", self.ty_str(&rbase)),
+                            span,
+                        );
+                    } else if mutable_receiver {
+                        self.check_receiver_assignable(ctx, base, span);
+                    }
                     if !args.is_empty() {
                         self.err_pub("E1006", "`pop` expects no arguments", span);
                     }
-                    Ty::Optional(Box::new(elem))
+                    elem
                 }
-                "capacity" | "is_empty" => Ty::Int(IntTy::I64),
+                "capacity" | "is_empty" => {
+                    if !args.is_empty() {
+                        self.err_pub("E1006", format!("`{}` expects no arguments", m), span);
+                    }
+                    if m == "is_empty" {
+                        Ty::Bool
+                    } else {
+                        Ty::Int(IntTy::I64)
+                    }
+                }
+                "index_of" => {
+                    if args.len() != 1 {
+                        self.err_pub("E1006", "`index_of` expects 1 argument", span);
+                    }
+                    for &a in args {
+                        let _ = self.check_expr(ctx, a, Some(Ty::Ref {
+                            is_const: true,
+                            inner: Box::new(elem.clone()),
+                        }));
+                    }
+                    Ty::Int(IntTy::I64)
+                }
                 _ => {
                     if matches!(rbase, Ty::ArraySeq { .. }) {
                         self.err_pub(
@@ -2110,9 +2261,10 @@ fn check_builtin_expr(
     let module = ctx.module;
     let ty = match b {
         Builtin::Copy(e) => {
-            self.not_impl_pub("M8", "`copy(...)` for non-fixed values", span);
-            let _ = self.check_expr(ctx, e, None);
-            Ty::Error
+            let t = self.check_expr(ctx, e, None);
+            let t = self.finalize_pub(module, e, &t);
+            self.set_expr_ty(module, node, t.clone());
+            t
         }
         Builtin::Default { type_args } => {
             match type_args.first().map(|&a| self.loaded.modules[module].ast.kind(a).clone()) {
@@ -2947,13 +3099,15 @@ fn check_for(
                 Ty::Error
             }
         };
+        let mutable_base = self.place_info(ctx, iter).map(|p| p.mutable).unwrap_or(false);
         let bty = if binding.by_ref {
-            self.not_impl_pub("M8", "`for &x` reference iteration", binding.first.span);
+            Ty::Ref { is_const: !mutable_base, inner: Box::new(elem_ty.clone()) }
+        } else if self.ty_is_fixed(&elem_ty) {
             elem_ty
         } else {
-            // M7 supports fixed-element arrays and slices; fixed elements are
-            // bound by value (variable/resizable element references are M8).
-            elem_ty
+            // Variable/resizable elements are bound by read-only reference to
+            // avoid an implicit O(n) copy (M8 §4.3).
+            Ty::Ref { is_const: true, inner: Box::new(elem_ty) }
         };
         if !binding.first_wildcard {
             self.insert_local(
@@ -2990,6 +3144,7 @@ fn check_for(
 
 fn place_info(&mut self, ctx: &FnCtx, node: NodeId) -> Option<PlaceInfo> {
     let module = ctx.module;
+    let node_ty = self.module_infos[module].node_types[node.0 as usize].clone();
     match self.loaded.modules[module].ast.expr(node).clone() {
         ExprKind::Path { qual, .. } if qual.len() == 1 => {
             let lid = ctx.lookup_local(&qual[0].text)?;
@@ -3004,14 +3159,44 @@ fn place_info(&mut self, ctx: &FnCtx, node: NodeId) -> Option<PlaceInfo> {
             })
         }
         ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
-            let info = self.place_info(ctx, base)?;
+            let mut info = self.place_info(ctx, base)?;
+            let bty = self.module_infos[module].node_types[base.0 as usize].clone();
+            if let Ty::Ref { is_const, .. } = bty.strip_refined() {
+                info.mutable = !*is_const;
+                info.is_const = *is_const;
+            }
+            info.ty = node_ty;
             Some(info)
         }
         ExprKind::Index { base, .. } => {
-            let info = self.place_info(ctx, base)?;
+            let mut info = self.place_info(ctx, base)?;
+            let bty = self.module_infos[module].node_types[base.0 as usize].clone();
+            if let Ty::Ref { is_const, .. } | Ty::Slice { is_const, .. } = bty.strip_refined() {
+                info.mutable = !*is_const;
+                info.is_const = *is_const;
+            }
+            info.ty = node_ty;
             Some(info)
         }
-        ExprKind::Unary { op: UnaryOp::Deref, expr } => self.place_info(ctx, expr),
+        ExprKind::Unary { op: UnaryOp::Deref, expr } => {
+            let ety = self.module_infos[module].node_types[expr.0 as usize].clone();
+            if let Ty::Ref { is_const, .. } = ety.strip_refined() {
+                let mut info = self.place_info(ctx, expr).unwrap_or(PlaceInfo {
+                    ty: ety.clone(),
+                    mutable: !*is_const,
+                    is_const: *is_const,
+                    root_local: None,
+                    root_name: None,
+                    decl_span: self.loaded.modules[module].ast.span(node),
+                });
+                info.mutable = !*is_const;
+                info.is_const = *is_const;
+                info.ty = node_ty;
+                Some(info)
+            } else {
+                self.place_info(ctx, expr)
+            }
+        }
         _ => None,
     }
 }

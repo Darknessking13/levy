@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after M7 fixed arrays, bounded arrays, slices, bounds checks, and loop-index BCE (M8–M18 pending).
+Last updated: after M8 growable arrays, data stacks, root/lifetime analysis, NRVO, and `copy` semantics (M9–M18 pending).
 
 ## Baseline (committed M0–M5)
 
@@ -48,7 +48,7 @@ Remaining from author decisions:
 | M0–M5 | Done | Baseline tests pass; casts/root/contract defaults strengthened. |
 | M6 | Done | Aggregate type table in `levy-ir`, packed/tuple/fixed-enum layouts, extern natural layout, defaults/`..`, safe byte access, composite debug printing/equality, match bindings/guards, recursive-value rejection. Tests: `run_aggregates_fixture`, `aggregates_sanitized_with_multiple_c_compilers`, `sema_recursive_value_diagnostic`. |
 | M7 | Done | `[T; N]`, `[..N]T`, and `[:]T` slices are lowered and code-generated as packed byte-layout aggregates (with `SliceU8` fast path for `[:]u8`), with array literals/repeat, slicing/coercion, indexing read/write, `.len`, `for` iteration, `sizeof`, recursive formatting/equality, runtime `levy_bounds_abort`, and simple range-index BCE. `[..]T`/`[]T`/`[+]T`/`[+-]T` remain honest E1009 M8 diagnostics. Tests: `codegen_arrays_ir_snapshot`, `run_arrays_fixture`, `arrays_sanitized_with_multiple_c_compilers`, `run_bounds_abort_fixture`, `run_slice_bounds_abort_fixture`, `bce_omits_bounds_check_in_generated_c`, plus IR `bce_*` unit tests. |
-| M8 | Not started | Data stacks/root inference/runtime `[+]` methods not implemented; `[..]T`/`[]T`/`[+]T`/`[+-]T` values are rejected with E1009 M8; queue stubs only. |
+| M8 | Done | Compiler-assigned per-local data stacks with bump allocation and scope rewinds, 32-byte dynamic-array headers (`[]T`/`[..]T`/`[+]T`/`[+-]T`) over stack storage, runtime mmap reservations + guard-page abort (malloc fallback), grow/pop/append/truncate/reserve/capacity/is_empty/index_of methods, NRVO destination-stack parameter, deep `copy` for non-fixed containers with shallow slice-header copy, root/liveness analysis (R1–R4/R6 best-effort) and E0101/E0104/E0107/E0201/E0503 diagnostics. Tests: `run_dyn_arrays_fixture`, `run_stack_overflow_abort_fixture`, `dyn_arrays_sanitized_with_multiple_c_compilers`, five `diagnostic_m8_*` snapshots, ten `levy-analysis` M8 tests. Variable-mode enums remain E1009 M7. |
 | M9 | Not started | Optionals/error unions/`?`/`??`/`!`/defer/bail rejected with E1009 M9. |
 | M10 | Not started | Generics/closures/function values rejected with E1009 M10. |
 | M11 | Not started | Contracts/refinements parse; sema rejects with E1009 M11; runtime contract helpers exist; modes recorded. |
@@ -145,23 +145,85 @@ Remaining from author decisions:
 - Test fixture `tests/diagnostics/not_implemented` now targets the still
   unimplemented M8 `[..]i32` shape (the previous M7 array fixture now succeeds).
 
+## M8 growable arrays, data stacks, and roots (landed)
+
+- `levy-analysis` builds a `StackPlan` assigning each non-fixed local its own
+  static data-stack id plus one shared temporary stack per function; fixed
+  locals use native storage. Generated C saves/restores stack tops at block
+  exit (`levy_stack_restore`), and `continue`/`break` paths rewind active
+  loop-scope stacks before jumping; functions with non-fixed return values
+  take a hidden destination-stack parameter for NRVO (`RET_DST_STACK`).
+- Dynamic array headers are 32-byte packed aggregates
+  `{ data @0, len @8, cap @16, stack_id @24 }`:
+  - `[]T` is frozen at construction (preallocated capacity, no growth);
+  - `[..]T` is bounded runtime-capacity mutable-in-place;
+  - `[+]T` is grow-only bump allocation (shrink rewinds only when safe);
+  - `[+-]T` is grow-shrink (fixed elements only; views cannot be stored in
+    containers).
+  `[..N]T` bounded fixed-capacity arrays share the same grow/pop methods.
+- Methods implemented end-to-end: `push`, `append`, `pop`, `pop_n`,
+  `truncate`, `clear`, `reserve`, `capacity`, `is_empty`, `index_of`, plus
+  `for`/`for &x` binding rules and slice/bounded/dynamic coercions.
+- Runtime `levy_rt.c` now reserves 16 MiB per stack via POSIX
+  `mmap` with a `PROT_NONE` guard page where available, falling back to
+  `malloc`; stack exhaustion aborts through `levy_stack_overflow_abort` with
+  `data stack overflow`. Bounds/pop-empty/capacity aborts are link-safe.
+- `levy-analysis` tracks reference/slice root sets across locals, borrows,
+  slice/index/field expressions, calls returning views, and composite/container
+  storage, plus last-use spans and view-creation origins for shrink checks.
+  Balanced local `truncate(mark)` calls (where `mark = arr.len` was captured
+  earlier) permit views created before `mark` and still reject later views.
+  Storing the grow-shrink array handle `&[+-]T` itself (for example in a
+  `WalkCtx`) is allowed, while element references/slices into it remain
+  forbidden. Diagnostics implemented:
+  - E0101 reference outlives owning root / temporary-view escape (R1/R2);
+  - E0104 shrink of `[+]T`/`[+-]T` while a view is live (R3/R4);
+  - E0107 storing a view into `[+-]T` inside a struct/tuple/enum/array/pool (R4);
+  - E0201 implicit copy of non-fixed lvalues (sema);
+  - E0503 non-fixed local live across a recursive call / local ref stored in
+    recursive function containers (R6).
+- Sema/codegen support added for `&arr` -> `[:]T` when mutable (and
+  `&const arr` -> `[:]const T`), writable `*x` vs `&const` refs, mutable vs
+  const slice element assignment, `copy(x)` (deep clone for non-fixed
+  containers; shallow fat-pointer header for slices), and
+  `index_of(&elem)`.
+- Known M8 limits (honest/reported):
+  - variable-mode enums (`Enum..`) remain E1009 M7; consequently R5 is only
+    enforced as far as fixed-mode enums/disallowed interior-ref patterns are
+    checked;
+  - balanced `[+-]` shrink exceptions are recognized for local
+    `truncate(mark)` calls where `mark = arr.len`; cross-function shrink effect
+    summaries and dynamic balanced-length propagation are not inferred;
+  - recursive local temporary views (non-local temporaries) are checked
+    conservatively;
+  - arrays whose element type is itself resizable (`[+][+]T`) are accepted as
+    an extension, but the spec's one-resizable-value-per-stack invariant is
+    only guaranteed for locals and resizable struct tail fields; growing a
+    non-top inner resizable element may relocate its backing buffer.
+
 ## Commands run (latest)
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --workspace
-cargo run -q -p levyc -- run tests/run/arrays/input.levy
-cargo run -q -p levyc -- run tests/run/aggregates/input.levy
-./target/debug/levyc run tests/run/bounds/input.levy
-./target/debug/levyc run tests/run/slice_bounds/input.levy
-cc -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_check.o
-cc -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_check.o
-./target/debug/levyc run examples/01_hello.levy
+./target/debug/levyc run tests/run/dyn_arrays/input.levy
+./target/debug/levyc run tests/run/stack_overflow/input.levy
+./target/debug/levyc check tests/diagnostics/m8_outlives/input.levy
+./target/debug/levyc check tests/diagnostics/m8_shrink/input.levy
+./target/debug/levyc check tests/diagnostics/m8_store_ref/input.levy
+./target/debug/levyc check tests/diagnostics/m8_implicit_copy/input.levy
+./target/debug/levyc check tests/diagnostics/m8_recursive_local/input.levy
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_clang.o
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_clang.o
 python3 tools/check_grammar.py
 ```
 
-M7 test result: 45 tests passed, 0 failed (diag 2, ir 2, lexer 7,
-parser 6, parser-spec 2, levyc 26). The arrays fixture compiles and runs under
-both `gcc` and `clang` with
+M8 test result: 63 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
+lexer 7, parser 6, parser-spec 2, levyc 34). The dyn_arrays fixture compiles
+and runs under both `gcc` and `clang` with
 `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
--fno-sanitize-recover=all`.
+-fno-sanitize-recover=all`. Stack overflow fixture expects
+`data stack overflow` abort. `tests/diagnostics/not_implemented` now targets
+M9 `??` optional coalescing.

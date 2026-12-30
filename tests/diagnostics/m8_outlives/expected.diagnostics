@@ -1,0 +1,9 @@
+error[E0101]: reference `view` outlives its root `buf`
+ --> input.levy:6:9
+  |
+5 |         var buf: [+]i32 = [1, 2];
+  |             --- `buf` is owned here (depth 2)
+6 |         view = buf[..];
+  |         ---- `view` cannot outlive `buf`
+  |
+  = help: declare `buf` in the same or outer scope as `view`, or copy the bytes if owned storage is needed

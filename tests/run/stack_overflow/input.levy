@@ -1,0 +1,6 @@
+fn main() {
+    var xs: [+]i32 = [];
+    for i in 0..5000000 {
+        xs.push(i as i32);
+    }
+}

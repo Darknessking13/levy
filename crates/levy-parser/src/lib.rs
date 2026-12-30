@@ -809,7 +809,7 @@ impl<'a> Parser<'a> {
             _ => ContractKind::EnsuresErr,
         };
         let target = if kind == ContractKind::EnsuresErr {
-            if let Some(us) = self.eat(TokenKind::Underscore) {
+            if self.eat(TokenKind::Underscore).is_some() {
                 Some(ErrorTarget::Any)
             } else {
                 let tstart = self.span_here();
@@ -1926,7 +1926,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self, ns: bool) -> NodeId {
-        let start = self.span_here();
         let op = match self.peek_kind() {
             TokenKind::Minus => Some(UnaryOp::Neg),
             TokenKind::Bang => Some(UnaryOp::Not),

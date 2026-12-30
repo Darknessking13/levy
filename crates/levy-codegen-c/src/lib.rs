@@ -67,6 +67,11 @@ pub fn generate(
         tmp: 0,
         local_map: HashMap::new(),
         funcs: HashMap::new(),
+        func_ret_stack: HashMap::new(),
+        cur_func_saves: Vec::new(),
+        scope_saves: Vec::new(),
+        loop_scope_depths: Vec::new(),
+        continue_labels: Vec::new(),
         diags,
     };
     gen.run();
@@ -84,6 +89,11 @@ struct Gen<'a> {
     tmp: u32,
     local_map: HashMap<u32, levy_ir::IrLocal>,
     funcs: HashMap<u32, String>,
+    func_ret_stack: HashMap<u32, bool>,
+    cur_func_saves: Vec<(u32, String)>,
+    scope_saves: Vec<Vec<(u32, String)>>,
+    loop_scope_depths: Vec<usize>,
+    continue_labels: Vec<Option<String>>,
     diags: Vec<Diagnostic>,
 }
 
@@ -106,6 +116,7 @@ fn c_type(t: IrType) -> &'static str {
         IrType::CPtr => "void *",
         IrType::SliceU8 => "levy_slice",
         IrType::Agg(_) => "levy_aggregate",
+        IrType::Ref(_) => "void *",
     }
 }
 
@@ -129,6 +140,7 @@ fn type_suffix(t: IrType) -> &'static str {
         IrType::SliceU8 => "slice",
         IrType::Never => "never",
         IrType::Agg(_) => "agg",
+        IrType::Ref(_) => "ref",
     }
 }
 
@@ -175,6 +187,7 @@ impl<'a> Gen<'a> {
         }
         for f in &self.prog.functions {
             self.funcs.insert(f.def_id, f.c_name.clone());
+            self.func_ret_stack.insert(f.def_id, f.ret_stack_param);
         }
         self.emit_preamble();
         for f in &self.prog.functions {
@@ -678,19 +691,510 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         s
     }
 
-    fn place_root(&self, p: &IrPlace) -> (u32, u64) {
-        match p {
-            IrPlace::Local(id, _) => (*id, 0),
-            IrPlace::Field { base, offset, .. } => {
-                let (id, o) = self.place_root(base);
-                (id, o + *offset)
-            }
-            IrPlace::TupleIndex { base, offset, .. } => {
-                let (id, o) = self.place_root(base);
-                (id, o + *offset)
-            }
-            IrPlace::Index { base, .. } => self.place_root(base),
+    fn stack_expr(&self, sid: u32) -> String {
+        if sid == levy_ir::RET_DST_STACK {
+            "levy_dst_stack".to_string()
+        } else {
+            format!("(size_t){}u", sid)
         }
+    }
+
+    fn ref_inner(&self, ty: IrType) -> Option<(IrType, bool)> {
+        match ty {
+            IrType::Ref(i) => self.prog.refs.get(i as usize).map(|r| (r.inner, r.is_const)),
+            _ => None,
+        }
+    }
+
+    fn dyn_mode(seq: levy_ir::DynSeqKind) -> i32 {
+        match seq {
+            levy_ir::DynSeqKind::Frozen => 0,
+            levy_ir::DynSeqKind::Grow => 1,
+            levy_ir::DynSeqKind::GrowShrink => 2,
+            levy_ir::DynSeqKind::BoundedRuntime => 3,
+        }
+    }
+
+    fn emit_header_ptr(
+        &mut self,
+        base: &IrExpr,
+        depth: usize,
+        pre: &mut Vec<String>,
+    ) -> String {
+        if self.ref_inner(base.ty).is_some() {
+            let ev = self.emit_expr(base, depth);
+            pre.extend(ev.pre);
+            let h = self.tmp_name("hdrp");
+            pre.push(Self::line(depth, &format!("void *{} = (void *)({});", h, ev.code)));
+            h
+        } else {
+            let (sp, _) = self.emit_storage_ptr(base, depth, pre);
+            let h = self.tmp_name("hdrp");
+            pre.push(Self::line(depth, &format!("void *{} = (void *)({});", h, sp)));
+            h
+        }
+    }
+
+    fn emit_dyn_lit(
+        &mut self,
+        agg: u32,
+        elems: Option<&[IrExpr]>,
+        repeat: Option<(&IrExpr, u64)>,
+        stack: u32,
+        ty: IrType,
+        depth: usize,
+        pre: &mut Vec<String>,
+    ) -> String {
+        let Some(IrAggKind::DynArray { elem, elem_size, seq }) =
+            self.prog.aggregates.get(agg as usize).map(|a| a.kind.clone())
+        else {
+            return self.zero_value(ty);
+        };
+        let cname = self.prog.aggregates.get(agg as usize).map(|a| a.c_name.clone()).unwrap_or_else(|| "levy_aggregate".to_string());
+        let tmp = self.tmp_name("dyn");
+        pre.push(Self::line(depth, &format!("{} {} = {{0}};", cname, tmp)));
+        let mode = match seq {
+            levy_ir::DynSeqKind::Frozen => 0,
+            levy_ir::DynSeqKind::Grow => 1,
+            levy_ir::DynSeqKind::GrowShrink => 2,
+            levy_ir::DynSeqKind::BoundedRuntime => 3,
+        };
+        let count = match (elems, repeat) {
+            (Some(es), _) => es.len() as u64,
+            (_, Some((_, n))) => n,
+            _ => 0,
+        };
+        let init_cap = if mode == 1 || mode == 2 { 0 } else { count as i64 };
+        let sid = self.stack_expr(stack);
+        pre.push(Self::line(
+            depth,
+            &format!(
+                "levy_dyn_init(ctx, (unsigned char *)&{}, (size_t){}u, INT64_C({}), {}, (int64_t)({}), __FILE__, __LINE__);",
+                tmp, elem_size, init_cap, mode, sid
+            ),
+        ));
+        if let Some(es) = elems {
+            for el in es {
+                if elem == IrType::Unit || elem == IrType::Never {
+                    let ev = self.emit_expr(el, depth);
+                    pre.extend(ev.pre);
+                    if !ev.code.is_empty() {
+                        pre.push(Self::line(depth, &format!("(void)({});", ev.code)));
+                    }
+                    continue;
+                }
+                let ev = self.emit_expr(el, depth);
+                pre.extend(ev.pre);
+                let et = self.c_type(elem);
+                let vtmp = self.tmp_name("dv");
+                pre.push(Self::line(depth, &format!("{} {} = ({});", et, vtmp, self.convert_code(elem, el.ty, &ev.code))));
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "levy_dyn_push(ctx, (unsigned char *)&{}, &{}, (size_t){}u, {}, __FILE__, __LINE__);",
+                        tmp, vtmp, elem_size, mode
+                    ),
+                ));
+                pre.push(Self::line(depth, &format!("(void){};", vtmp)));
+            }
+        } else if let Some((value, n)) = repeat {
+            if elem != IrType::Unit && elem != IrType::Never {
+                let ev = self.emit_expr(value, depth);
+                pre.extend(ev.pre);
+                let et = self.c_type(elem);
+                let vtmp = self.tmp_name("dv");
+                pre.push(Self::line(depth, &format!("{} {} = ({});", et, vtmp, self.convert_code(elem, value.ty, &ev.code))));
+                pre.push(Self::line(depth, &format!("for (uint64_t levy_i = 0; levy_i < UINT64_C({}); levy_i++) {{", n)));
+                pre.push(Self::line(
+                    depth + 1,
+                    &format!(
+                        "levy_dyn_push(ctx, (unsigned char *)&{}, &{}, (size_t){}u, {}, __FILE__, __LINE__);",
+                        tmp, vtmp, elem_size, mode
+                    ),
+                ));
+                pre.push(Self::line(depth, "}"));
+                pre.push(Self::line(depth, &format!("(void){};", vtmp)));
+            }
+        }
+        tmp
+    }
+
+    fn emit_dyn_method(
+        &mut self,
+        kind: &IrExprKind,
+        ty: IrType,
+        depth: usize,
+        pre: &mut Vec<String>,
+    ) -> String {
+        let base: &IrExpr = match kind {
+            IrExprKind::ArrayPush { base, .. }
+            | IrExprKind::ArrayAppend { base, .. }
+            | IrExprKind::ArrayPop { base }
+            | IrExprKind::ArrayPopN { base, .. }
+            | IrExprKind::ArrayTruncate { base, .. }
+            | IrExprKind::ArrayClear { base }
+            | IrExprKind::ArrayReserve { base, .. }
+            | IrExprKind::ArrayCapacity { base }
+            | IrExprKind::ArrayIsEmpty { base }
+            | IrExprKind::ArrayIndexOf { base, .. } => base,
+            _ => return "0".to_string(),
+        };
+        let hptr = self.emit_header_ptr(base, depth, pre);
+        let Some(info) = array_like_info(&self.prog.aggregates, self.ref_inner(base.ty).map(|(t, _)| t).unwrap_or(base.ty)) else {
+            return "0".to_string();
+        };
+        let elem_size = info.elem_size;
+        let is_dyn = matches!(info.kind, ArrayLikeKind::DynArray { .. });
+        let (mode, _seq) = match info.kind {
+            ArrayLikeKind::DynArray { seq } => (Self::dyn_mode(seq), Some(seq)),
+            _ => (0, None),
+        };
+        let read_len = match info.kind {
+            ArrayLikeKind::Bounded { len_size, .. } => self.read_len_expr(len_size, &format!("(const unsigned char *)({})", hptr)),
+            ArrayLikeKind::DynArray { .. } => format!("levy_read_i64((const unsigned char *)({}) + 8)", hptr),
+            ArrayLikeKind::Fixed(n) => format!("UINT64_C({})", n),
+            ArrayLikeKind::Slice => format!("levy_read_i64((const unsigned char *)({}) + 8)", hptr),
+        };
+        let len_tmp = self.tmp_name("alen");
+        pre.push(Self::line(depth, &format!("int64_t {} = (int64_t)({}); (void){};", len_tmp, read_len, len_tmp)));
+        let cap_expr = match info.kind {
+            ArrayLikeKind::Bounded { cap, .. } => format!("INT64_C({})", cap),
+            ArrayLikeKind::Fixed(n) => format!("INT64_C({})", n),
+            _ => format!("levy_read_i64((const unsigned char *)({}) + 16)", hptr),
+        };
+        match kind {
+            IrExprKind::ArrayPush { value, .. } => {
+                let elem = info.elem;
+                let ev = self.emit_expr(value, depth);
+                pre.extend(ev.pre);
+                let et = self.c_type(elem);
+                let vtmp = self.tmp_name("pv");
+                pre.push(Self::line(depth, &format!("{} {} = ({});", et, vtmp, self.convert_code(elem, value.ty, &ev.code))));
+                let slot = self.tmp_name("slot");
+                if is_dyn {
+                    pre.push(Self::line(
+                        depth,
+                        &format!(
+                            "void *{} = levy_dyn_push(ctx, (unsigned char *)({}), &{}, (size_t){}u, {}, __FILE__, __LINE__);",
+                            slot, hptr, vtmp, elem_size, mode
+                        ),
+                    ));
+                } else {
+                    let cap_tmp = self.tmp_name("acap");
+                    pre.push(Self::line(depth, &format!("int64_t {} = {};", cap_tmp, cap_expr)));
+                    pre.push(Self::line(depth, &format!("if ({} >= {}) levy_capacity_abort(__FILE__, __LINE__);", len_tmp, cap_tmp)));
+                    pre.push(Self::line(
+                        depth,
+                        &format!(
+                            "unsigned char *{} = (unsigned char *)({}) + {} + (size_t){} * (size_t){}u;",
+                            slot, hptr, match info.kind { ArrayLikeKind::Bounded { len_size, .. } => len_size, _ => 0 }, len_tmp, elem_size
+                        ),
+                    ));
+                    pre.push(Self::line(depth, &format!("memcpy({}, &{}, sizeof {});", slot, vtmp, vtmp)));
+                    let len_size = match info.kind { ArrayLikeKind::Bounded { len_size, .. } => len_size, _ => 8 };
+                    pre.push(Self::line(depth, self.len_write_stmt(len_size, &format!("(unsigned char *){}", hptr), &format!("{} + 1", len_tmp), "").trim_end()));
+                }
+                pre.push(Self::line(depth, &format!("(void){};", vtmp)));
+                if ty == IrType::Unit || ty == IrType::Never {
+                    pre.push(Self::line(depth, &format!("(void)({});", slot)));
+                    String::new()
+                } else if matches!(ty, IrType::Ref(_)) {
+                    format!("(void *)({})", slot)
+                } else {
+                    format!("(void *)({})", slot)
+                }
+            }
+            IrExprKind::ArrayAppend { value, .. } => {
+                if let Some((src_data, src_len, sinfo)) = self.emit_base_parts(value, depth, pre) {
+                    let elem_size = sinfo.elem_size;
+                    if is_dyn {
+                        pre.push(Self::line(
+                            depth,
+                            &format!(
+                                "levy_dyn_append(ctx, (unsigned char *)({}), (const void *)({}), (int64_t)({}), (size_t){}u, {}, __FILE__, __LINE__);",
+                                hptr, src_data, src_len, elem_size, mode
+                            ),
+                        ));
+                    } else {
+                        let i_tmp = self.tmp_name("ai");
+                        pre.push(Self::line(depth, &format!("for (int64_t {} = 0; {} < (int64_t)({}); {}++) {{", i_tmp, i_tmp, src_len, i_tmp)));
+                        let len_size = match info.kind { ArrayLikeKind::Bounded { len_size, .. } => len_size, _ => 0 };
+                        let cap_tmp = self.tmp_name("acap");
+                        pre.push(Self::line(depth + 1, &format!("int64_t {} = {};", cap_tmp, cap_expr)));
+                        let cur_read = self.read_len_expr(len_size, &format!("(const unsigned char *)({})", hptr));
+                        pre.push(Self::line(depth + 1, &format!("int64_t levy_cur = (int64_t)({});", cur_read)));
+                        pre.push(Self::line(depth + 1, &format!("if (levy_cur >= {}) levy_capacity_abort(__FILE__, __LINE__);", cap_tmp)));
+                        pre.push(Self::line(depth + 1, &format!("memcpy((unsigned char *)({}) + {} + (size_t)levy_cur * (size_t){}u, (const unsigned char *)({}) + (size_t){} * (size_t){}u, (size_t){}u);", hptr, len_size, elem_size, src_data, i_tmp, elem_size, elem_size)));
+                        pre.push(Self::line(depth + 1, self.len_write_stmt(len_size, &format!("(unsigned char *){}", hptr), "levy_cur + 1", "").trim_end()));
+                        pre.push(Self::line(depth, "}"));
+                    }
+                }
+                String::new()
+            }
+            IrExprKind::ArrayIndexOf { value, .. } => {
+                let data = match info.kind {
+                    ArrayLikeKind::DynArray { .. } | ArrayLikeKind::Slice => format!("levy_read_cptr((const unsigned char *)({}) + 0)", hptr),
+                    ArrayLikeKind::Bounded { len_size, .. } => format!("((const unsigned char *)({}) + {})", hptr, len_size),
+                    ArrayLikeKind::Fixed(_) => format!("(const unsigned char *)({})", hptr),
+                };
+                let ve = self.emit_expr(value, depth);
+                pre.extend(ve.pre);
+                let dp = self.tmp_name("aidata");
+                pre.push(Self::line(depth, &format!("const unsigned char *{} = (const unsigned char *)({});", dp, data)));
+                let idx = self.tmp_name("aidx");
+                pre.push(Self::line(depth, &format!(
+                    "int64_t {} = levy_array_index_of({}, (int64_t)({}), (size_t){}u, (const void *)({}));",
+                    idx, dp, len_tmp, elem_size, ve.code
+                )));
+                idx
+            }
+            IrExprKind::ArrayPop { .. } => {
+                let elem = info.elem;
+                let out = self.tmp_name("popv");
+                let et = self.c_type(elem);
+                pre.push(Self::line(depth, &format!("{} {} = 0;", et, out)));
+                if is_dyn {
+                    pre.push(Self::line(
+                        depth,
+                        &format!(
+                            "levy_dyn_pop(ctx, (unsigned char *)({}), &{}, (size_t){}u, {}, __FILE__, __LINE__);",
+                            hptr, out, elem_size, mode
+                        ),
+                    ));
+                } else {
+                    pre.push(Self::line(depth, &format!("if ({} <= 0) levy_pop_empty_abort(__FILE__, __LINE__);", len_tmp)));
+                    let len_size = match info.kind { ArrayLikeKind::Bounded { len_size, .. } => len_size, _ => 0 };
+                    pre.push(Self::line(depth, &format!("int64_t levy_nlen = {} - 1;", len_tmp)));
+                    pre.push(Self::line(depth, self.len_write_stmt(len_size, &format!("(unsigned char *){}", hptr), "levy_nlen", "").trim_end()));
+                    pre.push(Self::line(depth, &format!("memcpy(&{}, (const unsigned char *)({}) + {} + (size_t)levy_nlen * (size_t){}u, sizeof {});", out, hptr, len_size, elem_size, out)));
+                }
+                if ty == IrType::Unit || ty == IrType::Never {
+                    String::new()
+                } else {
+                    out
+                }
+            }
+            IrExprKind::ArrayPopN { n, .. } | IrExprKind::ArrayTruncate { len: n, .. } => {
+                let is_popn = matches!(kind, IrExprKind::ArrayPopN { .. });
+                let nv = self.emit_expr(n, depth);
+                pre.extend(nv.pre);
+                let ntmp = self.tmp_name("nn");
+                pre.push(Self::line(depth, &format!("int64_t {} = (int64_t)({});", ntmp, nv.code)));
+                let newlen = self.tmp_name("nlen");
+                if is_popn {
+                    pre.push(Self::line(depth, &format!("if ({} < 0 || {} > {}) levy_bounds_abort(__FILE__, __LINE__);", ntmp, ntmp, len_tmp)));
+                    pre.push(Self::line(depth, &format!("int64_t {} = {} - {};", newlen, len_tmp, ntmp)));
+                } else {
+                    pre.push(Self::line(depth, &format!("if ({} < 0 || {} > {}) levy_bounds_abort(__FILE__, __LINE__);", ntmp, ntmp, len_tmp)));
+                    pre.push(Self::line(depth, &format!("int64_t {} = {};", newlen, ntmp)));
+                }
+                if is_dyn {
+                    pre.push(Self::line(depth, &format!("levy_dyn_shrink(ctx, (unsigned char *)({}), (size_t){}u, {}, {}, __FILE__, __LINE__);", hptr, elem_size, mode, newlen)));
+                } else if let ArrayLikeKind::Bounded { len_size, .. } = info.kind {
+                    pre.push(Self::line(depth, self.len_write_stmt(len_size, &format!("(unsigned char *){}", hptr), &newlen, "").trim_end()));
+                }
+                String::new()
+            }
+            IrExprKind::ArrayClear { .. } => {
+                if is_dyn {
+                    pre.push(Self::line(depth, &format!("levy_dyn_clear(ctx, (unsigned char *)({}), (size_t){}u, {});", hptr, elem_size, mode)));
+                } else if let ArrayLikeKind::Bounded { len_size, .. } = info.kind {
+                    pre.push(Self::line(depth, self.len_write_stmt(len_size, &format!("(unsigned char *){}", hptr), "0", "").trim_end()));
+                }
+                String::new()
+            }
+            IrExprKind::ArrayReserve { cap: cexpr, .. } => {
+                let cv = self.emit_expr(cexpr, depth);
+                pre.extend(cv.pre);
+                let ctmp = self.tmp_name("rcap");
+                pre.push(Self::line(depth, &format!("int64_t {} = (int64_t)({});", ctmp, cv.code)));
+                if is_dyn {
+                    pre.push(Self::line(depth, &format!("levy_dyn_reserve(ctx, (unsigned char *)({}), (size_t){}u, {}, {}, __FILE__, __LINE__);", hptr, elem_size, ctmp, mode)));
+                }
+                String::new()
+            }
+            IrExprKind::ArrayCapacity { .. } => {
+                let out = self.tmp_name("capv");
+                pre.push(Self::line(depth, &format!("int64_t {} = (int64_t)({});", out, cap_expr)));
+                out
+            }
+            IrExprKind::ArrayIsEmpty { .. } => {
+                format!("({} == 0)", len_tmp)
+            }
+            _ => "0".to_string(),
+        }
+    }
+
+    fn type_contains_dyn(&self, ty: IrType) -> bool {
+        match ty {
+            IrType::Ref(i) => self.prog.refs.get(i as usize).map(|r| self.type_contains_dyn(r.inner)).unwrap_or(false),
+            IrType::Agg(i) => match self.prog.aggregates.get(i as usize).map(|a| &a.kind) {
+                Some(IrAggKind::DynArray { .. }) => true,
+                Some(IrAggKind::Array { elem, .. })
+                | Some(IrAggKind::Bounded { elem, .. })
+                | Some(IrAggKind::Slice { elem, .. }) => self.type_contains_dyn(*elem),
+                Some(IrAggKind::Struct { fields, .. }) | Some(IrAggKind::Tuple { fields }) => {
+                    fields.iter().any(|f| self.type_contains_dyn(f.ty))
+                }
+                Some(IrAggKind::Enum { variants, .. }) => variants
+                    .iter()
+                    .any(|v| v.fields.iter().any(|f| self.type_contains_dyn(f.ty))),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn emit_deep_copy_value(
+        &mut self,
+        ty: IrType,
+        src_code: &str,
+        stack: u32,
+        depth: usize,
+        pre: &mut Vec<String>,
+    ) -> String {
+        let sid = self.stack_expr(stack);
+        match ty {
+            IrType::Agg(i) => {
+                let kind = self.prog.aggregates.get(i as usize).map(|a| a.kind.clone());
+                let cname = self.c_type(ty);
+                match kind {
+                    Some(IrAggKind::DynArray { elem, elem_size, seq }) => {
+                        let mode = Self::dyn_mode(seq);
+                        if !self.type_contains_dyn(elem) {
+                            let src_tmp = self.tmp_name("csrc");
+                            pre.push(Self::line(depth, &format!("{} {} = ({}); (void){};", cname, src_tmp, src_code, src_tmp)));
+                            let dst = self.tmp_name("cdst");
+                            pre.push(Self::line(depth, &format!("{} {} = {{0}};", cname, dst)));
+                            pre.push(Self::line(depth, &format!(
+                                "levy_dyn_clone(ctx, (unsigned char *)&{}, (int64_t)({}), (const unsigned char *)&{}, (size_t){}u, {}, __FILE__, __LINE__);",
+                                dst, sid, src_tmp, elem_size, mode
+                            )));
+                            return dst;
+                        }
+                        // Container of non-fixed elements: clone each element
+                        // recursively so nested buffers remain independent.
+                        let src_tmp = self.tmp_name("csrc");
+                        pre.push(Self::line(depth, &format!("{} {} = ({});", cname, src_tmp, src_code)));
+                        let slen = self.tmp_name("clen");
+                        pre.push(Self::line(depth, &format!("int64_t {} = levy_read_i64((const unsigned char *)&{} + 8);", slen, src_tmp)));
+                        let dst = self.tmp_name("cdst");
+                        pre.push(Self::line(depth, &format!("{} {} = {{0}};", cname, dst)));
+                        pre.push(Self::line(depth, &format!(
+                            "levy_dyn_init(ctx, (unsigned char *)&{}, (size_t){}u, {}, {}, (int64_t)({}), __FILE__, __LINE__);",
+                            dst, elem_size, slen, mode, sid
+                        )));
+                        pre.push(Self::line(depth, &format!("const unsigned char *levy_sd = (const unsigned char *)levy_read_cptr((const unsigned char *)&{} + 0);", src_tmp)));
+                        pre.push(Self::line(depth, &format!("unsigned char *levy_dd = (unsigned char *)levy_read_cptr((const unsigned char *)&{} + 0);", dst)));
+                        pre.push(Self::line(depth, &format!("(void)levy_sd; (void)levy_dd;")));
+                        let i_tmp = self.tmp_name("ci");
+                        pre.push(Self::line(depth, &format!("for (int64_t {} = 0; {} < {}; {}++) {{", i_tmp, i_tmp, slen, i_tmp)));
+                        let ety = self.c_type(elem);
+                        let etmp = self.tmp_name("cel");
+                        pre.push(Self::line(depth + 1, &format!("{} {}; memcpy(&{}, levy_sd + (size_t){} * (size_t){}u, sizeof {});", ety, etmp, etmp, i_tmp, elem_size, etmp)));
+                        let copied = self.emit_deep_copy_value(elem, &etmp, stack, depth + 1, pre);
+                        let ctmp = self.tmp_name("cnew");
+                        pre.push(Self::line(depth + 1, &format!("{} {} = {};", ety, ctmp, copied)));
+                        pre.push(Self::line(depth + 1, &format!("memcpy(levy_dd + (size_t){} * (size_t){}u, &{}, sizeof {});", i_tmp, elem_size, ctmp, ctmp)));
+                        pre.push(Self::line(depth + 1, &format!("(void){};", ctmp)));
+                        pre.push(Self::line(depth, "}"));
+                        pre.push(Self::line(depth, &format!("levy_write_i64((unsigned char *)&{} + 8, {});", dst, slen)));
+                        return dst;
+                    }
+                    Some(IrAggKind::Struct { fields, .. }) | Some(IrAggKind::Tuple { fields }) => {
+                        if !self.type_contains_dyn(ty) {
+                            return src_code.to_string();
+                        }
+                        let src_tmp = self.tmp_name("csrc");
+                        pre.push(Self::line(depth, &format!("{} {} = ({});", cname, src_tmp, src_code)));
+                        let dst = self.tmp_name("cdst");
+                        pre.push(Self::line(depth, &format!("{} {} = {};", cname, dst, src_tmp)));
+                        for f in fields {
+                            if !self.type_contains_dyn(f.ty) {
+                                continue;
+                            }
+                            let fty = self.c_type(f.ty);
+                            let fsrc = self.tmp_name("cfs");
+                            pre.push(Self::line(depth, &format!("{} {}; memcpy(&{}, (const unsigned char *)&{} + {}, sizeof {});", fty, fsrc, fsrc, src_tmp, f.offset, fsrc)));
+                            let fcp = self.emit_deep_copy_value(f.ty, &fsrc, stack, depth, pre);
+                            let fnw = self.tmp_name("cfn");
+                            pre.push(Self::line(depth, &format!("{} {} = {};", fty, fnw, fcp)));
+                            pre.push(Self::line(depth, &format!("memcpy((unsigned char *)&{} + {}, &{}, sizeof {});", dst, f.offset, fnw, fnw)));
+                            pre.push(Self::line(depth, &format!("(void){}; (void){};", fsrc, fnw)));
+                        }
+                        return dst;
+                    }
+                    Some(IrAggKind::Array { elem, elem_size, len }) => {
+                        if !self.type_contains_dyn(elem) {
+                            return src_code.to_string();
+                        }
+                        let src_tmp = self.tmp_name("csrc");
+                        pre.push(Self::line(depth, &format!("{} {} = ({});", cname, src_tmp, src_code)));
+                        let dst = self.tmp_name("cdst");
+                        pre.push(Self::line(depth, &format!("{} {} = {{0}};", cname, dst)));
+                        let ety = self.c_type(elem);
+                        for idx in 0..len {
+                            let etmp = self.tmp_name("cel");
+                            pre.push(Self::line(depth, &format!("{} {}; memcpy(&{}, (const unsigned char *)&{} + {}, sizeof {});", ety, etmp, etmp, src_tmp, idx * elem_size, etmp)));
+                            let copied = self.emit_deep_copy_value(elem, &etmp, stack, depth, pre);
+                            let ctmp = self.tmp_name("cnew");
+                            pre.push(Self::line(depth, &format!("{} {} = {};", ety, ctmp, copied)));
+                            pre.push(Self::line(depth, &format!("memcpy((unsigned char *)&{} + {}, &{}, sizeof {});", dst, idx * elem_size, ctmp, ctmp)));
+                            pre.push(Self::line(depth, &format!("(void){};", ctmp)));
+                        }
+                        return dst;
+                    }
+                    Some(IrAggKind::Bounded { elem, elem_size, len_size, .. }) => {
+                        if !self.type_contains_dyn(elem) {
+                            return src_code.to_string();
+                        }
+                        let src_tmp = self.tmp_name("csrc");
+                        pre.push(Self::line(depth, &format!("{} {} = ({});", cname, src_tmp, src_code)));
+                        let dst = self.tmp_name("cdst");
+                        pre.push(Self::line(depth, &format!("{} {} = {};", cname, dst, src_tmp)));
+                        let lread = self.read_len_expr(len_size, &format!("(const unsigned char *)&{}", src_tmp));
+                        let lenv = self.tmp_name("clen");
+                        pre.push(Self::line(depth, &format!("int64_t {} = (int64_t)({});", lenv, lread)));
+                        let i_tmp = self.tmp_name("ci");
+                        pre.push(Self::line(depth, &format!("for (int64_t {} = 0; {} < {}; {}++) {{", i_tmp, i_tmp, lenv, i_tmp)));
+                        let ety = self.c_type(elem);
+                        let etmp = self.tmp_name("cel");
+                        pre.push(Self::line(depth + 1, &format!("{} {}; memcpy(&{}, (const unsigned char *)&{} + {} + (size_t){} * (size_t){}u, sizeof {});", ety, etmp, etmp, src_tmp, len_size, i_tmp, elem_size, etmp)));
+                        let copied = self.emit_deep_copy_value(elem, &etmp, stack, depth + 1, pre);
+                        let ctmp = self.tmp_name("cnew");
+                        pre.push(Self::line(depth + 1, &format!("{} {} = {};", ety, ctmp, copied)));
+                        pre.push(Self::line(depth + 1, &format!("memcpy((unsigned char *)&{} + {} + (size_t){} * (size_t){}u, &{}, sizeof {});", dst, len_size, i_tmp, elem_size, ctmp, ctmp)));
+                        pre.push(Self::line(depth + 1, &format!("(void){};", ctmp)));
+                        pre.push(Self::line(depth, "}"));
+                        return dst;
+                    }
+                    // Slices are fat pointers: `copy(slice)` copies only the
+                    // header and shares the backing memory (shallow).
+                    Some(IrAggKind::Slice { .. }) => {
+                        return src_code.to_string();
+                    }
+                    _ => return src_code.to_string(),
+                }
+            }
+            IrType::SliceU8 => {
+                // Shallow fat-pointer copy for byte slices as well.
+                return src_code.to_string();
+            }
+            _ => src_code.to_string(),
+        }
+    }
+
+    fn emit_copy_value(
+        &mut self,
+        expr: &IrExpr,
+        stack: u32,
+        ty: IrType,
+        depth: usize,
+        pre: &mut Vec<String>,
+    ) -> String {
+        let ev = self.emit_expr(expr, depth);
+        pre.extend(ev.pre);
+        self.emit_deep_copy_value(ty, &ev.code, stack, depth, pre)
     }
 
     /// Return a C pointer expression to the storage of `place`, emitting any
@@ -713,6 +1217,11 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
             IrPlace::TupleIndex { base, offset, ty, .. } => {
                 let (bp, _) = self.emit_place_ptr(base, depth, pre);
                 (format!("((unsigned char *)({}) + {})", bp, offset), *ty)
+            }
+            IrPlace::Deref { base, ty } => {
+                let bv = self.emit_expr(base, depth);
+                pre.extend(bv.pre);
+                (format!("((void *)({}))", bv.code), *ty)
             }
             IrPlace::Index { base, index, elem_size, checked, ty } => {
                 let (bp, bty) = self.emit_place_ptr(base, depth, pre);
@@ -776,6 +1285,19 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     len,
                 )
             }
+            ArrayLikeKind::DynArray { .. } => {
+                let data = self.tmp_name("data");
+                let len = self.tmp_name("len");
+                pre.push(Self::line(
+                    depth,
+                    &format!("void *{} = levy_read_cptr((const unsigned char *)({}) + 0);", data, bp),
+                ));
+                pre.push(Self::line(
+                    depth,
+                    &format!("int64_t {} = levy_read_i64((const unsigned char *)({}) + 8);", len, bp),
+                ));
+                (data, len)
+            }
             ArrayLikeKind::Slice => {
                 if bty == IrType::SliceU8 {
                     let st = self.tmp_name("sl");
@@ -826,6 +1348,15 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         depth: usize,
         pre: &mut Vec<String>,
     ) -> Option<(String, String, ArrayLikeInfo)> {
+        if let Some((inner, _)) = self.ref_inner(base.ty) {
+            let info = array_like_info(&self.prog.aggregates, inner)?;
+            let ev = self.emit_expr(base, depth);
+            pre.extend(ev.pre);
+            let p = self.tmp_name("rp");
+            pre.push(Self::line(depth, &format!("void *{} = (void *)({});", p, ev.code)));
+            let (data, len) = self.base_parts_from_ptr(&p, inner, info, depth, pre);
+            return Some((data, len, info));
+        }
         let info = array_like_info(&self.prog.aggregates, base.ty)?;
         let (sp, _) = self.emit_storage_ptr(base, depth, pre);
         let (data, len) = self.base_parts_from_ptr(&sp, base.ty, info, depth, pre);
@@ -838,12 +1369,22 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         depth: usize,
         pre: &mut Vec<String>,
     ) -> (String, IrType) {
+        if let Some((inner, _)) = self.ref_inner(e.ty) {
+            let ev = self.emit_expr(e, depth);
+            pre.extend(ev.pre);
+            return (format!("((void *)({}))", ev.code), inner);
+        }
         match &e.kind {
             IrExprKind::Local(id) => {
                 let name = self.local_c_name(*id);
                 (format!("(&{})", name), e.ty)
             }
             IrExprKind::PlaceRead(place) => self.emit_place_ptr(place, depth, pre),
+            IrExprKind::Deref { expr } => {
+                let ev = self.emit_expr(expr, depth);
+                pre.extend(ev.pre);
+                (format!("((void *)({}))", ev.code), e.ty)
+            }
             IrExprKind::Field { base, offset } => {
                 let (bp, _) = self.emit_storage_ptr(base, depth, pre);
                 (format!("((unsigned char *)({}) + {})", bp, offset), e.ty)
@@ -1095,7 +1636,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         let tmp = self.tmp_name("agg");
         pre.push(Self::line(depth, &format!("{cname} {tmp} = {{0}};")));
         let mut field_meta: Vec<levy_ir::IrField> = Vec::new();
-        let mut offsets: Vec<Option<u64>> = Vec::new();
+        let offsets: Vec<Option<u64>>;
         match &kind {
             Some(IrAggKind::Struct { fields, .. }) | Some(IrAggKind::Tuple { fields }) => {
                 field_meta = fields.clone();
@@ -1123,7 +1664,9 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     .map(|i| Some(*len_size + i as u64 * *elem_size))
                     .collect();
             }
-            Some(IrAggKind::Slice { .. }) | None => {}
+            Some(IrAggKind::Slice { .. }) | Some(IrAggKind::DynArray { .. }) | None => {
+                offsets = Vec::new();
+            }
         }
         if let (Some(v), Some(IrAggKind::Enum { tag_size, .. })) = (variant, &kind) {
             if *tag_size == 1 {
@@ -1312,19 +1855,12 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
     }
 
     fn param_list(&self, f: &IrFunction) -> String {
-        let mut parts = vec!["levy_ctx *ctx".to_string()];
-        for p in &f.params {
-            let name = self.local_c_name(p.local);
-            parts.push(format!("{} {}", self.c_type(p.ty), name));
-        }
-        if f.params.is_empty() {
-            parts.push("void".to_string());
-        }
-        let _ = parts;
-        // `ctx` is always present; avoid emitting `void` alongside it.
         let mut out = vec!["levy_ctx *ctx".to_string()];
         for p in &f.params {
             out.push(format!("{} {}", self.c_type(p.ty), self.local_c_name(p.local)));
+        }
+        if f.ret_stack_param {
+            out.push("size_t levy_ret_stack".to_string());
         }
         out.join(", ")
     }
@@ -1371,6 +1907,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
             IrType::F32 | IrType::F64 => "0.0".to_string(),
             IrType::CPtr => "NULL".to_string(),
             IrType::SliceU8 => "((levy_slice){ NULL, 0 })".to_string(),
+            IrType::Ref(_) => "NULL".to_string(),
             IrType::Agg(i) => {
                 let name = self.c_type(IrType::Agg(i));
                 format!("(({}){{0}})", name)
@@ -1397,6 +1934,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
             ("f32", "float"),
             ("f64", "double"),
             ("cptr", "void *"),
+            ("ref", "void *"),
             ("slice", "levy_slice"),
         ] {
             s.push_str(&format!(
@@ -1408,17 +1946,6 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         }
         s.push('\n');
         s
-    }
-
-    fn agg_field(&self, agg: u32, idx: usize) -> Option<&levy_ir::IrField> {
-        match &self.prog.aggregates.get(agg as usize)?.kind {
-            IrAggKind::Struct { fields, .. } => fields.get(idx),
-            IrAggKind::Tuple { fields } => fields.get(idx),
-            IrAggKind::Enum { .. }
-            | IrAggKind::Array { .. }
-            | IrAggKind::Bounded { .. }
-            | IrAggKind::Slice { .. } => None,
-        }
     }
 
     fn agg_order(&self) -> Vec<u32> {
@@ -1455,7 +1982,8 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     }
                     IrAggKind::Array { elem, .. }
                     | IrAggKind::Bounded { elem, .. }
-                    | IrAggKind::Slice { elem, .. } => {
+                    | IrAggKind::Slice { elem, .. }
+                    | IrAggKind::DynArray { elem, .. } => {
                         deps(*elem, &mut ds);
                     }
                 }
@@ -1636,7 +2164,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                         }
                     }
                 }
-                IrAggKind::Array { .. } | IrAggKind::Bounded { .. } | IrAggKind::Slice { .. } => {}
+                IrAggKind::Array { .. } | IrAggKind::Bounded { .. } | IrAggKind::Slice { .. } | IrAggKind::DynArray { .. } => {}
             }
         }
         s.push('\n');
@@ -1692,6 +2220,17 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                         let pa = format!("(const unsigned char *)&a + {} + levy_i * (size_t){}u", len_size, elem_size);
                         let pb = format!("(const unsigned char *)&b + {} + levy_i * (size_t){}u", len_size, elem_size);
                         self.emit_eq_ptr(&mut s, *elem, &pa, &pb, "bnd", "        ");
+                        s.push_str("    }\n");
+                    }
+                    s.push_str("    return true;\n}\n");
+                }
+                IrAggKind::DynArray { elem, elem_size, .. } => {
+                    s.push_str("    int64_t la = levy_read_i64((const unsigned char *)&a + 8);\n    int64_t lb = levy_read_i64((const unsigned char *)&b + 8);\n    if (la != lb) return false;\n");
+                    if !matches!(elem, IrType::Unit | IrType::Never) {
+                        s.push_str("    if (la <= 0) return true;\n    const unsigned char *da = (const unsigned char *)levy_read_cptr((const unsigned char *)&a + 0);\n    const unsigned char *db = (const unsigned char *)levy_read_cptr((const unsigned char *)&b + 0);\n    for (int64_t levy_i = 0; levy_i < la; levy_i++) {\n");
+                        let pa = format!("da + (size_t)levy_i * (size_t){}u", elem_size);
+                        let pb = format!("db + (size_t)levy_i * (size_t){}u", elem_size);
+                        self.emit_eq_ptr(&mut s, *elem, &pa, &pb, "dyn", "        ");
                         s.push_str("    }\n");
                     }
                     s.push_str("    return true;\n}\n");
@@ -1826,6 +2365,21 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 IrAggKind::Bounded { elem, elem_size, len_size, .. } => {
                     s.push_str(&format!("    uint64_t levy_len = {};\n", self.read_len_expr(*len_size, "(const unsigned char *)v")));
                     self.emit_fmt_array_like(&mut s, elem, *elem_size, "levy_len", "(const unsigned char *)v", *len_size);
+                }
+                IrAggKind::DynArray { elem, elem_size, .. } => {
+                    s.push_str("    int64_t levy_len = levy_read_i64((const unsigned char *)v + 8);\n");
+                    s.push_str("    const unsigned char *levy_data = (const unsigned char *)levy_read_cptr((const unsigned char *)v + 0);\n");
+                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"[\");\n");
+                    if matches!(elem, IrType::Unit | IrType::Never) {
+                        s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) pos = levy_buf_append_lit(dst, cap, pos, \", \");\n        pos = levy_buf_append_lit(dst, cap, pos, \"()\");\n    }\n");
+                    } else {
+                        let cty = self.c_type(*elem);
+                        s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) pos = levy_buf_append_lit(dst, cap, pos, \", \");\n");
+                        s.push_str(&format!("        {cty} levy_el;\n        memcpy(&levy_el, levy_data + (size_t)levy_i * (size_t){}u, sizeof levy_el);\n", elem_size));
+                        self.fmt_value_stmts("dst", "cap", "pos", *elem, "&levy_el", 0, &mut s, "        ");
+                        s.push_str("    }\n");
+                    }
+                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"]\");\n    return pos;\n}\n");
                 }
                 IrAggKind::Slice { elem, elem_size, .. } => {
                     s.push_str("    int64_t levy_len = levy_read_i64((const unsigned char *)v + 8);\n");
@@ -1989,40 +2543,71 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         }
     }
 
+    fn emit_func_cleanup(&self, lines: &mut Vec<String>, depth: usize) {
+        for (sid, var) in &self.cur_func_saves {
+            lines.push(Self::line(depth, &format!("levy_stack_restore(ctx, (size_t){}u, {});", sid, var)));
+        }
+    }
+
     fn emit_function(&mut self, f: &IrFunction) {
         self.tmp = 0;
         let ret = self.c_type(f.ret);
         let params = self.param_list(f);
         self.emit_line_directive(f.signature_span, 0);
         self.out.push_str(&format!("{} {}({}) {{\n", ret, f.c_name, params));
-        self.out.push_str("    (void)ctx;\n");
+        let mut prologue = String::from("    (void)ctx;");
+        if f.ret_stack_param {
+            prologue.push_str(" size_t levy_dst_stack = levy_ret_stack; (void)levy_dst_stack;");
+        }
+        self.cur_func_saves.clear();
+        let sid_count = f.stack_count.max(1);
+        for sid in f.stack_base..f.stack_base + sid_count {
+            let var = self.tmp_name("fstk");
+            self.cur_func_saves.push((sid, var.clone()));
+            prologue.push_str(&format!(
+                " unsigned char *{} = levy_stack_top(ctx, (size_t){}u); (void){};",
+                var, sid, var
+            ));
+        }
+        prologue.push('\n');
+        self.out.push_str(&prologue);
         for p in &f.params {
             self.out.push_str(&format!("    (void){};\n", self.local_c_name(p.local)));
         }
         let mut lines = Vec::new();
         if let Some(body) = &f.body {
-            self.emit_block(body, 1, &mut lines);
+            for st in &body.stmts {
+                self.emit_stmt(st, 1, &mut lines);
+            }
             if let Some(tail) = &body.tail {
                 let t = self.emit_expr(tail, 1);
                 lines.extend(t.pre);
-                if f.ret == IrType::Unit {
-                    lines.push(Self::line(1, &format!("(void)({});", t.code)));
+                if f.ret == IrType::Unit || f.ret == IrType::Never {
+                    if !t.code.is_empty() {
+                        lines.push(Self::line(1, &format!("(void)({});", t.code)));
+                    }
+                    self.emit_func_cleanup(&mut lines, 1);
                     lines.push(Self::line(1, "return;"));
                 } else {
-                    lines.push(Self::line(
-                        1,
-                        &format!("return ({})({});", ret, t.code),
-                    ));
+                    let val = self.convert_code(f.ret, t.ty, &t.code);
+                    let rtmp = self.tmp_name("retv");
+                    lines.push(Self::line(1, &format!("{} {} = {};", ret, rtmp, val)));
+                    self.emit_func_cleanup(&mut lines, 1);
+                    lines.push(Self::line(1, &format!("return {};", rtmp)));
                 }
-            } else if f.ret == IrType::Unit {
+            } else if f.ret == IrType::Unit || f.ret == IrType::Never {
+                self.emit_func_cleanup(&mut lines, 1);
                 lines.push(Self::line(1, "return;"));
             } else {
-                lines.push(Self::line(1, &format!("return ({})({});", ret, self.zero_value(f.ret))));
+                let z = self.zero_value(f.ret);
+                self.emit_func_cleanup(&mut lines, 1);
+                lines.push(Self::line(1, &format!("return ({})({});", ret, z)));
             }
         }
         for l in lines {
             self.out.push_str(&l);
         }
+        self.cur_func_saves.clear();
         self.out.push_str("}\n\n");
     }
 
@@ -2030,22 +2615,29 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         let entry = self.prog.entry().expect("entry checked");
         let cname = entry.c_name.clone();
         let ret = entry.ret;
+        let nstacks = self.prog.n_stacks.max(1);
         self.out.push_str("int levy_main(levy_ctx *ctx, int argc, char **argv) {\n");
         self.out.push_str("    (void)argc; (void)argv;\n");
+        let extra = if entry.ret_stack_param {
+            format!(", (size_t){}u", entry.temp_stack)
+        } else {
+            String::new()
+        };
         if ret == IrType::Unit || ret == IrType::Never {
-            self.out.push_str(&format!("    {}(ctx);\n", cname));
+            self.out.push_str(&format!("    {}(ctx{});\n", cname, extra));
             self.out.push_str("    return 0;\n");
         } else {
             self.out.push_str(&format!(
-                "    return (int)({})({}(ctx));\n",
+                "    return (int)({})({}(ctx{}));\n",
                 self.c_type(ret),
-                cname
+                cname,
+                extra
             ));
         }
         self.out.push_str("}\n\n");
         self.out.push_str("int main(int argc, char **argv) {\n");
         self.out.push_str("    levy_ctx ctx;\n");
-        self.out.push_str("    if (!levy_ctx_init(&ctx, 0, 0)) {\n");
+        self.out.push_str(&format!("    if (!levy_ctx_init(&ctx, (size_t){}u, 0)) {{\n", nstacks));
         self.out.push_str("        fputs(\"levy runtime error: failed to initialize context\\n\", stderr);\n");
         self.out.push_str("        return 1;\n");
         self.out.push_str("    }\n");
@@ -2056,14 +2648,42 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
     }
 
     fn emit_block(&mut self, b: &IrBlock, depth: usize, lines: &mut Vec<String>) {
+        let mut saves: Vec<(u32, String)> = Vec::new();
+        let mut seen: Vec<u32> = Vec::new();
+        for &sid in &b.scope_stacks {
+            if sid == levy_ir::RET_DST_STACK || seen.contains(&sid) {
+                continue;
+            }
+            seen.push(sid);
+            let var = self.tmp_name("sblk");
+            lines.push(Self::line(depth, &format!("unsigned char *{} = levy_stack_top(ctx, (size_t){}u);", var, sid)));
+            lines.push(Self::line(depth, &format!("(void){};", var)));
+            saves.push((sid, var));
+        }
+        self.scope_saves.push(saves.clone());
         for s in &b.stmts {
             self.emit_stmt(s, depth, lines);
+        }
+        self.scope_saves.pop();
+        for (sid, var) in saves {
+            lines.push(Self::line(depth, &format!("levy_stack_restore(ctx, (size_t){}u, {});", sid, var)));
+        }
+    }
+
+    fn emit_loop_jump_restores(&self, depth: usize, lines: &mut Vec<String>) {
+        let Some(&boundary) = self.loop_scope_depths.last() else { return };
+        for scopes in self.scope_saves[boundary..].iter().rev() {
+            for (sid, var) in scopes.iter().rev() {
+                lines.push(Self::line(depth, &format!("levy_stack_restore(ctx, (size_t){}u, {});", sid, var)));
+            }
         }
     }
 
     /// Emit a loop body: statements plus any trailing expression evaluated for
     /// effect (e.g. an `if cond { break; }` parsed as a block tail).
     fn emit_loop_body(&mut self, b: &IrBlock, depth: usize, lines: &mut Vec<String>) {
+        let boundary = self.scope_saves.len();
+        self.loop_scope_depths.push(boundary);
         self.emit_block(b, depth, lines);
         if let Some(t) = &b.tail {
             let e = self.emit_expr(t, depth);
@@ -2072,6 +2692,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 lines.push(Self::line(depth, &format!("(void)({});", e.code)));
             }
         }
+        self.loop_scope_depths.pop();
     }
 
     fn emit_stmt(&mut self, stmt: &IrStmt, depth: usize, lines: &mut Vec<String>) {
@@ -2240,12 +2861,20 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 if let Some(expr) = expr {
                     let e = self.emit_expr(expr, depth);
                     lines.extend(e.pre);
-                    if e.ty == IrType::Unit {
-                        lines.push(Self::line(depth, "(void)(0);"));
+                    if e.ty == IrType::Unit || e.ty == IrType::Never {
+                        if !e.code.is_empty() {
+                            lines.push(Self::line(depth, &format!("(void)({});", e.code)));
+                        }
+                        self.emit_func_cleanup(lines, depth);
+                        lines.push(Self::line(depth, "return;"));
                     } else {
-                        lines.push(Self::line(depth, &format!("return {};", e.code)));
+                        let rtmp = self.tmp_name("retv");
+                        lines.push(Self::line(depth, &format!("{} {} = ({});", self.c_type(e.ty), rtmp, e.code)));
+                        self.emit_func_cleanup(lines, depth);
+                        lines.push(Self::line(depth, &format!("return {};", rtmp)));
                     }
                 } else {
+                    self.emit_func_cleanup(lines, depth);
                     lines.push(Self::line(depth, "return;"));
                 }
             }
@@ -2254,7 +2883,9 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 let c = self.emit_expr(cond, depth);
                 if c.pre.is_empty() {
                     lines.push(Self::line(depth, &format!("while ({}) {{", c.code)));
+                    self.continue_labels.push(None);
                     self.emit_loop_body(body, depth + 1, lines);
+                    self.continue_labels.pop();
                     lines.push(Self::line(depth, "}"));
                 } else {
                     lines.push(Self::line(depth, "while (1) {"));
@@ -2266,7 +2897,9 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                         depth + 1,
                         &format!("if (!({})) break;", c.code),
                     ));
+                    self.continue_labels.push(None);
                     self.emit_loop_body(body, depth + 1, lines);
+                    self.continue_labels.pop();
                     lines.push(Self::line(depth, "}"));
                 }
             }
@@ -2300,7 +2933,11 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     depth + 1,
                     &format!("if (!({} {} {})) break;", name, cmp, etmp),
                 ));
+                let cont_label = self.tmp_name("cont");
+                self.continue_labels.push(Some(cont_label.clone()));
                 self.emit_loop_body(body, depth + 1, lines);
+                lines.push(Self::line(depth + 1, &format!("if (0) goto {};", cont_label)));
+                lines.push(Self::line(depth + 1, &format!("{}: ;", cont_label)));
                 if *inclusive {
                     lines.push(Self::line(
                         depth + 1,
@@ -2311,9 +2948,10 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     depth + 1,
                     &format!("{} = ({})({} + 1);", name, self.c_type(ty), name),
                 ));
+                self.continue_labels.pop();
                 lines.push(Self::line(depth, "}"));
             }
-            IrStmt::ForEach { local, index_local, iter, body, span } => {
+            IrStmt::ForEach { local, index_local, iter, body, by_ref, span } => {
                 let _ = span;
                 if let Some((data, len, info)) = self.emit_base_parts(iter, depth, lines) {
                     let ltmp = self.tmp_name("flen");
@@ -2344,13 +2982,27 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                             let name = self.local_c_name(*loc);
                             let cty = self.c_type(lty);
                             lines.push(Self::line(depth + 1, &format!("{} {};", cty, name)));
-                            lines.push(Self::line(
-                                depth + 1,
-                                &format!(
-                                    "memcpy(&{}, {} + (size_t){} * (size_t){}u, sizeof {});",
-                                    name, dtmp, itmp, info.elem_size, name
-                                ),
-                            ));
+                            if matches!(lty, IrType::Ref(_)) || *by_ref {
+                                if matches!(lty, IrType::Ref(_)) {
+                                    lines.push(Self::line(
+                                        depth + 1,
+                                        &format!("{} = (void *)({} + (size_t){} * (size_t){}u);", name, dtmp, itmp, info.elem_size),
+                                    ));
+                                } else {
+                                    lines.push(Self::line(
+                                        depth + 1,
+                                        &format!("memcpy(&{}, {} + (size_t){} * (size_t){}u, sizeof {});", name, dtmp, itmp, info.elem_size, name),
+                                    ));
+                                }
+                            } else {
+                                lines.push(Self::line(
+                                    depth + 1,
+                                    &format!(
+                                        "memcpy(&{}, {} + (size_t){} * (size_t){}u, sizeof {});",
+                                        name, dtmp, itmp, info.elem_size, name
+                                    ),
+                                ));
+                            }
                             lines.push(Self::line(depth + 1, &format!("(void){};", name)));
                         }
                     }
@@ -2366,18 +3018,32 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                             lines.push(Self::line(depth + 1, &format!("(void){};", name)));
                         }
                     }
+                    self.continue_labels.push(None);
                     self.emit_loop_body(body, depth + 1, lines);
+                    self.continue_labels.pop();
                     lines.push(Self::line(depth, "}"));
                 }
             }
             IrStmt::Loop { body, span } => {
                 let _ = span;
                 lines.push(Self::line(depth, "for (;;) {"));
+                self.continue_labels.push(None);
                 self.emit_loop_body(body, depth + 1, lines);
+                self.continue_labels.pop();
                 lines.push(Self::line(depth, "}"));
             }
-            IrStmt::Break { .. } => lines.push(Self::line(depth, "break;")),
-            IrStmt::Continue { .. } => lines.push(Self::line(depth, "continue;")),
+            IrStmt::Break { .. } => {
+                self.emit_loop_jump_restores(depth, lines);
+                lines.push(Self::line(depth, "break;"));
+            }
+            IrStmt::Continue { .. } => {
+                self.emit_loop_jump_restores(depth, lines);
+                if let Some(Some(label)) = self.continue_labels.last().cloned() {
+                    lines.push(Self::line(depth, &format!("goto {};", label)));
+                } else {
+                    lines.push(Self::line(depth, "continue;"));
+                }
+            }
         }
     }
 
@@ -2498,11 +3164,17 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     format!("levy_cast_{}_{}(({})({}), {}, __FILE__, __LINE__)", f, t, self.c_type(*from), inner.code, check)
                 }
             }
-            IrExprKind::Call { def_id, args } => {
+            IrExprKind::Call { def_id, args, dst_stack } => {
                 let mut arg_codes = Vec::new();
                 for a in args {
                     let av = self.emit_expr(a, depth);
                     pre.extend(av.pre);
+                    if av.ty == IrType::Unit || av.ty == IrType::Never {
+                        if !av.code.is_empty() {
+                            pre.push(Self::line(depth, &format!("(void)({});", av.code)));
+                        }
+                        continue;
+                    }
                     let tmp = self.tmp_name("arg");
                     pre.push(Self::line(
                         depth,
@@ -2517,6 +3189,10 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     .unwrap_or_else(|| format!("levy_missing_fn_{}", def_id));
                 let mut all = vec!["ctx".to_string()];
                 all.extend(arg_codes);
+                if self.func_ret_stack.get(def_id).copied().unwrap_or(false) {
+                    let sid = dst_stack.unwrap_or(levy_ir::RET_DST_STACK);
+                    all.push(format!("(size_t)({})", self.stack_expr(sid)));
+                }
                 if e.ty == IrType::Unit || e.ty == IrType::Never {
                     pre.push(Self::line(depth, &format!("{}({});", cname, all.join(", "))));
                     String::new()
@@ -2620,53 +3296,13 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 self.emit_array_repeat(*agg, value, *count, depth, &mut pre)
             }
             IrExprKind::Len { base } => {
-                let info = array_like_info(&self.prog.aggregates, base.ty);
-                if let Some(info) = info {
-                    match info.kind {
-                        ArrayLikeKind::Fixed(n) => {
-                            let (sp, _) = self.emit_storage_ptr(base, depth, &mut pre);
-                            pre.push(Self::line(depth, &format!("(void)({});", sp)));
-                            format!("INT64_C({})", n)
-                        }
-                        ArrayLikeKind::Bounded { len_size, .. } => {
-                            let (sp, _) = self.emit_storage_ptr(base, depth, &mut pre);
-                            let read = self.read_len_expr(
-                                len_size,
-                                &format!("(const unsigned char *)({})", sp),
-                            );
-                            format!("((int64_t)({}))", read)
-                        }
-                        ArrayLikeKind::Slice => {
-                            let (sp, _) = self.emit_storage_ptr(base, depth, &mut pre);
-                            if base.ty == IrType::SliceU8 {
-                                let st = self.tmp_name("sl");
-                                let tmp = self.tmp_name("lenv");
-                                pre.push(Self::line(
-                                    depth,
-                                    &format!(
-                                        "levy_slice {} = levy_read_slice((const unsigned char *)({}));",
-                                        st, sp
-                                    ),
-                                ));
-                                pre.push(Self::line(
-                                    depth,
-                                    &format!("int64_t {} = (int64_t){}.len;", tmp, st),
-                                ));
-                                tmp
-                            } else {
-                                let tmp = self.tmp_name("lenv");
-                                pre.push(Self::line(
-                                    depth,
-                                    &format!(
-                                        "int64_t {} = levy_read_i64((const unsigned char *)({}) + 8);",
-                                        tmp, sp
-                                    ),
-                                ));
-                                tmp
-                            }
-                        }
-                    }
+                if let Some((data, len, _info)) = self.emit_base_parts(base, depth, &mut pre) {
+                    pre.push(Self::line(depth, &format!("(void)({});", data)));
+                    format!("((int64_t)({}))", len)
                 } else {
+                    let bv = self.emit_expr(base, depth);
+                    pre.extend(bv.pre);
+                    let _ = bv.code;
                     "0".to_string()
                 }
             }
@@ -2808,6 +3444,62 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
             }
             IrExprKind::Match { scrut, arms } => {
                 self.emit_match(scrut, arms, e.ty, depth, &mut pre)
+            }
+            IrExprKind::Copy { expr, stack } => {
+                self.emit_copy_value(expr, *stack, e.ty, depth, &mut pre)
+            }
+            IrExprKind::AddrOfPlace(place) => {
+                let (ptr, _) = self.emit_place_ptr(place, depth, &mut pre);
+                let tmp = self.tmp_name("addr");
+                pre.push(Self::line(depth, &format!("void *{} = (void *)({});", tmp, ptr)));
+                tmp
+            }
+            IrExprKind::AddrOfExpr { expr } => {
+                let ev = self.emit_expr(expr, depth);
+                pre.extend(ev.pre);
+                if ev.ty == IrType::Unit || ev.ty == IrType::Never {
+                    pre.push(Self::line(depth, &format!("(void)({});", ev.code)));
+                    "NULL".to_string()
+                } else {
+                    let tmp = self.tmp_name("rval");
+                    pre.push(Self::line(depth, &format!("{} {} = ({});", self.c_type(ev.ty), tmp, ev.code)));
+                    let ptr = self.tmp_name("raddr");
+                    pre.push(Self::line(depth, &format!("void *{} = (void *)&{};", ptr, tmp)));
+                    ptr
+                }
+            }
+            IrExprKind::Deref { expr } => {
+                let ev = self.emit_expr(expr, depth);
+                pre.extend(ev.pre);
+                if e.ty == IrType::Unit || e.ty == IrType::Never {
+                    if !ev.code.is_empty() {
+                        pre.push(Self::line(depth, &format!("(void)({});", ev.code)));
+                    }
+                    String::new()
+                } else {
+                    let tmp = self.tmp_name("deref");
+                    pre.push(Self::line(depth, &format!("{} {};", self.c_type(e.ty), tmp)));
+                    pre.push(Self::line(depth, &format!("memcpy(&{}, (const void *)({}), sizeof {});", tmp, ev.code, tmp)));
+                    tmp
+                }
+            }
+            IrExprKind::DynArrayLit { agg, elems, stack } => {
+                self.emit_dyn_lit(*agg, Some(elems), None, *stack, e.ty, depth, &mut pre)
+            }
+            IrExprKind::DynArrayRepeat { agg, value, count, stack } => {
+                self.emit_dyn_lit(*agg, None, Some((value, *count)), *stack, e.ty, depth, &mut pre)
+            }
+            IrExprKind::ArrayPush { .. }
+            | IrExprKind::ArrayAppend { .. }
+            | IrExprKind::ArrayPop { .. }
+            | IrExprKind::ArrayPopN { .. }
+            | IrExprKind::ArrayTruncate { .. }
+            | IrExprKind::ArrayClear { .. }
+            | IrExprKind::ArrayReserve { .. }
+            | IrExprKind::ArrayCapacity { .. }
+            | IrExprKind::ArrayIsEmpty { .. }
+            | IrExprKind::ArrayIndexOf { .. } => {
+                self.emit_dyn_method(&e.kind, e.ty, depth, &mut pre)
             }
         };
         Emit { pre, code, ty: e.ty }
@@ -3193,19 +3885,6 @@ struct Emit {
     pre: Vec<String>,
     code: String,
     ty: IrType,
-}
-
-fn zero_value(t: IrType) -> &'static str {
-    match t {
-        IrType::Unit | IrType::Never => "(void)0",
-        IrType::Bool => "false",
-        IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 | IrType::Isize => "0",
-        IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64 | IrType::Usize => "0",
-        IrType::F32 | IrType::F64 => "0.0",
-        IrType::CPtr => "NULL",
-        IrType::SliceU8 => "((levy_slice){ NULL, 0 })",
-        IrType::Agg(_) => "(levy_aggregate){0}",
-    }
 }
 
 fn c_unary_neg(code: &str, ty: IrType) -> String {

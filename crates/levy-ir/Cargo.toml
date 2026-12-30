@@ -7,3 +7,4 @@ edition.workspace = true
 levy-diag = { path = "../levy-diag" }
 levy-ast = { path = "../levy-ast" }
 levy-sema = { path = "../levy-sema" }
+levy-analysis = { path = "../levy-analysis" }
