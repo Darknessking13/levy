@@ -1,0 +1,8 @@
+basic=-9223372036854775808,18446744073709551615,-123,250,true,Z,1.5,2.25
+text=hello,Point { x: 3, y: -4 },Rgb { r: 1, g: 2, b: 3 },Green(9),Red,[7, 8, 9],(true, 42, t)
+nested-str
+built:12:true:Q | Point { x: 3, y: -4 } | [7, 8, 9]
+out_len=51
+long_len=2100
+head=01234,tail=56789
+pieces_len=230,prefix=abc0;abc1;ab

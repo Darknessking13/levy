@@ -1,0 +1,22 @@
+import std::io;
+import std::str;
+
+fn main() {
+    var log: [+]u8 = [];
+    log.append("  alice=100; bob=250; carol=75  ");
+
+    let cleaned = str::trim(log);
+    let parts = str::split(cleaned, ';');
+
+    var total: i64 = 0;
+    for part in parts {
+        let entry = str::trim(part);
+        if let Some(eq) = str::find(entry, "=") {
+            let name = entry[..eq];
+            let score = str::parse_i64(entry[eq + 1..]) ?? 0;
+            total += score;
+            io::println(str(name, " -> ", score));
+        }
+    }
+    io::println(str("total = ", total));
+}

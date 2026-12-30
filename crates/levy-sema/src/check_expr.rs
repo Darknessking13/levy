@@ -1540,10 +1540,14 @@ fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], spa
             }
         }
         Resolution::Builtin(b) => {
+            let u8_dyn = Ty::ArraySeq {
+                elem: Box::new(Ty::Int(IntTy::U8)),
+                kind: SeqKindTy::Grow,
+            };
             let ty = match b {
                 BuiltinKind::Str => Ty::Fn {
                     params: vec![Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) }],
-                    ret: Box::new(Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) }),
+                    ret: Box::new(u8_dyn),
                 },
                 BuiltinKind::Abort | BuiltinKind::Exit => {
                     Ty::Fn { params: Vec::new(), ret: Box::new(Ty::Never) }
@@ -2632,7 +2636,147 @@ fn check_builtin_call(
                     );
                 }
             }
-            u8_slice
+            Ty::ArraySeq {
+                elem: Box::new(Ty::Int(IntTy::U8)),
+                kind: SeqKindTy::Grow,
+            }
+        }
+        BuiltinKind::Format => {
+            if args.is_empty() {
+                self.err_pub("E1006", "`format` expects a destination buffer and at least 1 argument", span);
+            }
+            let u8_dyn = Ty::ArraySeq {
+                elem: Box::new(Ty::Int(IntTy::U8)),
+                kind: SeqKindTy::Grow,
+            };
+            let out_ty = Ty::Ref { is_const: false, inner: Box::new(u8_dyn) };
+            if let Some(&a) = args.first() {
+                let at = self.check_expr(ctx, a, Some(out_ty.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, &out_ty) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &out_ty, &at);
+                }
+            }
+            for &a in args.iter().skip(1) {
+                let t = self.check_expr(ctx, a, None);
+                let t = self.finalize_pub(module, a, &t);
+                if !self.is_printable(&t) {
+                    self.err_pub(
+                        "E1004",
+                        format!(
+                            "`format` cannot format value of type `{}` (supported: integers, floats, bool, char, strings, arrays, slices, structs, enums, tuples)",
+                            self.ty_str(&t)
+                        ),
+                        self.span_of(module, a),
+                    );
+                }
+            }
+            Ty::Unit
+        }
+        BuiltinKind::IoReadFile => {
+            if args.len() != 2 {
+                self.err_pub("E1006", "...", span);
+            }
+            let u8_dyn = Ty::ArraySeq {
+                elem: Box::new(Ty::Int(IntTy::U8)),
+                kind: SeqKindTy::Grow,
+            };
+            let out_ty = Ty::Ref { is_const: false, inner: Box::new(u8_dyn) };
+            if let Some(&a) = args.first() {
+                let at = self.check_expr(ctx, a, Some(u8_slice.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, &u8_slice) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &u8_slice, &at);
+                }
+            }
+            if let Some(&a) = args.get(1) {
+                let at = self.check_expr(ctx, a, Some(out_ty.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, &out_ty) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &out_ty, &at);
+                }
+            }
+            Ty::Int(IntTy::I64)
+        }
+        BuiltinKind::IoWriteFile | BuiltinKind::IoAppendFile => {
+            if args.len() != 2 {
+                self.err_pub("E1006", "...", span);
+            }
+            for &a in args.iter().take(2) {
+                let at = self.check_expr(ctx, a, Some(u8_slice.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, &u8_slice) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &u8_slice, &at);
+                }
+            }
+            for &a in args.iter().skip(2) {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Int(IntTy::I64)
+        }
+        BuiltinKind::IoReadLine => {
+            let u8_dyn = Ty::ArraySeq {
+                elem: Box::new(Ty::Int(IntTy::U8)),
+                kind: SeqKindTy::Grow,
+            };
+            let out_ty = Ty::Ref { is_const: false, inner: Box::new(u8_dyn) };
+            if let Some(&a) = args.first() {
+                let at = self.check_expr(ctx, a, Some(out_ty.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, &out_ty) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &out_ty, &at);
+                }
+            }
+            for &a in args.iter().skip(1) {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Int(IntTy::I64)
+        }
+        BuiltinKind::StrParseF64 => {
+            let f64_out = Ty::Ref { is_const: false, inner: Box::new(Ty::Float(crate::types::FloatTy::F64)) };
+            if let Some(&a) = args.first() {
+                let at = self.check_expr(ctx, a, Some(u8_slice.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, &u8_slice) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &u8_slice, &at);
+                }
+            }
+            if let Some(&a) = args.get(1) {
+                let at = self.check_expr(ctx, a, Some(f64_out.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, &f64_out) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &f64_out, &at);
+                }
+            }
+            Ty::Int(IntTy::I64)
+        }
+        BuiltinKind::ThreadHardwareThreads => {
+            for &a in args {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Int(IntTy::I64)
+        }
+        BuiltinKind::ThreadSleepMs => {
+            let i64_ty = Ty::Int(IntTy::I64);
+            if let Some(&a) = args.first() {
+                let at = self.check_expr(ctx, a, Some(i64_ty.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, &i64_ty) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &i64_ty, &at);
+                }
+            }
+            for &a in args.iter().skip(1) {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Unit
         }
         BuiltinKind::Abort => {
             for &a in args {

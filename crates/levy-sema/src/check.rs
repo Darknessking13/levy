@@ -1358,11 +1358,22 @@ impl Sema {
     fn builtin_value(&self, name: &str) -> Option<BuiltinKind> {
         match name {
             "str" => Some(BuiltinKind::Str),
+            "format" => Some(BuiltinKind::Format),
             "abort" => Some(BuiltinKind::Abort),
             "exit" => Some(BuiltinKind::Exit),
             "Some" => Some(BuiltinKind::Some),
             "Ok" => Some(BuiltinKind::Ok),
             "Err" => Some(BuiltinKind::Err),
+            "__levy_io_print" => Some(BuiltinKind::Print),
+            "__levy_io_println" => Some(BuiltinKind::Println),
+            "__levy_io_eprintln" => Some(BuiltinKind::Eprintln),
+            "__levy_io_read_file" => Some(BuiltinKind::IoReadFile),
+            "__levy_io_write_file" => Some(BuiltinKind::IoWriteFile),
+            "__levy_io_append_file" => Some(BuiltinKind::IoAppendFile),
+            "__levy_io_read_line" => Some(BuiltinKind::IoReadLine),
+            "__levy_str_parse_f64" => Some(BuiltinKind::StrParseF64),
+            "__levy_thread_hardware_threads" => Some(BuiltinKind::ThreadHardwareThreads),
+            "__levy_thread_sleep_ms" => Some(BuiltinKind::ThreadSleepMs),
             _ => None,
         }
     }

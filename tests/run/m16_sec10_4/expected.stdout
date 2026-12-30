@@ -1,0 +1,7 @@
+eval_sum leaving
+eval_top finished cleanup
+ok: 20
+eval_sum leaving
+eval_top finished cleanup
+err: division by zero
+succeeded: 1

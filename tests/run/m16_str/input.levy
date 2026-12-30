@@ -1,0 +1,83 @@
+import std::io;
+import std::str;
+
+fn show_i64(r: i64 ! str::ParseErr) {
+    match r {
+        Ok(v) => io::println(str("ok=", v)),
+        Err(str::ParseErr.Empty) => io::println("err=Empty"),
+        Err(str::ParseErr.InvalidDigit) => io::println("err=InvalidDigit"),
+        Err(str::ParseErr.Overflow) => io::println("err=Overflow"),
+    }
+}
+
+fn show_f64(r: f64 ! str::ParseErr) {
+    match r {
+        Ok(v) => io::println(str("ok=", v)),
+        Err(str::ParseErr.Empty) => io::println("err=Empty"),
+        Err(str::ParseErr.InvalidDigit) => io::println("err=InvalidDigit"),
+        Err(str::ParseErr.Overflow) => io::println("err=Overflow"),
+    }
+}
+
+fn main() {
+    let raw: [:]const u8 = "  Hello, Levy! \t\r\n";
+    let t = str::trim(raw);
+    io::println(str("len=", str::len(t)));
+    io::println(str("eq=", str::eq(t, "Hello, Levy!"), ",", str::eq(t, "hello")));
+    io::println(str("sw=", str::starts_with(t, "Hell"), ",", str::starts_with(t, "Levy!")));
+    io::println(str("ew=", str::ends_with(t, "Levy!"), ",", str::ends_with(t, "Hello")));
+    match str::find(t, "Levy") {
+        Some(i) => io::println(str("find=", i)),
+        null => io::println("find=null"),
+    }
+    match str::find(t, "zzz") {
+        Some(i) => io::println(str("find_missing=", i)),
+        null => io::println("find_missing=null"),
+    }
+    match str::find(t, "") {
+        Some(i) => io::println(str("find_empty=", i)),
+        null => io::println("find_empty=null"),
+    }
+    io::println(str("contains=", str::contains(t, ", "), ",", str::contains(t, "xyz")));
+
+    let parts = str::split("a,b,,c,", ',');
+    io::println(str("split_len=", parts.len));
+    for p in parts {
+        io::println(str("[", p, "]"));
+    }
+    let words = str::words("  one\ttwo\nthree  ");
+    io::println(str("words_len=", words.len));
+    for w in words {
+        io::println(str("<", w, ">"));
+    }
+
+    io::println(str("utf8=",
+        str::is_valid_utf8(""),
+        ",", str::is_valid_utf8("hello"),
+        ",", str::is_valid_utf8("h\xC3\xA9llo"),
+        ",", str::is_valid_utf8("\xF0\x9F\x98\x80")));
+    io::println(str("bad_utf8=",
+        str::is_valid_utf8("\xC0\xAF"),
+        ",", str::is_valid_utf8("\xED\xA0\x80"),
+        ",", str::is_valid_utf8("\xF4\x90\x80\x80"),
+        ",", str::is_valid_utf8("\xE2\x82")));
+
+    show_i64(str::parse_i64("42"));
+    show_i64(str::parse_i64("+7"));
+    show_i64(str::parse_i64("-42"));
+    show_i64(str::parse_i64("9223372036854775807"));
+    show_i64(str::parse_i64("-9223372036854775808"));
+    show_i64(str::parse_i64("9223372036854775808"));
+    show_i64(str::parse_i64("-9223372036854775809"));
+    show_i64(str::parse_i64(""));
+    show_i64(str::parse_i64("-"));
+    show_i64(str::parse_i64("12x"));
+
+    show_f64(str::parse_f64("3.5"));
+    show_f64(str::parse_f64("-0.25"));
+    show_f64(str::parse_f64("1.5e2"));
+    show_f64(str::parse_f64(""));
+    show_f64(str::parse_f64("1x"));
+    show_f64(str::parse_f64("1e"));
+    show_f64(str::parse_f64("1e9999"));
+}

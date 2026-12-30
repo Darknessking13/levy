@@ -1,0 +1,34 @@
+import std::io;
+
+fn main() {
+    let path = "/tmp/opencode/levy-m16-io-basic.txt";
+    match io::write_file(path, "alpha\nbeta") {
+        Ok(()) => io::println("write=ok"),
+        Err(_) => io::println("write=err"),
+    }
+    match io::append_file(path, "!\n") {
+        Ok(()) => io::println("append=ok"),
+        Err(_) => io::println("append=err"),
+    }
+    match io::read_file(path) {
+        Ok(data) => {
+            io::println("read:");
+            io::print(data);
+            io::println("|done");
+        },
+        Err(_) => io::println("read=err"),
+    }
+    match io::read_file("/tmp/opencode/levy-m16-no-such-file.txt") {
+        Ok(_) => io::println("missing=unexpected"),
+        Err(io::IoErr.NotFound) => io::println("missing=NotFound"),
+        Err(_) => io::println("missing=other"),
+    }
+    match io::write_file("/tmp/opencode/levy-m16-no-dir/file.txt", "x") {
+        Ok(_) => io::println("baddir=unexpected"),
+        Err(io::IoErr.NotFound) => io::println("baddir=NotFound"),
+        Err(io::IoErr.PermissionDenied) => io::println("baddir=PermissionDenied"),
+        Err(_) => io::println("baddir=other"),
+    }
+    io::print("raw");
+    io::println("|end");
+}

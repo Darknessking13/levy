@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after M10 generics, const generics, and compile-time non-escaping closures (M11–M18 pending).
+Last updated: after M16 standard library in Levy (M11–M15 and M17–M18 pending).
 
 ## Baseline (committed M0–M5)
 
@@ -56,7 +56,7 @@ Remaining from author decisions:
 | M13 | Not started | Pool/handles type-checked but not lowered; no runtime pool layout. |
 | M14 | Not started | Thread/queue runtime safe stubs; no per-thread programs or split senders/receivers. |
 | M15 | Not started | FFI declarations parse but no ABI codegen/header output. |
-| M16 | Not started | `std::str/arr/thread` are declaration stubs; `io` print family and `str` builtins used. |
+| M16 | Done | Real Levy `std::str`, `std::arr`, `std::io`, and `std::thread` implementations loaded by the module loader; dynamic variadic `str`/`format` builders; hidden minimal runtime primitives for IO/parse/thread; §10.1/10.2/10.4/10.5 examples and stdlib fixtures. Tests: `run_m16_str_fixture`, `run_m16_arr_fixture`, `run_m16_io_fixture`, `run_m16_io_streams_fixture`, `run_m16_format_variadic_fixture`, `run_m16_stdlib_unit_fixture`, `run_m16_spec_section10_examples`, `m16_sanitized_with_multiple_c_compilers`. |
 | M17 | Not started | Only listed E0205/E0302/E0401/E0809 exact texts verified; multi-label rendering simplified. |
 | M18 | Not started | No bootstrap plan/gap list/self-host subset beyond docs. |
 
@@ -386,3 +386,85 @@ M10 test result: 80 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
 lexer 7, parser 6, parser-spec 2, levyc 51). Grammar checker: 31 spec blocks,
 25 parsed, 6 known-informative, 0 unexpected failures. M10 run fixtures compile
 and run under both gcc and clang with strict C11 + ASan/UBSan.
+
+
+## M16 standard library in Levy (landed)
+
+- `Loader::ensure_std` now resolves `std::{io,str,arr,thread}` to real
+  `std/<name>.levy` files (via `LEVY_STD_DIR`, the compiler source tree, paths
+  relative to the executable, cwd, and root ancestors) and checks them like
+  ordinary modules instead of injecting builtin stubs. `std/io.levy`,
+  `std/str.levy`, `std/arr.levy`, and `std/thread.levy` now contain real Levi
+  implementations.
+- `std::str` implements the §8.2 surface: `len`, `eq`, `trim`, `starts_with`,
+  `ends_with`, `find`, `contains`, `split`, `words`, `is_valid_utf8`,
+  `parse_i64` (overflow-safe pure Levy arithmetic, including `i64::MIN`),
+  `parse_f64` (strict decimal parser backed by a minimal runtime primitive),
+  and `ParseErr { Empty, InvalidDigit, Overflow }`.
+- `std::arr` implements the §8.3 generic helpers with M10 generics and
+  closures: `swap`, `find`, `filter`, `map`, `fold`, and in-place iterative
+  heapsort `sort`. Generic unification now also infers through array/slice
+  coercions (including `&[+]T` -> `[:]T`) so spec examples can pass arrays
+  directly to generic helpers.
+- `std::io` implements the §8.4 surface over minimal hidden runtime
+  primitives: `IoErr { NotFound, PermissionDenied, IoFailure, InvalidUtf8 }`,
+  ordinary Levy wrappers for `print`/`println`/`eprintln`, and
+  `read_file`/`write_file`/`append_file`/`read_line` mapping status codes to
+  `Ok`/`Err(IoErr.*)`. `std::thread` exposes `hardware_threads` and
+  `sleep_ms` through minimal runtime primitives; spawn/queue operations
+  remain gated on M14.
+- `str(args...)` now returns a growable `[+]u8` builder and `format(out,
+  args...)` appends directly into an existing `&[+]u8` destination. The
+  formatter uses a dynamic builder (`levy_builder` + `levy_dyn_append_bytes`)
+  with growable `[+]u8` headers, so output is no longer limited to the old
+  fixed 1024-byte buffer; fixed-buffer use remains for unwrap-failure
+  diagnostics. `str`/`format` render primitives, strings, chars, structs,
+  enums, tuples, arrays, and nested values, and dynamic `[+]u8` buffers render
+  as raw bytes while fixed/bounded arrays retain their existing `[...]` debug
+  list formatting.
+- Tests added: `tests/run/m16_str`, `tests/run/m16_arr`, `tests/run/m16_io`,
+  `tests/run/m16_io_streams`, `tests/run/m16_format` (including >1024-byte
+  dynamic output and mixed variadic args), `tests/run/m16_stdlib` (Levy
+  stdlib unit-style checks and thread sleep/CPU probes), and
+  `tests/run/m16_sec10_{1,2,4,5}` copying the feasible §10 examples. Snapshot
+  harness tests in `crates/levyc/tests/snapshots.rs` include
+  `run_m16_str_fixture`, `run_m16_arr_fixture`, `run_m16_io_fixture`,
+  `run_m16_io_streams_fixture`, `run_m16_format_variadic_fixture`,
+  `run_m16_stdlib_unit_fixture`, `run_m16_spec_section10_examples`, and
+  `m16_sanitized_with_multiple_c_compilers` (gcc + clang strict C11 with
+  ASan/UBSan on string, array, format, stdlib, and §10.4 fixtures).
+- `tests/codegen/hello/expected.ir` was retargeted in a separate documented
+  commit to reflect real `std::io` module lowering; the `codegen_ir_snapshot`
+  test still runs the built binary and asserts `hello, Levy!`.
+- Known M16 limits/blockers: `std::thread` owned worker `spawn`/`Thread` and
+  `Queue[T]` await M14; `std::io` uses stdio/errno without a distinct EOF
+  error (EOF `read_line` yields an empty successful buffer); `str`/`format`
+  `pure` attributes await M11 contracts; `std::str`/`arr` query functions are
+  ordinary functions in v1.
+
+### M16 commands run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test -q --workspace
+./target/debug/levyc run tests/run/m16_str/input.levy
+./target/debug/levyc run tests/run/m16_arr/input.levy
+./target/debug/levyc run tests/run/m16_io/input.levy
+printf 'first line\n second \n\n' | ./target/debug/levyc run tests/run/m16_io_streams/input.levy
+./target/debug/levyc run tests/run/m16_format/input.levy
+./target/debug/levyc run tests/run/m16_stdlib/input.levy
+./target/debug/levyc run tests/run/m16_sec10_1/input.levy
+./target/debug/levyc run tests/run/m16_sec10_2/input.levy
+./target/debug/levyc run tests/run/m16_sec10_4/input.levy
+./target/debug/levyc run tests/run/m16_sec10_5/input.levy
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_clang.o
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_clang.o
+python3 tools/check_grammar.py
+```
+
+M16 test result: 88 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
+lexer 7, parser 6, parser-spec 2, levyc 59). Grammar checker: 31 spec blocks,
+25 parsed, 6 known-informative, 0 unexpected failures. M16 fixtures compile and
+run under both gcc and clang with strict C11 + ASan/UBSan.

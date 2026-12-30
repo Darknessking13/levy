@@ -1,0 +1,51 @@
+import std::io;
+import std::str;
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+enum Color {
+    Red,
+    Green(u8),
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+fn main() {
+    let i64v: i64 = -9223372036854775807 - 1;
+    let u64v: u64 = 18446744073709551615;
+    let i32v: i32 = -123;
+    let u8v: u8 = 250;
+    let f32v: f32 = 1.5;
+    let f64v: f64 = 2.25;
+    let flag = true;
+    let text: [:]const u8 = "hello";
+    let pt = Point { x: 3, y: -4 };
+    let rgb = Color.Rgb { r: 1, g: 2, b: 3 };
+    let nums: [i32; 3] = [7, 8, 9];
+    let tup = (true, 42, "t");
+
+    io::println(str("basic=", i64v, ",", u64v, ",", i32v, ",", u8v, ",", flag, ",", 'Z', ",", f32v, ",", f64v));
+    io::println(str("text=", text, ",", pt, ",", rgb, ",", Color.Green(9), ",", Color.Red, ",", nums, ",", tup));
+    io::println(str(str("nested-", "str")));
+
+    var out: [+]u8 = [];
+    format(&out, "built:", 12, ":", true, ":", 'Q');
+    format(&out, " | ", pt, " | ", nums);
+    io::println(out);
+    io::println(str("out_len=", out.len));
+
+    var long: [+]u8 = [];
+    for i in 0..210 {
+        format(&long, "0123456789");
+    }
+    io::println(str("long_len=", long.len));
+    io::println(str("head=", long[0..5], ",tail=", long[2095..2100]));
+
+    var pieces: [+]u8 = [];
+    for i in 0..40 {
+        format(&pieces, "abc", i, ";");
+    }
+    io::println(str("pieces_len=", pieces.len, ",prefix=", pieces[0..12]));
+}

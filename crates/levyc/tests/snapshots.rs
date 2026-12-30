@@ -872,3 +872,183 @@ fn m9_sanitized_with_multiple_c_compilers() {
         );
     }
 }
+
+#[test]
+fn run_m16_str_fixture() {
+    let rel = "tests/run/m16_str";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_m16_arr_fixture() {
+    let rel = "tests/run/m16_arr";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_m16_io_fixture() {
+    let rel = "tests/run/m16_io";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_m16_io_streams_fixture() {
+    use std::io::Write as _;
+    let rel = "tests/run/m16_io_streams";
+    let mut child = levyc()
+        .arg("run")
+        .arg(format!("{}/input.levy", rel))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"first line\n second \n\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected_out = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected_out);
+    let expected_err = std::fs::read_to_string(fixture(rel).join("expected.stderr")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected_err);
+}
+
+#[test]
+fn run_m16_format_variadic_fixture() {
+    let rel = "tests/run/m16_format";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_m16_stdlib_unit_fixture() {
+    let rel = "tests/run/m16_stdlib";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_m16_spec_section10_examples() {
+    for rel in [
+        "tests/run/m16_sec10_1",
+        "tests/run/m16_sec10_2",
+        "tests/run/m16_sec10_4",
+        "tests/run/m16_sec10_5",
+    ] {
+        let out = run_fixture(rel);
+        assert!(
+            out.status.success(),
+            "{} stderr: {}",
+            rel,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    }
+}
+
+#[test]
+fn m16_sanitized_with_multiple_c_compilers() {
+    let rt = root().join("runtime");
+    for rel in [
+        "tests/run/m16_str",
+        "tests/run/m16_arr",
+        "tests/run/m16_format",
+        "tests/run/m16_stdlib",
+        "tests/run/m16_sec10_4",
+    ] {
+        let tag = rel.rsplit('/').next().unwrap();
+        let out = levyc()
+            .arg("check")
+            .arg(format!("{}/input.levy", rel))
+            .arg("--emit-c")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}: {}", rel, String::from_utf8_lossy(&out.stderr));
+        let c_path = format!("/tmp/opencode/levy-test-{}-{}.c", tag, std::process::id());
+        std::fs::write(&c_path, &out.stdout).unwrap();
+        let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+        let mut ran = 0usize;
+        let mut last_err = String::new();
+        for cc in ["gcc", "clang"] {
+            if Command::new(cc).arg("--version").output().is_err() {
+                continue;
+            }
+            let exe = format!("/tmp/opencode/levy-test-{}-{}-{}", tag, std::process::id(), cc);
+            let comp = Command::new(cc)
+                .args([
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=all",
+                    "-I",
+                ])
+                .arg(&rt)
+                .arg(&c_path)
+                .arg(rt.join("levy_rt.c"))
+                .arg(rt.join("levy_contract.c"))
+                .args(["-lm", "-o", &exe])
+                .output()
+                .unwrap();
+            if !comp.status.success() {
+                last_err = format!(
+                    "{} rejected generated C for {}:\n{}",
+                    cc,
+                    rel,
+                    String::from_utf8_lossy(&comp.stderr)
+                );
+                continue;
+            }
+            let run = Command::new(&exe).output().unwrap();
+            if !run.status.success() {
+                last_err = format!(
+                    "{} sanitized run failed for {}:\n{}",
+                    cc,
+                    rel,
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                let _ = std::fs::remove_file(&exe);
+                continue;
+            }
+            if String::from_utf8_lossy(&run.stdout) != expected {
+                last_err = format!(
+                    "{} sanitized output mismatch for {}:\n{}",
+                    cc,
+                    rel,
+                    String::from_utf8_lossy(&run.stdout)
+                );
+                let _ = std::fs::remove_file(&exe);
+                continue;
+            }
+            let _ = std::fs::remove_file(&exe);
+            ran += 1;
+        }
+        let _ = std::fs::remove_file(&c_path);
+        assert!(last_err.is_empty(), "{}", last_err);
+        assert!(
+            ran >= 2,
+            "expected gcc and clang sanitizer builds for {}, only {} compiler(s) available",
+            rel,
+            ran
+        );
+    }
+}

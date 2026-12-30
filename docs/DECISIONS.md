@@ -332,3 +332,48 @@ defaults where they conflict.
   passing closures or function items outside callable generic arguments reports
   E0601 with the spec-style explanation. Diagnostics produced while re-checking
   cloned specialized/closure bodies are deduplicated by code/message/span/data.
+
+
+## M16 standard library implementation notes (landed)
+
+- Standard modules are resolved to shipped Levy sources rather than builtin
+  stubs. `Loader::ensure_std` searches `LEVY_STD_DIR`, the compiler source tree
+  (`CARGO_MANIFEST_DIR/../../std`), executable-relative locations, cwd, and
+  root ancestors for `std/<name>.levy`, then loads it as module path `["std",
+  name]`. `std::{io,str,arr,thread}` therefore type-check, analyze, lower, and
+  compile like user modules.
+- Minimal compiler-recognized hidden builtins (`__levy_io_print`,
+  `__levy_io_println`, `__levy_io_eprintln`, `__levy_io_read_file`,
+  `__levy_io_write_file`, `__levy_io_append_file`, `__levy_io_read_line`,
+  `__levy_str_parse_f64`, `__levy_thread_hardware_threads`,
+  `__levy_thread_sleep_ms`) back the real Levy std wrappers where no M0–M10
+  language primitive exists. Public `format(out: &[+]u8, args...) -> ()` is
+  compiler-recognized alongside variadic `str`. Hidden status codes are
+  translated to `Ok`/`Err(IoErr.*)` and `Ok`/`Err(ParseErr.*)` in
+  `std/io.levy` and `std/str.levy`; `std::thread` uses CPU-count and
+  `nanosleep` primitives only.
+- `str` now has semantic return type `[+]u8` (grow-only byte buffer) and
+  `format` appends into an existing `&[+]u8`. Codegen uses a shared
+  `levy_builder` that targets either a growable dynamic header or a fixed
+  character buffer; its append helpers route dynamic output through
+  `levy_dyn_append_bytes` in one reserve per append, removing the old
+  1024-byte truncation for `str`/`format` while retaining fixed-buffer
+  formatting for unwrap-failure diagnostics. `IR Builtin` carries the
+  destination stack id for `str` without changing IR dump text.
+- Byte-array formatting decision: growable `[+]u8` values (string builders and
+  `std::io` read results) render as raw bytes in `str`/`format`, matching
+  string semantics; fixed `[u8; N]` and bounded arrays retain the existing
+  `[65, 66, 67]` debug-list output verified by the existing arrays fixture.
+  Existing suite behavior is preserved.
+- Generic call unification now understands array/array-seq-to-slice coercion
+  and `&array`-to-slice coercion (and `unify_generic_param` mirrors
+  `can_coerce`), allowing §10.4 `arr::fold(cases, ...)` and `arr::sort(&dyn,
+  ...)` to infer `T` consistently.
+- The exact IR snapshot `tests/codegen/hello/expected.ir` is retargeted in a
+  separate documented commit because real `std::io` lowering replaces the old
+  builtin stub shape; the test still emits IR, builds the hello binary, runs
+  it, and asserts `hello, Levy!` without weakening.
+- Known limits: M14 thread spawning/queues and M15 FFI remain unavailable, so
+  `std::thread` provides only `hardware_threads`/`sleep_ms`; `std::io`
+  `read_line` treats clean EOF as an empty successful line because `IoErr` has
+  no EOF variant; `pure` annotations on query helpers await M11.

@@ -407,6 +407,85 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
     return levy_buf_append_slice(dst, cap, pos, s);
 }
 
+typedef struct {
+    levy_ctx *ctx;
+    unsigned char *hdr;
+    char *dst;
+    size_t cap;
+    int pos;
+} levy_builder;
+
+static inline void levy_b_append_bytes(levy_builder *b, const void *data, size_t n) {
+    if (n == 0 || data == NULL) return;
+    if (b->hdr != NULL) {
+        levy_dyn_append_bytes(b->ctx, b->hdr, data, (int64_t)n, __FILE__, __LINE__);
+    } else if (b->dst != NULL) {
+        levy_slice s;
+        s.data = (void *)data;
+        s.len = (int64_t)n;
+        b->pos = levy_buf_append_slice(b->dst, b->cap, b->pos, s);
+    }
+}
+
+static inline void levy_b_append_slice(levy_builder *b, levy_slice s) {
+    if (s.len <= 0 || s.data == NULL) return;
+    levy_b_append_bytes(b, s.data, (size_t)s.len);
+}
+
+static inline void levy_b_append_lit(levy_builder *b, const char *s) {
+    if (s == NULL) return;
+    levy_b_append_bytes(b, s, strlen(s));
+}
+
+static inline void levy_b_append_i64(levy_builder *b, int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof tmp, "%" PRId64, v);
+    if (n > 0 && (size_t)n < sizeof tmp) levy_b_append_bytes(b, tmp, (size_t)n);
+}
+
+static inline void levy_b_append_u64(levy_builder *b, uint64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof tmp, "%" PRIu64, v);
+    if (n > 0 && (size_t)n < sizeof tmp) levy_b_append_bytes(b, tmp, (size_t)n);
+}
+
+static inline void levy_b_append_f64(levy_builder *b, double v) {
+    char tmp[64];
+    int n = snprintf(tmp, sizeof tmp, "%.17g", v);
+    if (n > 0 && (size_t)n < sizeof tmp) levy_b_append_bytes(b, tmp, (size_t)n);
+}
+
+static inline void levy_b_append_f32(levy_builder *b, float v) {
+    char tmp[48];
+    int n = snprintf(tmp, sizeof tmp, "%.9g", (double)v);
+    if (n > 0 && (size_t)n < sizeof tmp) levy_b_append_bytes(b, tmp, (size_t)n);
+}
+
+static inline void levy_b_append_char(levy_builder *b, uint32_t c) {
+    unsigned char tmp[4];
+    size_t n = 0;
+    if (c <= 0x7Fu) {
+        tmp[0] = (unsigned char)c; n = 1;
+    } else if (c <= 0x7FFu) {
+        tmp[0] = (unsigned char)(0xC0u | (c >> 6));
+        tmp[1] = (unsigned char)(0x80u | (c & 0x3Fu)); n = 2;
+    } else if (c <= 0xFFFFu) {
+        tmp[0] = (unsigned char)(0xE0u | (c >> 12));
+        tmp[1] = (unsigned char)(0x80u | ((c >> 6) & 0x3Fu));
+        tmp[2] = (unsigned char)(0x80u | (c & 0x3Fu)); n = 3;
+    } else {
+        tmp[0] = (unsigned char)(0xF0u | (c >> 18));
+        tmp[1] = (unsigned char)(0x80u | ((c >> 12) & 0x3Fu));
+        tmp[2] = (unsigned char)(0x80u | ((c >> 6) & 0x3Fu));
+        tmp[3] = (unsigned char)(0x80u | (c & 0x3Fu)); n = 4;
+    }
+    levy_b_append_bytes(b, tmp, n);
+}
+
+static inline void levy_b_append_bool(levy_builder *b, bool v) {
+    levy_b_append_lit(b, v ? "true" : "false");
+}
+
 "#,
         );
         s
@@ -2097,9 +2176,6 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
 
     fn fmt_value_stmts(
         &self,
-        dst: &str,
-        cap: &str,
-        pos: &str,
         ty: IrType,
         base: &str,
         off: u64,
@@ -2110,43 +2186,43 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         match ty {
             IrType::Unit | IrType::Never => {
                 out.push_str(&format!(
-                    "{indent}{pos} = levy_buf_append_lit({dst}, {cap}, {pos}, \"()\");\n"
+                    "{indent}levy_b_append_lit(b, \"()\");\n"
                 ));
             }
             IrType::Bool => {
                 out.push_str(&format!(
-                    "{indent}{pos} = levy_buf_append_bool({dst}, {cap}, {pos}, levy_read_bool({ptr}));\n"
+                    "{indent}levy_b_append_bool(b, levy_read_bool({ptr}));\n"
                 ));
             }
             IrType::F32 => {
                 out.push_str(&format!(
-                    "{indent}{pos} = levy_buf_append_f32({dst}, {cap}, {pos}, levy_read_f32({ptr}));\n"
+                    "{indent}levy_b_append_f32(b, levy_read_f32({ptr}));\n"
                 ));
             }
             IrType::F64 => {
                 out.push_str(&format!(
-                    "{indent}{pos} = levy_buf_append_f64({dst}, {cap}, {pos}, levy_read_f64({ptr}));\n"
+                    "{indent}levy_b_append_f64(b, levy_read_f64({ptr}));\n"
                 ));
             }
             IrType::SliceU8 => {
                 out.push_str(&format!(
-                    "{indent}{pos} = levy_buf_append_slice({dst}, {cap}, {pos}, levy_read_slice({ptr}));\n"
+                    "{indent}levy_b_append_slice(b, levy_read_slice({ptr}));\n"
                 ));
             }
             IrType::CPtr => {
                 out.push_str(&format!(
-                    "{indent}{pos} = levy_buf_append_lit({dst}, {cap}, {pos}, \"<ptr>\");\n"
+                    "{indent}levy_b_append_lit(b, \"<ptr>\");\n"
                 ));
             }
             t if t.is_signed() || t.is_unsigned() => {
                 let suf = type_suffix(t);
                 if t.is_signed() {
                     out.push_str(&format!(
-                        "{indent}{pos} = levy_buf_append_i64({dst}, {cap}, {pos}, (int64_t)levy_read_{suf}({ptr}));\n"
+                        "{indent}levy_b_append_i64(b, (int64_t)levy_read_{suf}({ptr}));\n"
                     ));
                 } else {
                     out.push_str(&format!(
-                        "{indent}{pos} = levy_buf_append_u64({dst}, {cap}, {pos}, (uint64_t)levy_read_{suf}({ptr}));\n"
+                        "{indent}levy_b_append_u64(b, (uint64_t)levy_read_{suf}({ptr}));\n"
                     ));
                 }
             }
@@ -2154,7 +2230,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 let cname = self.c_type(ty);
                 let tmp = format!("levy_fv_{}_{}", j, off);
                 out.push_str(&format!(
-                    "{indent}{cname} {tmp};\n{indent}memcpy(&{tmp}, {ptr}, sizeof {tmp});\n{indent}{pos} = levy_fmt_agg_{j}({dst}, {cap}, {pos}, &{tmp});\n"
+                    "{indent}{cname} {tmp};\n{indent}memcpy(&{tmp}, {ptr}, sizeof {tmp});\n{indent}levy_fmt_agg_{j}(b, &{tmp});\n"
                 ));
             }
             _ => {}
@@ -2377,55 +2453,55 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         // Formatting helper prototypes and definitions.
         for (i, agg) in self.prog.aggregates.iter().enumerate() {
             s.push_str(&format!(
-                "static inline int levy_fmt_agg_{}(char *dst, size_t cap, int pos, const {} *v);\n",
+                "static inline void levy_fmt_agg_{}(levy_builder *b, const {} *v);\n",
                 i, agg.c_name
             ));
         }
         for (i, agg) in self.prog.aggregates.iter().enumerate() {
             s.push_str(&format!(
-                "static inline int levy_fmt_agg_{}(char *dst, size_t cap, int pos, const {} *v) {{\n    (void)v;\n",
+                "static inline void levy_fmt_agg_{}(levy_builder *b, const {} *v) {{\n    (void)v; (void)b;\n",
                 i, agg.c_name
             ));
             match &agg.kind {
                 IrAggKind::Struct { name, fields, .. } => {
                     if fields.is_empty() {
                         s.push_str(&format!(
-                            "    pos = levy_buf_append_lit(dst, cap, pos, \"{}\");\n",
+                            "    levy_b_append_lit(b, \"{}\");\n",
                             escape_c_string(name)
                         ));
                     } else {
                         s.push_str(&format!(
-                            "    pos = levy_buf_append_lit(dst, cap, pos, \"{} \");\n",
+                            "    levy_b_append_lit(b, \"{} \");\n",
                             escape_c_string(name)
                         ));
-                        s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"{ \");\n");
+                        s.push_str("    levy_b_append_lit(b, \"{ \");\n");
                         for (fi, f) in fields.iter().enumerate() {
                             if fi > 0 {
-                                s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \", \");\n");
+                                s.push_str("    levy_b_append_lit(b, \", \");\n");
                             }
                             s.push_str(&format!(
-                                "    pos = levy_buf_append_lit(dst, cap, pos, \"{}: \");\n",
+                                "    levy_b_append_lit(b, \"{}: \");\n",
                                 escape_c_string(&f.name)
                             ));
-                            self.fmt_value_stmts("dst", "cap", "pos", f.ty, "v", f.offset, &mut s, "    ");
+                            self.fmt_value_stmts(f.ty, "v", f.offset, &mut s, "    ");
                         }
-                        s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \" }\");\n");
+                        s.push_str("    levy_b_append_lit(b, \" }\");\n");
                     }
-                    s.push_str("    return pos;\n}\n");
+                    s.push_str("    return;\n}\n");
                 }
                 IrAggKind::Tuple { fields } => {
-                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"(\");\n");
+                    s.push_str("    levy_b_append_lit(b, \"(\");\n");
                     for (fi, f) in fields.iter().enumerate() {
                         if fi > 0 {
-                            s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \", \");\n");
+                            s.push_str("    levy_b_append_lit(b, \", \");\n");
                         }
-                        self.fmt_value_stmts("dst", "cap", "pos", f.ty, "v", f.offset, &mut s, "    ");
+                        self.fmt_value_stmts(f.ty, "v", f.offset, &mut s, "    ");
                     }
                     if fields.len() == 1 {
-                        s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \",\");\n");
+                        s.push_str("    levy_b_append_lit(b, \",\");\n");
                     }
-                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \")\");\n");
-                    s.push_str("    return pos;\n}\n");
+                    s.push_str("    levy_b_append_lit(b, \")\");\n");
+                    s.push_str("    return;\n}\n");
                 }
                 IrAggKind::Enum { tag_size, variants, .. } => {
                     let read = if *tag_size == 1 { "levy_read_u8" } else { "levy_read_u16" };
@@ -2438,7 +2514,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                         match &v.fields {
                             fields if fields.is_empty() => {
                                 s.push_str(&format!(
-                                    "            pos = levy_buf_append_lit(dst, cap, pos, \"{}\");\n",
+                                    "            levy_b_append_lit(b, \"{}\");\n",
                                     escape_c_string(&v.name)
                                 ));
                             }
@@ -2447,41 +2523,45 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                                 let tuple_like = fields.iter().enumerate().all(|(k, f)| f.name == k.to_string());
                                 if tuple_like {
                                     s.push_str(&format!(
-                                        "            pos = levy_buf_append_lit(dst, cap, pos, \"{}(\");\n",
+                                        "            levy_b_append_lit(b, \"{}(\");\n",
                                         escape_c_string(&v.name)
                                     ));
                                     for (fi, f) in fields.iter().enumerate() {
                                         if fi > 0 {
-                                            s.push_str("            pos = levy_buf_append_lit(dst, cap, pos, \", \");\n");
+                                            s.push_str("            levy_b_append_lit(b, \", \");\n");
                                         }
-                                        self.fmt_value_stmts("dst", "cap", "pos", f.ty, "v", f.offset, &mut s, "            ");
+                                        self.fmt_value_stmts(f.ty, "v", f.offset, &mut s, "            ");
                                     }
-                                    s.push_str("            pos = levy_buf_append_lit(dst, cap, pos, \")\");\n");
+                                    s.push_str("            levy_b_append_lit(b, \")\");\n");
                                 } else {
                                     s.push_str(&format!(
-                                        "            pos = levy_buf_append_lit(dst, cap, pos, \"{} {{ \");\n",
+                                        "            levy_b_append_lit(b, \"{} {{ \");\n",
                                         escape_c_string(&v.name)
                                     ));
                                     for (fi, f) in fields.iter().enumerate() {
                                         if fi > 0 {
-                                            s.push_str("            pos = levy_buf_append_lit(dst, cap, pos, \", \");\n");
+                                            s.push_str("            levy_b_append_lit(b, \", \");\n");
                                         }
                                         s.push_str(&format!(
-                                            "            pos = levy_buf_append_lit(dst, cap, pos, \"{}: \");\n",
+                                            "            levy_b_append_lit(b, \"{}: \");\n",
                                             escape_c_string(&f.name)
                                         ));
-                                        self.fmt_value_stmts("dst", "cap", "pos", f.ty, "v", f.offset, &mut s, "            ");
+                                        self.fmt_value_stmts(f.ty, "v", f.offset, &mut s, "            ");
                                     }
-                                    s.push_str("            pos = levy_buf_append_lit(dst, cap, pos, \" }\");\n");
+                                    s.push_str("            levy_b_append_lit(b, \" }\");\n");
                                 }
                             }
                         }
-                        s.push_str("            return pos;\n        }\n");
+                        s.push_str("            return;\n        }\n");
                     }
-                    s.push_str("        default: return levy_buf_append_lit(dst, cap, pos, \"<invalid>\");\n    }\n}\n");
+                    s.push_str("        default: levy_b_append_lit(b, \"<invalid>\");\n    }\n}\n");
                 }
                 IrAggKind::Array { elem, elem_size, len } => {
-                    self.emit_fmt_array_like(&mut s, elem, *elem_size, &format!("(size_t){}u", len), "(const unsigned char *)v", 0);
+                    if *len == 0 {
+                        s.push_str("    levy_b_append_lit(b, \"[]\");\n    return;\n}\n");
+                    } else {
+                        self.emit_fmt_array_like(&mut s, elem, *elem_size, &format!("(size_t){}u", len), "(const unsigned char *)v", 0);
+                    }
                 }
                 IrAggKind::Bounded { elem, elem_size, len_size, .. } => {
                     s.push_str(&format!("    uint64_t levy_len = {};\n", self.read_len_expr(*len_size, "(const unsigned char *)v")));
@@ -2490,46 +2570,50 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 IrAggKind::DynArray { elem, elem_size, .. } => {
                     s.push_str("    int64_t levy_len = levy_read_i64((const unsigned char *)v + 8);\n");
                     s.push_str("    const unsigned char *levy_data = (const unsigned char *)levy_read_cptr((const unsigned char *)v + 0);\n");
-                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"[\");\n");
-                    if matches!(elem, IrType::Unit | IrType::Never) {
-                        s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) pos = levy_buf_append_lit(dst, cap, pos, \", \");\n        pos = levy_buf_append_lit(dst, cap, pos, \"()\");\n    }\n");
+                    if *elem == IrType::U8 {
+                        s.push_str("    if (levy_len > 0 && levy_data != NULL) levy_b_append_bytes(b, levy_data, (size_t)levy_len);\n    return;\n}\n");
                     } else {
-                        let cty = self.c_type(*elem);
-                        s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) pos = levy_buf_append_lit(dst, cap, pos, \", \");\n");
-                        s.push_str(&format!("        {cty} levy_el;\n        memcpy(&levy_el, levy_data + (size_t)levy_i * (size_t){}u, sizeof levy_el);\n", elem_size));
-                        self.fmt_value_stmts("dst", "cap", "pos", *elem, "&levy_el", 0, &mut s, "        ");
-                        s.push_str("    }\n");
+                        s.push_str("    levy_b_append_lit(b, \"[\");\n");
+                        if matches!(elem, IrType::Unit | IrType::Never) {
+                            s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) levy_b_append_lit(b, \", \");\n        levy_b_append_lit(b, \"()\");\n    }\n");
+                        } else {
+                            let cty = self.c_type(*elem);
+                            s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) levy_b_append_lit(b, \", \");\n");
+                            s.push_str(&format!("        {cty} levy_el;\n        memcpy(&levy_el, levy_data + (size_t)levy_i * (size_t){}u, sizeof levy_el);\n", elem_size));
+                            self.fmt_value_stmts(*elem, "&levy_el", 0, &mut s, "        ");
+                            s.push_str("    }\n");
+                        }
+                        s.push_str("    levy_b_append_lit(b, \"]\");\n    return;\n}\n");
                     }
-                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"]\");\n    return pos;\n}\n");
                 }
                 IrAggKind::Slice { elem, elem_size, .. } => {
                     s.push_str("    int64_t levy_len = levy_read_i64((const unsigned char *)v + 8);\n");
                     s.push_str("    const unsigned char *levy_data = (const unsigned char *)levy_read_cptr((const unsigned char *)v + 0);\n");
                     let _ = elem_size;
-                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"[\");\n");
+                    s.push_str("    levy_b_append_lit(b, \"[\");\n");
                     if matches!(elem, IrType::Unit | IrType::Never) {
-                        s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) pos = levy_buf_append_lit(dst, cap, pos, \", \");\n        pos = levy_buf_append_lit(dst, cap, pos, \"()\");\n    }\n");
+                        s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) levy_b_append_lit(b, \", \");\n        levy_b_append_lit(b, \"()\");\n    }\n");
                     } else {
                         let cty = self.c_type(*elem);
-                        s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) pos = levy_buf_append_lit(dst, cap, pos, \", \");\n");
+                        s.push_str("    for (int64_t levy_i = 0; levy_i < levy_len; levy_i++) {\n        if (levy_i > 0) levy_b_append_lit(b, \", \");\n");
                         s.push_str(&format!("        {cty} levy_el;\n        memcpy(&levy_el, levy_data + (size_t)levy_i * (size_t){}u, sizeof levy_el);\n", elem_size));
-                        self.fmt_value_stmts("dst", "cap", "pos", *elem, "&levy_el", 0, &mut s, "        ");
+                        self.fmt_value_stmts(*elem, "&levy_el", 0, &mut s, "        ");
                         s.push_str("    }\n");
                     }
-                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"]\");\n    return pos;\n}\n");
+                    s.push_str("    levy_b_append_lit(b, \"]\");\n    return;\n}\n");
                 }
                 IrAggKind::Optional { inner, payload_offset, .. } => {
-                    s.push_str("    uint8_t levy_tag = levy_read_u8((const unsigned char *)v);\n    if (levy_tag == 0) return levy_buf_append_lit(dst, cap, pos, \"null\");\n");
-                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"Some(\");\n");
-                    self.fmt_value_stmts("dst", "cap", "pos", *inner, "v", *payload_offset, &mut s, "    ");
-                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \")\");\n    return pos;\n}\n");
+                    s.push_str("    uint8_t levy_tag = levy_read_u8((const unsigned char *)v);\n    if (levy_tag == 0) { levy_b_append_lit(b, \"null\"); return; }\n");
+                    s.push_str("    levy_b_append_lit(b, \"Some(\");\n");
+                    self.fmt_value_stmts(*inner, "v", *payload_offset, &mut s, "    ");
+                    s.push_str("    levy_b_append_lit(b, \")\");\n    return;\n}\n");
                 }
                 IrAggKind::ErrorUnion { ok, err, payload_offset, .. } => {
-                    s.push_str("    uint8_t levy_tag = levy_read_u8((const unsigned char *)v);\n    if (levy_tag == 1) {\n        pos = levy_buf_append_lit(dst, cap, pos, \"Ok(\");\n");
-                    self.fmt_value_stmts("dst", "cap", "pos", *ok, "v", *payload_offset, &mut s, "        ");
-                    s.push_str("        pos = levy_buf_append_lit(dst, cap, pos, \")\");\n        return pos;\n    }\n    pos = levy_buf_append_lit(dst, cap, pos, \"Err(\");\n");
-                    self.fmt_value_stmts("dst", "cap", "pos", *err, "v", *payload_offset, &mut s, "    ");
-                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \")\");\n    return pos;\n}\n");
+                    s.push_str("    uint8_t levy_tag = levy_read_u8((const unsigned char *)v);\n    if (levy_tag == 1) {\n        levy_b_append_lit(b, \"Ok(\");\n");
+                    self.fmt_value_stmts(*ok, "v", *payload_offset, &mut s, "        ");
+                    s.push_str("        levy_b_append_lit(b, \")\");\n        return;\n    }\n    levy_b_append_lit(b, \"Err(\");\n");
+                    self.fmt_value_stmts(*err, "v", *payload_offset, &mut s, "    ");
+                    s.push_str("    levy_b_append_lit(b, \")\");\n    return;\n}\n");
                 }
             }
         }
@@ -2547,9 +2631,9 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         base_off: u64,
     ) {
         let elem = *elem;
-        s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"[\");\n");
+        s.push_str("    levy_b_append_lit(b, \"[\");\n");
         if matches!(elem, IrType::Unit | IrType::Never) {
-            s.push_str(&format!("    for (size_t levy_i = 0; levy_i < (size_t)({}); levy_i++) {{\n        if (levy_i > 0) pos = levy_buf_append_lit(dst, cap, pos, \", \");\n        pos = levy_buf_append_lit(dst, cap, pos, \"()\");\n    }}\n", len_expr));
+            s.push_str(&format!("    for (size_t levy_i = 0; levy_i < (size_t)({}); levy_i++) {{\n        if (levy_i > 0) levy_b_append_lit(b, \", \");\n        levy_b_append_lit(b, \"()\");\n    }}\n", len_expr));
         } else {
             let cty = self.c_type(elem);
             let ptr_base = if base_off == 0 {
@@ -2557,12 +2641,12 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
             } else {
                 format!("({base} + {base_off})")
             };
-            s.push_str(&format!("    for (size_t levy_i = 0; levy_i < (size_t)({}); levy_i++) {{\n        if (levy_i > 0) pos = levy_buf_append_lit(dst, cap, pos, \", \");\n", len_expr));
+            s.push_str(&format!("    for (size_t levy_i = 0; levy_i < (size_t)({}); levy_i++) {{\n        if (levy_i > 0) levy_b_append_lit(b, \", \");\n", len_expr));
             s.push_str(&format!("        {cty} levy_el;\n        memcpy(&levy_el, {ptr_base} + levy_i * (size_t){}u, sizeof levy_el);\n", elem_size));
-            self.fmt_value_stmts("dst", "cap", "pos", elem, "&levy_el", 0, s, "        ");
+            self.fmt_value_stmts(elem, "&levy_el", 0, s, "        ");
             s.push_str("    }\n");
         }
-        s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"]\");\n    return pos;\n}\n");
+        s.push_str("    levy_b_append_lit(b, \"]\");\n    return;\n}\n");
     }
 
     fn read_len_expr(&self, len_size: u64, ptr: &str) -> String {
@@ -3627,29 +3711,24 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         pre: &mut Vec<String>,
     ) {
         let buf = self.tmp_name("ubuf");
-        let pos = self.tmp_name("upos");
         pre.push(Self::line(depth, &format!("char {buf}[1024];")));
         pre.push(Self::line(depth, &format!("{buf}[0] = '\\0';")));
-        pre.push(Self::line(depth, &format!("int {pos} = 0;")));
         pre.push(Self::line(
             depth,
-            &format!(
-                "{pos} = levy_buf_append_lit({buf}, sizeof {buf}, {pos}, \"unwrap failed: \");"
-            ),
+            &format!("levy_builder levy_ub = {{ NULL, NULL, {buf}, sizeof {buf}, 0 }}; levy_builder *b = &levy_ub;"),
+        ));
+        pre.push(Self::line(
+            depth,
+            "levy_b_append_lit(b, \"unwrap failed: \");",
         ));
         if is_optional {
             pre.push(Self::line(
                 depth,
-                &format!(
-                    "{pos} = levy_buf_append_lit({buf}, sizeof {buf}, {pos}, \"null optional\");"
-                ),
+                "levy_b_append_lit(b, \"null optional\");",
             ));
         } else {
             let mut fmt_code = String::new();
             self.fmt_value_stmts(
-                &buf,
-                &format!("sizeof {buf}"),
-                &pos,
                 payload_ty,
                 &format!("&{res}"),
                 payload_off,
@@ -3667,7 +3746,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         pre.push(Self::line(
             depth,
             &format!(
-                "levy_slice {msg} = {{ (void *){buf}, (int64_t){pos} }};"
+                "levy_slice {msg} = {{ (void *){buf}, (int64_t)b->pos }};"
             ),
         ));
         pre.push(Self::line(depth, &format!("(void){msg};")));
@@ -3839,8 +3918,8 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     tmp
                 }
             }
-            IrExprKind::Builtin { kind, args } => {
-                self.emit_builtin(*kind, args, e.ty, depth, &mut pre)
+            IrExprKind::Builtin { kind, args, stack } => {
+                self.emit_builtin(*kind, args, *stack, e.ty, depth, &mut pre)
             }
             IrExprKind::If { cond, then_block, else_branch } => {
                 self.emit_if_expr(cond, then_block, else_branch.as_deref(), e.ty, depth, &mut pre)
@@ -4531,10 +4610,59 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         }
     }
 
+    fn emit_fmt_append_args(
+        &mut self,
+        args: &[IrExpr],
+        bvar: &str,
+        depth: usize,
+        pre: &mut Vec<String>,
+    ) {
+        for a in args {
+            let is_char = matches!(a.kind, IrExprKind::Char(_));
+            let av = self.emit_expr(a, depth);
+            pre.extend(av.pre);
+            if av.ty == IrType::Unit || av.ty == IrType::Never {
+                pre.push(Self::line(
+                    depth,
+                    &format!("levy_b_append_lit(&{}, \"()\");", bvar),
+                ));
+                continue;
+            }
+            let tmp = self.tmp_name("sa");
+            pre.push(Self::line(
+                depth,
+                &format!("{} {} = ({});", self.c_type(av.ty), tmp, av.code),
+            ));
+            let append = if is_char {
+                format!("levy_b_append_char(&{}, (uint32_t){});", bvar, tmp)
+            } else {
+                match av.ty {
+                    IrType::SliceU8 => format!("levy_b_append_slice(&{}, {});", bvar, tmp),
+                    IrType::Bool => format!("levy_b_append_bool(&{}, {});", bvar, tmp),
+                    IrType::F32 => format!("levy_b_append_f32(&{}, {});", bvar, tmp),
+                    IrType::F64 => format!("levy_b_append_f64(&{}, {});", bvar, tmp),
+                    t if t.is_signed() => {
+                        format!("levy_b_append_i64(&{}, (int64_t){});", bvar, tmp)
+                    }
+                    t if t.is_unsigned() => {
+                        format!("levy_b_append_u64(&{}, (uint64_t){});", bvar, tmp)
+                    }
+                    IrType::Agg(j) => format!("levy_fmt_agg_{}(&{}, &{});", j, bvar, tmp),
+                    IrType::Unit | IrType::Never => {
+                        format!("levy_b_append_lit(&{}, \"()\");", bvar)
+                    }
+                    _ => format!("levy_b_append_slice(&{}, {});", bvar, tmp),
+                }
+            };
+            pre.push(Self::line(depth, &append));
+        }
+    }
+
     fn emit_builtin(
         &mut self,
         kind: BuiltinKind,
         args: &[IrExpr],
+        stack: u32,
         ty: IrType,
         depth: usize,
         pre: &mut Vec<String>,
@@ -4563,78 +4691,166 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 String::new()
             }
             BuiltinKind::Str => {
-                let buf = self.tmp_name("sb");
-                let pos = self.tmp_name("sp");
-                pre.push(Self::line(depth, &format!("char {}[1024];", buf)));
-                pre.push(Self::line(depth, &format!("{}[0] = '\\0';", buf)));
-                pre.push(Self::line(depth, &format!("int {} = 0;", pos)));
-                for a in args {
-                    let is_char = matches!(a.kind, IrExprKind::Char(_));
-                    let av = self.emit_expr(a, depth);
-                    pre.extend(av.pre);
-                    if av.ty == IrType::Unit || av.ty == IrType::Never {
-                        pre.push(Self::line(
-                            depth,
-                            &format!("{} = levy_buf_append_lit({}, sizeof {}, {}, \"()\");", pos, buf, buf, pos),
-                        ));
-                        continue;
-                    }
-                    let tmp = self.tmp_name("sa");
+                let cname = self.c_type(ty);
+                let tmp = self.tmp_name("sb");
+                let bvar = self.tmp_name("sbld");
+                let sid = self.stack_expr(stack);
+                pre.push(Self::line(depth, &format!("{} {} = {{0}};", cname, tmp)));
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "levy_dyn_init(ctx, (unsigned char *)&{}, (size_t)1u, INT64_C(0), 1, (int64_t)({}), __FILE__, __LINE__);",
+                        tmp, sid
+                    ),
+                ));
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "levy_builder {} = {{ ctx, (unsigned char *)&{}, NULL, 0u, 0 }};",
+                        bvar, tmp
+                    ),
+                ));
+                self.emit_fmt_append_args(args, &bvar, depth, pre);
+                tmp
+            }
+            BuiltinKind::Format => {
+                if let Some(first) = args.first() {
+                    let hp = self.emit_header_ptr(first, depth, pre);
+                    let bvar = self.tmp_name("fb");
                     pre.push(Self::line(
                         depth,
-                        &format!("{} {} = ({});", self.c_type(av.ty), tmp, av.code),
+                        &format!(
+                            "levy_builder {} = {{ ctx, (unsigned char *)({}), NULL, 0u, 0 }};",
+                            bvar, hp
+                        ),
                     ));
-                    let append = if is_char {
-                        format!(
-                            "{} = levy_buf_append_char({}, sizeof {}, {}, (uint32_t){});",
-                            pos, buf, buf, pos, tmp
-                        )
-                    } else {
-                    match av.ty {
-                        IrType::SliceU8 => format!(
-                            "{} = levy_buf_append_slice({}, sizeof {}, {}, {});",
-                            pos, buf, buf, pos, tmp
-                        ),
-                        IrType::Bool => format!(
-                            "{} = levy_buf_append_bool({}, sizeof {}, {}, {});",
-                            pos, buf, buf, pos, tmp
-                        ),
-                        IrType::F32 => format!(
-                            "{} = levy_buf_append_f32({}, sizeof {}, {}, {});",
-                            pos, buf, buf, pos, tmp
-                        ),
-                        IrType::F64 => format!(
-                            "{} = levy_buf_append_f64({}, sizeof {}, {}, {});",
-                            pos, buf, buf, pos, tmp
-                        ),
-                        t if t.is_signed() => format!(
-                            "{} = levy_buf_append_i64({}, sizeof {}, {}, (int64_t){});",
-                            pos, buf, buf, pos, tmp
-                        ),
-                        t if t.is_unsigned() => format!(
-                            "{} = levy_buf_append_u64({}, sizeof {}, {}, (uint64_t){});",
-                            pos, buf, buf, pos, tmp
-                        ),
-                        IrType::Agg(j) => format!(
-                            "{} = levy_fmt_agg_{}({}, sizeof {}, {}, &{});",
-                            pos, j, buf, buf, pos, tmp
-                        ),
-                        IrType::Unit | IrType::Never => format!(
-                            "{} = levy_buf_append_lit({}, sizeof {}, {}, \"()\");",
-                            pos, buf, buf, pos
-                        ),
-                        _ => format!(
-                            "{} = levy_buf_append_slice({}, sizeof {}, {}, {});",
-                            pos, buf, buf, pos, tmp
-                        ),
-                    }
-                    };
-                    pre.push(Self::line(depth, &append));
+                    self.emit_fmt_append_args(&args[1..], &bvar, depth, pre);
                 }
-                format!(
-                    "((levy_slice){{ (void *){}, (int64_t){} }})",
-                    buf, pos
-                )
+                String::new()
+            }
+            BuiltinKind::IoReadFile => {
+                let mut p0 = String::new();
+                if let Some(a) = args.first() {
+                    let ev = self.emit_expr(a, depth);
+                    pre.extend(ev.pre);
+                    let t = self.tmp_name("path");
+                    pre.push(Self::line(depth, &format!("levy_slice {} = ({});", t, ev.code)));
+                    p0 = t;
+                }
+                let mut p1 = String::new();
+                if let Some(a) = args.get(1) {
+                    let ev = self.emit_expr(a, depth);
+                    pre.extend(ev.pre);
+                    let t = self.tmp_name("outhdr");
+                    pre.push(Self::line(depth, &format!("unsigned char *{} = (unsigned char *)({});", t, ev.code)));
+                    p1 = t;
+                }
+                let out = self.tmp_name("iost");
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "int64_t {} = levy_io_read_file(ctx, {}, {}, __FILE__, __LINE__);",
+                        out, p0, p1
+                    ),
+                ));
+                out
+            }
+            BuiltinKind::IoWriteFile | BuiltinKind::IoAppendFile => {
+                let mut p0 = String::new();
+                if let Some(a) = args.first() {
+                    let ev = self.emit_expr(a, depth);
+                    pre.extend(ev.pre);
+                    let t = self.tmp_name("path");
+                    pre.push(Self::line(depth, &format!("levy_slice {} = ({});", t, ev.code)));
+                    p0 = t;
+                }
+                let mut p1 = String::new();
+                if let Some(a) = args.get(1) {
+                    let ev = self.emit_expr(a, depth);
+                    pre.extend(ev.pre);
+                    let t = self.tmp_name("data");
+                    pre.push(Self::line(depth, &format!("levy_slice {} = ({});", t, ev.code)));
+                    p1 = t;
+                }
+                let out = self.tmp_name("iost");
+                let fname = if kind == BuiltinKind::IoWriteFile {
+                    "levy_io_write_file"
+                } else {
+                    "levy_io_append_file"
+                };
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "int64_t {} = {}(ctx, {}, {}, __FILE__, __LINE__);",
+                        out, fname, p0, p1
+                    ),
+                ));
+                out
+            }
+            BuiltinKind::IoReadLine => {
+                let mut p0 = String::new();
+                if let Some(a) = args.first() {
+                    let ev = self.emit_expr(a, depth);
+                    pre.extend(ev.pre);
+                    let t = self.tmp_name("outhdr");
+                    pre.push(Self::line(depth, &format!("unsigned char *{} = (unsigned char *)({});", t, ev.code)));
+                    p0 = t;
+                }
+                let out = self.tmp_name("iost");
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "int64_t {} = levy_io_read_line(ctx, {}, __FILE__, __LINE__);",
+                        out, p0
+                    ),
+                ));
+                out
+            }
+            BuiltinKind::StrParseF64 => {
+                let mut p0 = String::new();
+                if let Some(a) = args.first() {
+                    let ev = self.emit_expr(a, depth);
+                    pre.extend(ev.pre);
+                    let t = self.tmp_name("ps");
+                    pre.push(Self::line(depth, &format!("levy_slice {} = ({});", t, ev.code)));
+                    p0 = t;
+                }
+                let mut p1 = String::new();
+                if let Some(a) = args.get(1) {
+                    let ev = self.emit_expr(a, depth);
+                    pre.extend(ev.pre);
+                    let t = self.tmp_name("pfout");
+                    pre.push(Self::line(depth, &format!("double *{} = (double *)({});", t, ev.code)));
+                    p1 = t;
+                }
+                let out = self.tmp_name("pfst");
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "int64_t {} = levy_str_parse_f64({}, {}, __FILE__, __LINE__);",
+                        out, p0, p1
+                    ),
+                ));
+                out
+            }
+            BuiltinKind::ThreadHardwareThreads => {
+                let out = self.tmp_name("nthreads");
+                pre.push(Self::line(
+                    depth,
+                    &format!("int64_t {} = levy_hardware_threads();", out),
+                ));
+                out
+            }
+            BuiltinKind::ThreadSleepMs => {
+                if let Some(a) = args.first() {
+                    let ev = self.emit_expr(a, depth);
+                    pre.extend(ev.pre);
+                    pre.push(Self::line(
+                        depth,
+                        &format!("levy_sleep_ms((int64_t)({}));", ev.code),
+                    ));
+                }
+                String::new()
             }
             BuiltinKind::Abort => {
                 for a in args {

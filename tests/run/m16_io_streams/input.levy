@@ -1,0 +1,27 @@
+import std::io;
+
+fn main() {
+    match io::read_line() {
+        Ok(line) => {
+            io::print("line1=");
+            io::println(line);
+        },
+        Err(_) => io::println("line1=err"),
+    }
+    match io::read_line() {
+        Ok(line) => {
+            io::print("line2=");
+            io::println(line);
+        },
+        Err(_) => io::println("line2=err"),
+    }
+    match io::read_line() {
+        Ok(line) => {
+            io::print("line3=");
+            io::println(line);
+        },
+        Err(_) => io::println("line3=err"),
+    }
+    io::println("stdout-line");
+    io::eprintln("stderr-line");
+}

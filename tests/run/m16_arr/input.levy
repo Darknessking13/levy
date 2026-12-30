@@ -1,0 +1,63 @@
+import std::io;
+import std::arr;
+
+fn even(n: &const i64) -> bool {
+    return *n % 2 == 0;
+}
+
+fn add(a: i64, b: &const i64) -> i64 {
+    return a + *b;
+}
+
+struct Item {
+    id: i64,
+    weight: i64,
+}
+
+fn main() {
+    var xs: [i64; 7] = [5, -2, 9, 0, 3, 9, 1];
+    let doubles = arr::map(xs[..], |x| *x * 2);
+    io::println(str("map=", doubles));
+    let evens = arr::filter(xs[..], |x| *x % 2 == 0);
+    io::println(str("filter=", evens));
+    let positives = arr::filter(xs[..], |x| *x > 0);
+    io::println(str("positives=", positives));
+    io::println(str("named=", arr::filter(xs[..], even).len));
+    io::println(str("find=", arr::find(xs[..], |x| *x == 9) ?? -1));
+    io::println(str("find_missing=", arr::find(xs[..], |x| *x == 42) ?? -1));
+    let zero: i64 = 0;
+    let sum = arr::fold(xs[..], zero, |acc, x| acc + *x);
+    io::println(str("fold=", sum, " named=", arr::fold(xs[..], zero, add)));
+
+    arr::sort(xs[..], |a, b| *a < *b);
+    io::println(str("sorted=", xs));
+    arr::sort(xs[..], |a, b| *a > *b);
+    io::println(str("desc=", xs));
+
+    var a: i64 = 11;
+    var b: i64 = 22;
+    arr::swap(&a, &b);
+    io::println(str("swap=", a, ",", b));
+
+    let empty: [i64; 0] = [];
+    arr::sort(empty[..], |a, b| *a < *b);
+    io::println(str("empty=", empty.len, ",", arr::find(empty[..], |x| *x > 0) ?? -1, ",", arr::filter(empty[..], |x| *x > 0).len));
+
+    var items: [Item; 3] = [Item { id: 1, weight: 2 }, Item { id: 2, weight: 7 }, Item { id: 3, weight: 5 }];
+    let heavy = arr::filter(items[..], |it| it.weight >= 5);
+    io::println(str("heavy_len=", heavy.len));
+    io::println(str("heavy=", heavy[0].id, ",", heavy[1].id));
+    let ids = arr::map(items[..], |it| it.id * 10);
+    io::println(str("ids=", ids));
+    let weight_sum = arr::fold(items[..], zero, |acc, it| acc + it.weight);
+    io::println(str("weights=", weight_sum));
+
+    var dyn: [+]i64 = [];
+    dyn.push(3);
+    dyn.push(1);
+    dyn.push(2);
+    arr::sort(&dyn, |a, b| *a < *b);
+    io::println(str("dyn=", dyn));
+    let dyn_sum = arr::fold(dyn, zero, |acc, x| acc + *x);
+    io::println(str("dyn_sum=", dyn_sum));
+}

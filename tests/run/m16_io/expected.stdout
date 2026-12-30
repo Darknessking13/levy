@@ -1,0 +1,9 @@
+write=ok
+append=ok
+read:
+alpha
+beta!
+|done
+missing=NotFound
+baddir=NotFound
+raw|end

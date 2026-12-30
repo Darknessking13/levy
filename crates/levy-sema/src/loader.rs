@@ -3,7 +3,8 @@
 //! File mapping decision (recorded in docs/DECISIONS.md): `import a::b;` is
 //! resolved relative to the entry file's directory as `a/b.levy`; a single
 //! segment `import util;` resolves to `util.levy`. `std::{io,str,arr,thread}`
-//! are built-in modules.
+//! resolve to the shipped Levy sources under the compiler's `std/` directory
+//! and are checked like ordinary modules.
 
 use levy_ast::{Ast, NodeKind};
 use levy_diag::{Diagnostic, SourceMap, Span};
@@ -190,23 +191,61 @@ impl<'a> Loader<'a> {
         Some(idx)
     }
 
-    fn ensure_std(&mut self, name: &str) -> usize {
+    fn std_file(&self, name: &str) -> Option<PathBuf> {
+        let file = format!("{}.levy", name);
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(dir) = std::env::var("LEVY_STD_DIR") {
+            candidates.push(PathBuf::from(dir).join(&file));
+        }
+        // The compiler source tree ships std/ at the repository root.
+        candidates.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../std")
+                .join(&file),
+        );
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for up in ["", "..", "../..", "../../.."] {
+                    candidates.push(dir.join(up).join("std").join(&file));
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("std").join(&file));
+        }
+        candidates.push(Path::new("std").join(&file));
+        let mut root = Some(self.root.as_path());
+        while let Some(r) = root {
+            candidates.push(r.join("std").join(&file));
+            root = r.parent();
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    fn ensure_std(&mut self, name: &str, span: Span) -> ImportTarget {
         let key = format!("std::{}", name);
         if let Some(&idx) = self.by_key.get(&key) {
-            return idx;
+            return ImportTarget::Module(idx);
         }
-        let src = self.sm.add_file(format!("std::{}", name), "");
-        let idx = self.modules.len();
-        self.modules.push(LoadedModule {
-            module_path: vec!["std".to_string(), name.to_string()],
-            display_name: format!("std::{}", name),
-            source: src,
-            ast: Ast::new(),
-            is_builtin_std: true,
-            import_targets: Vec::new(),
-        });
-        self.by_key.insert(key, idx);
-        idx
+        let Some(path) = self.std_file(name) else {
+            let sp = if span.is_dummy() { Span::dummy() } else { span };
+            self.diagnostics.push(Diagnostic::error(
+                "E1000",
+                format!("cannot locate standard module `std::{}` (expected std/{}.levy)", name, name),
+                sp,
+            ));
+            return ImportTarget::Missing;
+        };
+        match self.load_file(
+            &key,
+            &path,
+            Some(vec!["std".to_string(), name.to_string()]),
+            Some(span),
+            Some(key.clone()),
+        ) {
+            Some(idx) => ImportTarget::Module(idx),
+            None => ImportTarget::Missing,
+        }
     }
 
     fn resolve_import(&mut self, segs: &[String], span: Span, from: &[String]) -> ImportTarget {
@@ -215,7 +254,7 @@ impl<'a> Loader<'a> {
         }
         if segs[0] == "std" {
             if segs.len() == 2 && BUILTIN_STD_MODULES.contains(&segs[1].as_str()) {
-                return ImportTarget::Module(self.ensure_std(&segs[1]));
+                return self.ensure_std(&segs[1], span);
             }
             let sp = if span.is_dummy() { Span::dummy() } else { span };
             self.diagnostics.push(Diagnostic::error(
