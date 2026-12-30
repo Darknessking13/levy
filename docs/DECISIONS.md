@@ -493,3 +493,63 @@ defaults where they conflict.
   predicate-only `expr`, basename `location`), and the release-assert test now
   checks `(mode=requires)`. `not_implemented` remains retargeted to M15
   `extern fn` until M15 lands.
+
+
+## M15 implementation notes (landed)
+
+- FFI linkage is sema metadata (`FnLinkage` on `FnInfo`) and IR metadata
+  (`IrLinkage` on `IrFunction`). `extern "lib" { ... }` block members are
+  registered as module definitions with a node-to-linkage override so their
+  library is preserved even though members are not top-level AST items; they
+  are treated as public for module lookup. Bodyless extern functions are
+  lowered as declarations (no body) so calls and prototypes survive IR.
+- No dedicated FFI diagnostic code is introduced: the spec does not assign one.
+  All FFI declaration and C-ABI boundary failures use E1004 with explicit
+  messages (`... has type ..., which is not allowed across an FFI boundary:
+  ...`). Accepted boundary types are primitives, `c_ptr`, recursively
+  compatible refs/slices, positive fixed arrays, and non-generic `extern
+  struct`s with recursively compatible fields. Unit/Never are rejected as
+  parameters and allowed only as Unit return (`void`).
+- `null` is treated as a valid literal for `c_ptr` when the expected type is
+  `c_ptr`, lowering to a zero `void *` (`NULL`), in addition to its existing
+  optional-type behavior.
+- C ABI mapping: `bool` -> C `bool`, integers -> `int8_t`/.../`intptr_t`/
+  `uintptr_t`, floats -> `float`/`double`, `c_ptr` and refs -> `void *` in
+  generated C (headers emit typed pointers for refs), slices -> `levy_slice`
+  by value and flattened `const T *data, int64_t len` parameters (subsequent
+  slices use `_1` suffixes), fixed arrays -> `const T *` parameters and
+  deterministic `levy_array_<elem_ident>_<len>` wrapper structs for by-value
+  returns/fields, extern structs -> by-value C structs with C natural
+  alignment. Extern struct C fields are actual C arrays/slices so layout
+  matches headers; IR computes array alignment from the element and gives
+  slices 16-byte size / 8-byte alignment.
+- Export wrappers are named by the explicit `export "c_sym"` or the Levy
+  function name and always call internal Levy functions with the global
+  `levy_global_ctx`. `levy_init(argc, argv)` initializes that context once;
+  wrappers lazily call `levy_init(0, NULL)` when a C host does not; `levy_exit`
+  destroys it. Programs with exports but no `main` generate `levy_init`/
+  `levy_exit` plus wrappers without `levy_main`/`main`; programs with `main`
+  guard the generated `main` with `#ifndef LEVY_NO_MAIN`.
+- `--header` emits public/extern types and exported prototypes only. Extern
+  function prototypes are omitted from the header to avoid conflicting with
+  C helper prototypes/definitions. `levy_slice` is guarded against duplicate
+  definition when the runtime header is included first. Public packed structs
+  and payload enums are emitted as packed byte blobs matching Lévy's packed
+  layout (using IR layout sizes for instantiated types); unit enums are emitted
+  as C enums.
+- Link flags from `extern "lib"` are deduplicated by library name in IR and by
+  flag in the CLI. `c`/`libc` are skipped as implicit; paths and
+  `.a`/`.so`/`.dylib`/`.dll` pass directly; other names become `-l<name>`;
+  `-lm` is always linked exactly once.
+- Deliberate v1 limits: FFI does not support function-pointer callbacks or
+  enum crossing; mutable slice export wrappers use `const T *` in generated C
+  for simplicity (ABI-compatible with mutable pointer headers); no custom
+  library search path flag was added beyond direct paths and `-l`; header
+  generation is C-oriented (with an `extern "C"` guard for C++ inclusion).
+- Integration reconciliation with M11/M14: the generated preamble keeps M11's
+  unified contract table plus M15's `levy_init`/`levy_exit` declarations, and
+  `levy_init` initializes the M14 per-context globals before setting the ready
+  flag; `levy_exit` destroys the context (freeing globals). The CLI link line
+  combines M14's `-pthread` with M15's deduplicated library flags and single
+  `-lm`. `IrFunction` carries both `is_thread` and `linkage`; codegen's FFI type
+  identifier covers the M14 queue/thread variants exhaustively.

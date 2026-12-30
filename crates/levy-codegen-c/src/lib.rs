@@ -16,6 +16,8 @@ use levy_ir::{
 use levy_sema::types::BuiltinKind;
 use std::collections::HashMap;
 
+mod ffi;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContractMode {
     Off,
@@ -52,7 +54,7 @@ pub fn generate(
     opts: CodegenOptions,
 ) -> Result<String, Vec<Diagnostic>> {
     let mut diags = Vec::new();
-    if prog.entry().is_none() {
+    if prog.entry().is_none() && !prog.has_exports() {
         diags.push(Diagnostic::error(
             "E1001",
             "program has no `fn main()` entry point",
@@ -217,19 +219,31 @@ impl<'a> Gen<'a> {
             self.local_map.insert(loc.id, loc.clone());
         }
         for f in &self.prog.functions {
-            self.funcs.insert(f.def_id, f.c_name.clone());
-            self.func_ret_stack.insert(f.def_id, f.ret_stack_param);
+            if !f.linkage.is_extern() {
+                self.funcs.insert(f.def_id, f.c_name.clone());
+                self.func_ret_stack.insert(f.def_id, f.ret_stack_param);
+            }
         }
         self.collect_flat_helpers();
         self.emit_preamble();
         for f in &self.prog.functions {
-            self.emit_prototype(f);
+            if f.linkage.is_extern() {
+                self.emit_extern_prototype(f);
+            } else {
+                self.emit_prototype(f);
+            }
         }
         self.emit_thread_trampoline_prototypes();
         self.out.push('\n');
         self.emit_globals_init();
         for f in &self.prog.functions {
+            if f.linkage.is_extern() {
+                continue;
+            }
             self.emit_function(f);
+            if f.linkage.is_export() {
+                self.emit_export_wrapper(f);
+            }
         }
         self.emit_thread_trampolines();
         self.emit_main_wrapper();
@@ -272,6 +286,8 @@ impl<'a> Gen<'a> {
         ));
         s.push_str(&self.contract_table_source());
         s.push_str("\n");
+        s.push_str("void levy_init(int argc, char **argv);\nvoid levy_exit(void);\n");
+        s.push_str("static levy_ctx levy_global_ctx;\nstatic bool levy_global_ctx_ready = false;\n\n");
         s.push_str(&self.common_helpers());
         s.push_str(&self.packed_helpers());
         s.push_str(&self.arith_helpers());
@@ -280,6 +296,7 @@ impl<'a> Gen<'a> {
         s.push_str(&self.flat_helpers());
         s.push_str(&self.globals_struct_def());
         s.push_str(&self.thread_arg_structs());
+        s.push_str(&self.ffi_array_typedefs());
         // String literals.
         for (i, bytes) in self.prog.strings.iter().enumerate() {
             s.push_str(&format!("static const unsigned char levy_str_{}[] = {{", i));
@@ -2909,9 +2926,9 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                         if f.ty == IrType::Unit {
                             continue;
                         }
-                        let cname = self.c_type(f.ty);
                         let fname = format!("f_{}_{}", i, levy_ir::sanitize(&f.name));
-                        s.push_str(&format!("    {} {};\n", cname, fname));
+                        let decl = self.ffi_struct_field_decl(f.ty, &fname);
+                        s.push_str(&format!("    {};\n", decl));
                         emitted += 1;
                     }
                     if emitted == 0 {
@@ -4025,40 +4042,58 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
     }
 
     fn emit_main_wrapper(&mut self) {
-        let entry = self.prog.entry().expect("entry checked");
-        let cname = entry.c_name.clone();
-        let ret = entry.ret;
         let nstacks = self.prog.n_stacks.max(1);
-        self.out.push_str("int levy_main(levy_ctx *ctx, int argc, char **argv) {\n");
+        self.out.push_str("void levy_init(int argc, char **argv) {\n");
         self.out.push_str("    (void)argc; (void)argv;\n");
-        let extra = if entry.ret_stack_param {
-            format!(", (size_t){}u", entry.temp_stack)
-        } else {
-            String::new()
-        };
-        if ret == IrType::Unit || ret == IrType::Never {
-            self.out.push_str(&format!("    {}(ctx{});\n", cname, extra));
-            self.out.push_str("    return 0;\n");
-        } else {
-            self.out.push_str(&format!(
-                "    return (int)({})({}(ctx{}));\n",
-                self.c_type(ret),
-                cname,
-                extra
-            ));
-        }
-        self.out.push_str("}\n\n");
-        self.out.push_str("int main(int argc, char **argv) {\n");
-        self.out.push_str("    levy_ctx ctx;\n");
-        self.out.push_str(&format!("    if (!levy_ctx_init(&ctx, (size_t){}u, 0)) {{\n", nstacks));
+        self.out.push_str("    if (levy_global_ctx_ready) return;\n");
+        self.out.push_str(&format!(
+            "    if (!levy_ctx_init(&levy_global_ctx, (size_t){}u, 0)) {{\n",
+            nstacks
+        ));
         self.out.push_str("        fputs(\"levy runtime error: failed to initialize context\\n\", stderr);\n");
-        self.out.push_str("        return 1;\n");
+        self.out.push_str("        levy_global_ctx_ready = false;\n");
+        self.out.push_str("        return;\n");
         self.out.push_str("    }\n");
-        self.out.push_str("    levy_globals_init(&ctx);\n");
-        self.out.push_str("    int rc = levy_main(&ctx, argc, argv);\n");
-        self.out.push_str("    levy_ctx_destroy(&ctx);\n");
-        self.out.push_str("    return rc;\n");
-        self.out.push_str("}\n");
+        self.out.push_str("    levy_globals_init(&levy_global_ctx);\n");
+        self.out.push_str("    levy_global_ctx_ready = true;\n");
+        self.out.push_str("}\n\n");
+        self.out.push_str("void levy_exit(void) {\n");
+        self.out.push_str("    if (!levy_global_ctx_ready) return;\n");
+        self.out.push_str("    levy_ctx_destroy(&levy_global_ctx);\n");
+        self.out.push_str("    levy_global_ctx_ready = false;\n");
+        self.out.push_str("}\n\n");
+        if let Some(entry) = self.prog.entry() {
+            let cname = entry.c_name.clone();
+            let ret = entry.ret;
+            self.out.push_str("int levy_main(levy_ctx *ctx, int argc, char **argv) {\n");
+            self.out.push_str("    (void)argc; (void)argv;\n");
+            let extra = if entry.ret_stack_param {
+                format!(", (size_t){}u", entry.temp_stack)
+            } else {
+                String::new()
+            };
+            if ret == IrType::Unit || ret == IrType::Never {
+                self.out.push_str(&format!("    {}(ctx{});\n", cname, extra));
+                self.out.push_str("    return 0;\n");
+            } else {
+                self.out.push_str(&format!(
+                    "    return (int)({})({}(ctx{}));\n",
+                    self.c_type(ret),
+                    cname,
+                    extra
+                ));
+            }
+            self.out.push_str("}\n\n");
+            self.out.push_str("#ifndef LEVY_NO_MAIN\n");
+            self.out.push_str("int main(int argc, char **argv) {\n");
+            self.out.push_str("    levy_init(argc, argv);\n");
+            self.out.push_str("    if (!levy_global_ctx_ready) return 1;\n");
+            self.out.push_str("    int rc = levy_main(&levy_global_ctx, argc, argv);\n");
+            self.out.push_str("    levy_exit();\n");
+            self.out.push_str("    return rc;\n");
+            self.out.push_str("}\n");
+            self.out.push_str("#endif\n");
+        }
     }
 
     fn local_endpoint_kind(&self, id: u32) -> Option<i32> {
@@ -5276,6 +5311,24 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 }
             }
             IrExprKind::Call { def_id, args, dst_stack } => {
+                if let Some((params, ret, symbol)) = self
+                    .prog
+                    .function_by_def(*def_id)
+                    .and_then(|f| {
+                        if f.linkage.is_extern() {
+                            Some((
+                                f.params.iter().map(|p| p.ty).collect::<Vec<_>>(),
+                                f.ret,
+                                f.linkage.symbol().unwrap_or("").to_string(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    let code = self.emit_extern_call(&params, &symbol, ret, args, depth, &mut pre);
+                    return Emit { pre, code, ty: e.ty };
+                }
                 let mut arg_codes = Vec::new();
                 for a in args {
                     let av = self.emit_expr(a, depth);

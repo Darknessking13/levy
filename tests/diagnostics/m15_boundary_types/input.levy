@@ -1,0 +1,23 @@
+struct Packed {
+    a: u8,
+    b: i64,
+}
+
+extern struct BadRecord {
+    p: Packed,
+}
+
+enum Kind {
+    A,
+    B,
+}
+
+extern fn uses_packed(p: Packed) -> i32;
+extern fn uses_enum(k: Kind) -> i32;
+extern fn uses_tuple(t: (i32, i32)) -> i32;
+extern fn uses_optional(x: i32?) -> i32;
+extern fn uses_dynamic(xs: []i32) -> i32;
+extern fn uses_unit(x: ()) -> i32;
+extern fn uses_bad_record(r: BadRecord) -> i32;
+
+fn main() {}

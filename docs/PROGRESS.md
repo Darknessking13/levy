@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after M11 contracts, M13 pools, and M14 threads (M12, M15–M18 pending).
+Last updated: after M11 contracts, M13 pools, M14 threads, and M15 FFI (M12, M16–M18 pending).
 
 ## Baseline (committed M0–M5)
 
@@ -55,7 +55,7 @@ Remaining from author decisions:
 | M12 | Not started | No fragment evaluator/refinement checks; author decidable-fragment policy recorded. |
 | M13 | Done | `Pool[T]`/`T@` layouts, generational freelist runtime, checked methods/indexing, compile-time interior-ref checks, fixtures/abort/diagnostic tests; see M13 notes below. |
 | M14 | Done | Isolated `thread fn` programs, `spawn`/`spawn_contained`/`wait`/`wait_msg`, mutex/condvar queues with refcounted split `Sender[T]`/`Receiver[T]` endpoints, Flat/cyclic checks, flat serialization of non-fixed values, per-worker mutable-global snapshots, contained abort capture, and strict gcc+clang sanitizer coverage. See M14 notes below. |
-| M15 | Not started | FFI declarations parse but no ABI codegen/header output. |
+| M15 | Done | `extern fn`, `extern "lib"` blocks/direct declarations, `= "symbol"` renames, `export fn`/`export "c_sym"`, C-ABI boundary diagnostics, ABI wrapper codegen for primitives/structs/arrays/refs/slices/bools/`c_ptr`, `levy_init`/`levy_exit`, `--header`, and link-library flags. Tests: `run_ffi_libc_fixture`, `ffi_header_snapshot`, `ffi_interop_sanitized_with_multiple_c_compilers`, `m15_boundary_types_diagnostic`, `m15_declaration_errors_diagnostic`. |
 | M16 | Not started | `std::str/arr/thread` are declaration stubs; `io` print family and `str` builtins used. |
 | M17 | Not started | Only listed E0205/E0302/E0401/E0809 exact texts verified; multi-label rendering simplified. |
 | M18 | Not started | No bootstrap plan/gap list/self-host subset beyond docs. |
@@ -615,3 +615,110 @@ ir 2, levy-analysis 10, lexer 7, parser 6, parser-spec 2, levyc 62). Grammar
 checker: 31 spec blocks, 25 parsed, 6 known-informative, 0 unexpected failures.
 M14 run fixtures compile and run under both gcc and clang with strict C11 +
 ASan/UBSan.
+
+
+## M15 FFI (`extern`/`export`) and C header generation (landed)
+
+- Parser distinguishes `extern "lib" { ... }` blocks from module-level
+  `extern "lib" fn ...` declarations by looking ahead for `{` after the ABI
+  string; block members, optional `= "symbol"` bodies, and `export "c_sym"`
+  declarations parse through the existing AST.
+- Sema records `FnLinkage::{Normal, Extern { library, symbol }, Export { symbol }}`
+  in `FnInfo`; extern-block member functions are registered as module
+  definitions with the block's library override. Declaration validation rejects
+  extern functions with Levy bodies, export functions without bodies, symbol
+  bodies on non-extern functions, and generic FFI functions (E1004). Boundary
+  checking (also E1004) accepts primitives (`bool`, ints/floats including
+  `isize`/`usize`), `c_ptr`, recursively compatible `&T`/`&const T` and
+  `[:]T`/`[:]const T`, positive fixed arrays `[T; N]`, and non-generic
+  `extern struct`s with recursively compatible fields. Packed structs, enums,
+  tuples, optionals, error unions, dynamic/bounded arrays, handles/pools/queues/
+  function types, and Unit/Never parameters are rejected; Unit (`void`) is
+  accepted only as a return type. `null` is accepted where `c_ptr` is expected
+  and lowers as `NULL`.
+- IR carries `IrLinkage`, per-function linkage, `IrProgram::has_exports()`, and
+  `IrProgram::link_libraries()`. Extern struct layout uses C natural alignment:
+  fixed-array fields align to their element alignment, slices occupy 16 bytes
+  with 8-byte alignment, and generated C emits actual `T field[N]` / `levy_slice`
+  fields plus `_Static_assert` size/offset checks.
+- Codegen emits bodyless extern prototypes and direct extern calls with ABI
+  conversions: slices flatten to `const T *data, int64_t len` (`data_1`/`len_1`
+  for subsequent slices), fixed arrays pass as `const T *` via aligned copies,
+  fixed-array returns use deterministic `levy_array_<elem>_<len>` wrapper
+  structs (nested arrays compose), extern structs pass/return by value, and
+  refs/`c_ptr` use `void *` in generated C. Export wrappers use the explicit
+  `export "sym"` name or the Levy name, lazily initialize a global
+  `levy_ctx` via `levy_init(0, NULL)` when needed, and call internal Levy
+  functions with `&levy_global_ctx`. Generated C always defines
+  `levy_init(int argc, char **argv)` and `levy_exit(void)` (idempotent init;
+  context destruction on exit); `levy_main` and `main` are emitted only when
+  an entry exists, with `main` guarded by `#ifndef LEVY_NO_MAIN` so C hosts can
+  link their own driver. Export-only programs compile without `main`.
+- `levyc --header <path>` / `--header=<path>` writes a self-contained C11 header
+  with a guarded `levy_slice` typedef (when `LEVY_RT_H` is not already
+  included), `levy_init`/`levy_exit` prototypes, extern structs with natural
+  fields, public packed structs (using IR layout sizes when available), public
+  enums (unit enums as C `enum`, payload enums as tag enum + packed struct),
+  needed fixed-array wrapper typedefs, and exported prototypes with flattened
+  slice/array parameters. Extern function prototypes are intentionally omitted
+  from the generated header so hand-written C helpers can declare/define them
+  freely. `--header` works with `check`, `build`, and `run`.
+- `levyc build`/`run` links libraries named by `extern "lib"` declarations and
+  blocks: skips implicit `c`/`libc`, deduplicates flags, always links `-lm`
+  once, passes direct paths and `.a`/`.so`/`.dylib`/`.dll` arguments through
+  verbatim, and turns other names into `-l<name>`.
+- Fixtures and tests:
+  - `tests/run/ffi_libc` (`run_ffi_libc_fixture`) calls libc `abs` with both
+    the Levy name and `= "abs"` symbol rename, plus `extern "m" { ... }` and
+    direct `extern "m" fn` declarations (`hypot`, `fabs`, `fmod`), exercising
+    library linking and deduplication.
+  - `tests/ffi/interop` (`ffi_header_snapshot`,
+    `ffi_interop_sanitized_with_multiple_c_compilers`) exercises extern structs
+    (including fixed-array and slice fields), slice and fixed-array parameters/
+    returns, bools, `c_ptr`/`null`, refs, all export ABI conversions, header
+    output, and a C host driver. The generated C is compiled under both `gcc`
+    and `clang` with
+    `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
+    -fno-sanitize-recover=all -DLEVY_NO_MAIN`, run, and compared to
+    `expected.stdout`.
+  - Diagnostics `tests/diagnostics/m15_boundary_types`
+    (`m15_boundary_types_diagnostic`) and
+    `tests/diagnostics/m15_declaration_errors`
+    (`m15_declaration_errors_diagnostic`).
+- Known M15 limits (honest/deferred): function-pointer callbacks remain
+  unavailable in v1 (M10 function values are compile-time-only); enum values
+  are rejected across FFI; mutable `[:]T` export parameters are declared
+  `const T *` in generated C wrappers (headers retain mutable pointers for
+  mutable slices; the C ABI is pointer-compatible and the wrapper casts
+  internally); generated C uses `void *` for refs and `c_ptr` while headers use
+  typed pointers for refs; external libraries have no search-path option beyond
+  direct paths and `-l<name>`; public packed structs and payload enums in the
+  header are represented as packed byte blobs rather than exposed field-level C
+  definitions; the generated header has only an `extern "C"` guard for C++.
+
+### M15 commands run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test -q --workspace
+python3 tools/check_grammar.py
+./target/debug/levyc run tests/run/ffi_libc/input.levy
+./target/debug/levyc check tests/ffi/interop/input.levy --emit-c --header /tmp/opencode/m15-verify/out.h > /tmp/opencode/m15-verify/gen.c
+gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DLEVY_NO_MAIN -I runtime -I /tmp/opencode/m15-verify /tmp/opencode/m15-verify/gen.c tests/ffi/interop/helper.c tests/ffi/interop/driver.c runtime/levy_rt.c runtime/levy_contract.c -lm -o /tmp/opencode/m15-verify/interop-gcc
+clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DLEVY_NO_MAIN -I runtime -I /tmp/opencode/m15-verify /tmp/opencode/m15-verify/gen.c tests/ffi/interop/helper.c tests/ffi/interop/driver.c runtime/levy_rt.c runtime/levy_contract.c -lm -o /tmp/opencode/m15-verify/interop-clang
+./target/debug/levyc check tests/run/ffi_libc/input.levy --emit-c > /tmp/opencode/m15-verify/libc.c
+gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I runtime /tmp/opencode/m15-verify/libc.c runtime/levy_rt.c runtime/levy_contract.c -lm -o /tmp/opencode/m15-verify/libc-gcc
+clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I runtime /tmp/opencode/m15-verify/libc.c runtime/levy_rt.c runtime/levy_contract.c -lm -o /tmp/opencode/m15-verify/libc-clang
+./target/debug/levyc check tests/diagnostics/m15_boundary_types/input.levy
+./target/debug/levyc check tests/diagnostics/m15_declaration_errors/input.levy
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_clang.o
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_clang.o
+```
+
+M15 test result: 85 tests passed, 0 failed (diag 2, ir 2, levy-analysis
+10, lexer 7, parser 6, parser-spec 2, levyc 56). Grammar checker: 126 rules,
+31 spec blocks, 25 parsed, 6 known-informative, 0 unexpected failures. Both
+`gcc` and `clang` sanitizer builds/runs passed for the FFI interop fixture and
+the `ffi_libc` fixture; runtime sources compiled strictly cleanly with both.

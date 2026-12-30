@@ -481,7 +481,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
         ExprKind::NullLit => {
             if let Some(exp) = &expected {
                 let base = exp.strip_refined();
-                if let Ty::Optional(_) = base {
+                if matches!(base, Ty::Optional(_) | Ty::CPtr) {
                     let t = exp.clone();
                     self.set_expr_ty(module, node, t.clone());
                     return t;
@@ -489,7 +489,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             }
             self.err_pub(
                 "E1004",
-                "cannot infer the type of `null`; add an explicit optional type annotation",
+                "cannot infer the type of `null`; add an explicit optional or `c_ptr` type annotation",
                 span,
             );
             Ty::Error
