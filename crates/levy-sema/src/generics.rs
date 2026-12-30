@@ -1180,6 +1180,17 @@ impl Sema {
             (Ty::Slice { inner: pi, .. }, Ty::Slice { inner: ai, .. }) => {
                 self.unify_generic_param(owner, pi, ai, bindings)
             }
+            (Ty::Slice { inner: pi, .. }, Ty::Array { elem: ae, .. })
+            | (Ty::Slice { inner: pi, .. }, Ty::ArraySeq { elem: ae, .. }) => {
+                self.unify_generic_param(owner, pi, ae, bindings)
+            }
+            (Ty::Slice { inner: pi, .. }, Ty::Ref { inner: ai, .. }) => {
+                if let Ty::Array { elem: ae, .. } | Ty::ArraySeq { elem: ae, .. } =
+                    ai.strip_refined()
+                {
+                    self.unify_generic_param(owner, pi, ae, bindings);
+                }
+            }
             (Ty::Array { elem: pe, len: pl }, Ty::Array { elem: ae, len: al }) => {
                 self.unify_generic_param(owner, pe, ae, bindings);
                 self.unify_const_param(owner, pl, al, bindings);

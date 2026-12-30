@@ -118,6 +118,9 @@ void *levy_dyn_push(levy_ctx *ctx, unsigned char *hdr, const void *val,
 void levy_dyn_append(levy_ctx *ctx, unsigned char *hdr, const void *src,
                      int64_t src_len, size_t elem_size, int mode,
                      const char *file, int line);
+/* Append `src_len` raw u8 bytes to a growable `[+]u8` header in one reserve. */
+void levy_dyn_append_bytes(levy_ctx *ctx, unsigned char *hdr, const void *src,
+                           int64_t src_len, const char *file, int line);
 void levy_dyn_pop(levy_ctx *ctx, unsigned char *hdr, void *out,
                   size_t elem_size, int mode, const char *file, int line);
 void levy_dyn_shrink(levy_ctx *ctx, unsigned char *hdr, size_t elem_size,
@@ -339,6 +342,27 @@ bool levy_qget_timeout_bytes(levy_queue *q, void **out_ptr, size_t *out_len,
  * it already holds. */
 void levy_qlimit(levy_queue *q, size_t n);
 int64_t levy_qlen(levy_queue *q);
+
+/* ------------------------------------------------------------------ */
+/* Minimal std-library runtime primitives (M16)                        */
+/* ------------------------------------------------------------------ */
+
+/* Raw byte I/O status codes: 0 = ok, 1 = NotFound, 2 = PermissionDenied,
+ * 3 = IoFailure/InvalidUtf8. The Levy std::io wrappers map these to IoErr. */
+int64_t levy_io_read_file(levy_ctx *ctx, levy_slice path, unsigned char *hdr,
+                          const char *file, int line);
+int64_t levy_io_write_file(levy_ctx *ctx, levy_slice path, levy_slice data,
+                           const char *file, int line);
+int64_t levy_io_append_file(levy_ctx *ctx, levy_slice path, levy_slice data,
+                            const char *file, int line);
+int64_t levy_io_read_line(levy_ctx *ctx, unsigned char *hdr,
+                          const char *file, int line);
+/* Parses a strict decimal float. Status: 0 ok, 1 Empty, 2 InvalidDigit, 3 Overflow. */
+int64_t levy_str_parse_f64(levy_slice s, double *out, const char *file, int line);
+/* Logical CPU count (>= 1). */
+int64_t levy_hardware_threads(void);
+/* Suspend the calling OS thread for at least `ms` milliseconds. */
+void levy_sleep_ms(int64_t ms);
 
 /* ------------------------------------------------------------------ */
 /* Global initialization                                               */

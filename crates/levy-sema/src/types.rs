@@ -507,13 +507,19 @@ pub enum BuiltinKind {
     Println,
     Eprintln,
     Str,
+    Format,
     Abort,
     Exit,
     Some,
     Ok,
     Err,
-    HardwareThreads,
-    SleepMs,
+    IoReadFile,
+    IoWriteFile,
+    IoAppendFile,
+    IoReadLine,
+    StrParseF64,
+    ThreadHardwareThreads,
+    ThreadSleepMs,
 }
 
 impl BuiltinKind {
@@ -523,13 +529,19 @@ impl BuiltinKind {
             BuiltinKind::Println => "io::println",
             BuiltinKind::Eprintln => "io::eprintln",
             BuiltinKind::Str => "str",
+            BuiltinKind::Format => "format",
             BuiltinKind::Abort => "abort",
             BuiltinKind::Exit => "exit",
             BuiltinKind::Some => "Some",
             BuiltinKind::Ok => "Ok",
             BuiltinKind::Err => "Err",
-            BuiltinKind::HardwareThreads => "thread::hardware_threads",
-            BuiltinKind::SleepMs => "thread::sleep_ms",
+            BuiltinKind::IoReadFile => "__levy_io_read_file",
+            BuiltinKind::IoWriteFile => "__levy_io_write_file",
+            BuiltinKind::IoAppendFile => "__levy_io_append_file",
+            BuiltinKind::IoReadLine => "__levy_io_read_line",
+            BuiltinKind::StrParseF64 => "__levy_str_parse_f64",
+            BuiltinKind::ThreadHardwareThreads => "__levy_thread_hardware_threads",
+            BuiltinKind::ThreadSleepMs => "__levy_thread_sleep_ms",
         }
     }
 }

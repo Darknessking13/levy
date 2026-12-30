@@ -270,6 +270,19 @@ void levy_dyn_append(levy_ctx *ctx, unsigned char *hdr, const void *src,
     }
 }
 
+void levy_dyn_append_bytes(levy_ctx *ctx, unsigned char *hdr, const void *src,
+                           int64_t src_len, const char *file, int line) {
+    if (!hdr || src_len <= 0 || src == NULL) return;
+    int64_t len = levy_dyn_len(hdr);
+    if (src_len > INT64_MAX - len) levy_capacity_abort(file, line);
+    int64_t new_len = len + src_len;
+    levy_dyn_reserve(ctx, hdr, 1u, new_len, LEVY_DYN_GROW, file, line);
+    unsigned char *data = (unsigned char *)levy_dyn_data(hdr);
+    if (!data) levy_capacity_abort(file, line);
+    memcpy(data + (size_t)len, src, (size_t)src_len);
+    levy_dyn_set_len(hdr, new_len);
+}
+
 void levy_dyn_pop(levy_ctx *ctx, unsigned char *hdr, void *out,
                   size_t elem_size, int mode, const char *file, int line) {
     int64_t len = levy_dyn_len(hdr);
@@ -1422,4 +1435,173 @@ void levy_run_global_ctors(levy_ctx *ctx) {
 void levy_bail_missing_abort(int target) {
     fprintf(stderr, "levy runtime error: uncaught bail target %d\n", target);
     abort();
+}
+
+/* ------------------------------------------------------------------ */
+/* Minimal std-library runtime primitives (M16)                        */
+/* ------------------------------------------------------------------ */
+
+static int64_t levy_io_status_from_errno(int e) {
+    if (e == ENOENT) return 1;
+    if (e == EACCES || e == EPERM) return 2;
+    return 3;
+}
+
+static char *levy_slice_to_cstr(levy_slice s) {
+    if (s.len < 0) return NULL;
+    size_t n = (size_t)s.len;
+    char *buf = (char *)malloc(n + 1u);
+    if (!buf) return NULL;
+    if (n > 0 && s.data != NULL) memcpy(buf, s.data, n);
+    buf[n] = '\0';
+    return buf;
+}
+
+int64_t levy_io_read_file(levy_ctx *ctx, levy_slice path, unsigned char *hdr,
+                          const char *file, int line) {
+    if (!hdr) return 3;
+    char *p = levy_slice_to_cstr(path);
+    if (!p) return 3;
+    FILE *f = fopen(p, "rb");
+    if (!f) {
+        int64_t st = levy_io_status_from_errno(errno);
+        free(p);
+        return st;
+    }
+    free(p);
+    unsigned char chunk[4096];
+    for (;;) {
+        size_t got = fread(chunk, 1, sizeof chunk, f);
+        if (got > 0) levy_dyn_append_bytes(ctx, hdr, chunk, (int64_t)got, file, line);
+        if (got < sizeof chunk) {
+            if (ferror(f)) {
+                (void)fclose(f);
+                return 3;
+            }
+            break;
+        }
+    }
+    if (fclose(f) != 0) return 3;
+    return 0;
+}
+
+int64_t levy_io_write_file(levy_ctx *ctx, levy_slice path, levy_slice data,
+                           const char *file, int line) {
+    (void)ctx; (void)file; (void)line;
+    char *p = levy_slice_to_cstr(path);
+    if (!p) return 3;
+    FILE *f = fopen(p, "wb");
+    if (!f) {
+        int64_t st = levy_io_status_from_errno(errno);
+        free(p);
+        return st;
+    }
+    free(p);
+    if (data.len > 0 && data.data != NULL) {
+        size_t n = (size_t)data.len;
+        if (fwrite(data.data, 1, n, f) != n) {
+            (void)fclose(f);
+            return 3;
+        }
+    }
+    if (fclose(f) != 0) return 3;
+    return 0;
+}
+
+int64_t levy_io_append_file(levy_ctx *ctx, levy_slice path, levy_slice data,
+                            const char *file, int line) {
+    (void)ctx; (void)file; (void)line;
+    char *p = levy_slice_to_cstr(path);
+    if (!p) return 3;
+    FILE *f = fopen(p, "ab");
+    if (!f) {
+        int64_t st = levy_io_status_from_errno(errno);
+        free(p);
+        return st;
+    }
+    free(p);
+    if (data.len > 0 && data.data != NULL) {
+        size_t n = (size_t)data.len;
+        if (fwrite(data.data, 1, n, f) != n) {
+            (void)fclose(f);
+            return 3;
+        }
+    }
+    if (fclose(f) != 0) return 3;
+    return 0;
+}
+
+int64_t levy_io_read_line(levy_ctx *ctx, unsigned char *hdr,
+                          const char *file, int line) {
+    if (!hdr) return 3;
+    int c = fgetc(stdin);
+    if (c == EOF) {
+        if (ferror(stdin)) return 3;
+        return 0;
+    }
+    while (c != EOF && c != '\n') {
+        unsigned char b = (unsigned char)c;
+        levy_dyn_append_bytes(ctx, hdr, &b, 1, file, line);
+        c = fgetc(stdin);
+    }
+    if (c == EOF && ferror(stdin)) return 3;
+    return 0;
+}
+
+int64_t levy_str_parse_f64(levy_slice s, double *out, const char *file, int line) {
+    (void)file; (void)line;
+    if (!out) return 2;
+    if (s.len <= 0) return 1;
+    if (s.data == NULL) return 2;
+    const unsigned char *d = (const unsigned char *)s.data;
+    size_t n = (size_t)s.len;
+    size_t i = 0;
+    if (i < n && (d[i] == '+' || d[i] == '-')) i++;
+    size_t mant_digits = 0;
+    while (i < n && d[i] >= '0' && d[i] <= '9') { i++; mant_digits++; }
+    if (i < n && d[i] == '.') {
+        i++;
+        while (i < n && d[i] >= '0' && d[i] <= '9') { i++; mant_digits++; }
+    }
+    if (mant_digits == 0) return 2;
+    if (i < n && (d[i] == 'e' || d[i] == 'E')) {
+        i++;
+        if (i < n && (d[i] == '+' || d[i] == '-')) i++;
+        size_t exp_digits = 0;
+        while (i < n && d[i] >= '0' && d[i] <= '9') { i++; exp_digits++; }
+        if (exp_digits == 0) return 2;
+    }
+    if (i != n) return 2;
+    char *buf = levy_slice_to_cstr(s);
+    if (!buf) return 3;
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(buf, &end);
+    int e = errno;
+    int ok = (end == buf + n);
+    free(buf);
+    if (!ok) return 2;
+    if (e == ERANGE) return 3;
+    *out = v;
+    return 0;
+}
+
+int64_t levy_hardware_threads(void) {
+#if defined(__unix__) || defined(__APPLE__)
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 0) return (int64_t)n;
+#endif
+    return 1;
+}
+
+void levy_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+#if defined(__unix__) || defined(__APPLE__)
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000);
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) {}
+#else
+    (void)ms;
+#endif
 }

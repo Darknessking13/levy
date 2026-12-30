@@ -1,0 +1,69 @@
+import std::io;
+import std::str;
+import std::arr;
+
+enum EvalErr { BadToken([+]u8), DivByZero }
+
+struct Lexer {
+    tokens: [+][:]const u8,
+    pos: i64,
+}
+
+fn eval_top(line: [:]const u8) -> i64 ! EvalErr {
+    var lex = Lexer { tokens: str::words(line), pos: 0 };
+    defer io::println("eval_top finished cleanup");
+    let val = eval_sum(&lex);
+    return Ok(val);
+}
+
+fn eval_sum(lex: &Lexer) -> i64 {
+    defer io::println("eval_sum leaving");
+    var acc = eval_term(lex);
+    while lex.pos < lex.tokens.len {
+        let op = lex.tokens[lex.pos];
+        if str::eq(op, "+") {
+            lex.pos += 1;
+            acc += eval_term(lex);
+        } else if str::eq(op, "/") {
+            lex.pos += 1;
+            let rhs = eval_term(lex);
+            if rhs == 0 {
+                bail Err(EvalErr.DivByZero) to eval_top;
+            }
+            acc /= rhs;
+        } else {
+            break;
+        }
+    }
+    return acc;
+}
+
+fn eval_term(lex: &Lexer) -> i64 {
+    if lex.pos >= lex.tokens.len {
+        bail Err(EvalErr.BadToken(str("<eof>"))) to eval_top;
+    }
+    let tok = lex.tokens[lex.pos];
+    lex.pos += 1;
+    return str::parse_i64(tok) ?? bail Err(EvalErr.BadToken(str(tok))) to eval_top;
+}
+
+fn main() {
+    let cases = ["30 / 2 + 5", "10 / 0"];
+    let valid_count = arr::fold(cases, 0, |acc, line| {
+        match eval_top(*line) {
+            Ok(v) => {
+                io::println(str("ok: ", v));
+                acc + 1
+            },
+            Err(EvalErr.DivByZero) => {
+                io::println("err: division by zero");
+                acc
+            },
+            Err(EvalErr.BadToken(t)) => {
+                io::println(str("err: bad token ", t));
+                acc
+            },
+        }
+    });
+    io::println(str("succeeded: ", valid_count));
+}

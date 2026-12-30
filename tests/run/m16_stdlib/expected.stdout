@@ -1,0 +1,10 @@
+check.threads=true
+check.sleep=ok
+check.trim=true
+check.split=true
+check.sort=true
+check.map=[8, -2, 6, 4]
+check.fold=8
+check.find=2
+check.parse=true
+check.parsef=true

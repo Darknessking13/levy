@@ -7,7 +7,7 @@ use levy_diag::{Diagnostic, Span};
 use std::collections::{HashMap, HashSet};
 use levy_ast::Purity;
 use levy_sema::types::{
-    BuiltinKind, CheckedProgram, DefKind, FnInfo, FnLinkage, IntTy, LocalId, Resolution, Ty,
+    BuiltinKind, CheckedProgram, DefKind, FnInfo, FnLinkage, IntTy, LocalId, Resolution, SeqKindTy, Ty,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -541,7 +541,7 @@ pub enum IrExprKind {
     Binary { op: BinOp, lhs: Box<IrExpr>, rhs: Box<IrExpr> },
     Cast { expr: Box<IrExpr>, from: IrType, to: IrType, mode: CastMode },
     Call { def_id: u32, args: Vec<IrExpr>, dst_stack: Option<u32> },
-    Builtin { kind: BuiltinKind, args: Vec<IrExpr> },
+    Builtin { kind: BuiltinKind, args: Vec<IrExpr>, stack: u32 },
     If { cond: Box<IrExpr>, then_block: IrBlock, else_branch: Option<Box<IrExpr>> },
     Block(IrBlock),
     Zero,
@@ -844,7 +844,7 @@ fn dump_expr_inline(e: &IrExpr) -> String {
             def_id,
             args.iter().map(dump_expr_inline).collect::<Vec<_>>().join(", ")
         ),
-        IrExprKind::Builtin { kind, args } => format!(
+        IrExprKind::Builtin { kind, args, .. } => format!(
             "{}[{}]",
             kind.name(),
             args.iter().map(dump_expr_inline).collect::<Vec<_>>().join(", ")
@@ -4477,18 +4477,110 @@ impl<'a> Lower<'a> {
                                     iargs.push(self.lower_expr(module, *a)?);
                                 }
                             }
-                            IrExprKind::Builtin { kind: b, args: iargs }
+                            IrExprKind::Builtin { kind: b, args: iargs, stack: 0 }
                         }
-                        BuiltinKind::Str
-                        | BuiltinKind::Abort
-                        | BuiltinKind::Exit
-                        | BuiltinKind::HardwareThreads
-                        | BuiltinKind::SleepMs => {
+                        BuiltinKind::Str => {
                             let mut iargs = Vec::new();
                             for a in args {
                                 iargs.push(self.lower_expr(module, a)?);
                             }
-                            IrExprKind::Builtin { kind: b, args: iargs }
+                            let stack = self.dest_stack.unwrap_or(self.current_temp_stack);
+                            IrExprKind::Builtin { kind: b, args: iargs, stack }
+                        }
+                        BuiltinKind::Format => {
+                            let mut iargs = Vec::new();
+                            let u8_dyn = Ty::ArraySeq {
+                                elem: Box::new(Ty::Int(IntTy::U8)),
+                                kind: SeqKindTy::Grow,
+                            };
+                            let out_ty = Ty::Ref { is_const: false, inner: Box::new(u8_dyn) };
+                            for (i, a) in args.iter().enumerate() {
+                                if i == 0 {
+                                    iargs.push(self.lower_expr_as(module, *a, &out_ty)?);
+                                } else {
+                                    iargs.push(self.lower_expr(module, *a)?);
+                                }
+                            }
+                            IrExprKind::Builtin { kind: b, args: iargs, stack: 0 }
+                        }
+                        BuiltinKind::Abort | BuiltinKind::Exit => {
+                            let mut iargs = Vec::new();
+                            for a in args {
+                                iargs.push(self.lower_expr(module, a)?);
+                            }
+                            IrExprKind::Builtin { kind: b, args: iargs, stack: 0 }
+                        }
+                        BuiltinKind::IoReadFile => {
+                            let u8_slice = Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) };
+                            let u8_dyn = Ty::ArraySeq {
+                                elem: Box::new(Ty::Int(IntTy::U8)),
+                                kind: SeqKindTy::Grow,
+                            };
+                            let out_ty = Ty::Ref { is_const: false, inner: Box::new(u8_dyn) };
+                            let mut iargs = Vec::new();
+                            for (i, a) in args.iter().enumerate() {
+                                if i == 0 {
+                                    iargs.push(self.lower_expr_as(module, *a, &u8_slice)?);
+                                } else if i == 1 {
+                                    iargs.push(self.lower_expr_as(module, *a, &out_ty)?);
+                                } else {
+                                    iargs.push(self.lower_expr(module, *a)?);
+                                }
+                            }
+                            IrExprKind::Builtin { kind: b, args: iargs, stack: 0 }
+                        }
+                        BuiltinKind::IoWriteFile | BuiltinKind::IoAppendFile => {
+                            let u8_slice = Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) };
+                            let mut iargs = Vec::new();
+                            for (i, a) in args.iter().enumerate() {
+                                if i < 2 {
+                                    iargs.push(self.lower_expr_as(module, *a, &u8_slice)?);
+                                } else {
+                                    iargs.push(self.lower_expr(module, *a)?);
+                                }
+                            }
+                            IrExprKind::Builtin { kind: b, args: iargs, stack: 0 }
+                        }
+                        BuiltinKind::IoReadLine => {
+                            let u8_dyn = Ty::ArraySeq {
+                                elem: Box::new(Ty::Int(IntTy::U8)),
+                                kind: SeqKindTy::Grow,
+                            };
+                            let out_ty = Ty::Ref { is_const: false, inner: Box::new(u8_dyn) };
+                            let mut iargs = Vec::new();
+                            for (i, a) in args.iter().enumerate() {
+                                if i == 0 {
+                                    iargs.push(self.lower_expr_as(module, *a, &out_ty)?);
+                                } else {
+                                    iargs.push(self.lower_expr(module, *a)?);
+                                }
+                            }
+                            IrExprKind::Builtin { kind: b, args: iargs, stack: 0 }
+                        }
+                        BuiltinKind::StrParseF64 => {
+                            let u8_slice = Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) };
+                            let f64_out = Ty::Ref {
+                                is_const: false,
+                                inner: Box::new(Ty::Float(levy_sema::types::FloatTy::F64)),
+                            };
+                            let mut iargs = Vec::new();
+                            for (i, a) in args.iter().enumerate() {
+                                if i == 0 {
+                                    iargs.push(self.lower_expr_as(module, *a, &u8_slice)?);
+                                } else if i == 1 {
+                                    iargs.push(self.lower_expr_as(module, *a, &f64_out)?);
+                                } else {
+                                    iargs.push(self.lower_expr(module, *a)?);
+                                }
+                            }
+                            IrExprKind::Builtin { kind: b, args: iargs, stack: 0 }
+                        }
+                        BuiltinKind::ThreadHardwareThreads | BuiltinKind::ThreadSleepMs => {
+                            let mut iargs = Vec::new();
+                            for a in args {
+                                iargs.push(self.lower_expr(module, a)?);
+                            }
+                            IrExprKind::Builtin { kind: b, args: iargs, stack: 0 }
                         }
                         BuiltinKind::Some => {
                             let inner_ty = match node_ty.strip_refined() {

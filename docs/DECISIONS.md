@@ -562,3 +562,62 @@ longer exercised an unimplemented feature. A separate follow-up commit retargets
 the diagnostic snapshot to an unsupported M6 `impl` block (`impl Foo { ... }`)
 with the same E1009 shape, preserving the regression without weakening or
 skipping it.
+
+
+## M16 standard library implementation notes (landed)
+
+- Standard modules are resolved to shipped Levy sources rather than builtin
+  stubs. `Loader::ensure_std` searches `LEVY_STD_DIR`, the compiler source tree
+  (`CARGO_MANIFEST_DIR/../../std`), executable-relative locations, cwd, and
+  root ancestors for `std/<name>.levy`, then loads it as module path `["std",
+  name]`. `std::{io,str,arr,thread}` therefore type-check, analyze, lower, and
+  compile like user modules.
+- Minimal compiler-recognized hidden builtins (`__levy_io_print`,
+  `__levy_io_println`, `__levy_io_eprintln`, `__levy_io_read_file`,
+  `__levy_io_write_file`, `__levy_io_append_file`, `__levy_io_read_line`,
+  `__levy_str_parse_f64`, `__levy_thread_hardware_threads`,
+  `__levy_thread_sleep_ms`) back the real Levy std wrappers where no M0–M10
+  language primitive exists. Public `format(out: &[+]u8, args...) -> ()` is
+  compiler-recognized alongside variadic `str`. Hidden status codes are
+  translated to `Ok`/`Err(IoErr.*)` and `Ok`/`Err(ParseErr.*)` in
+  `std/io.levy` and `std/str.levy`; `std::thread` uses CPU-count and
+  `nanosleep` primitives only.
+- `str` now has semantic return type `[+]u8` (grow-only byte buffer) and
+  `format` appends into an existing `&[+]u8`. Codegen uses a shared
+  `levy_builder` that targets either a growable dynamic header or a fixed
+  character buffer; its append helpers route dynamic output through
+  `levy_dyn_append_bytes` in one reserve per append, removing the old
+  1024-byte truncation for `str`/`format` while retaining fixed-buffer
+  formatting for unwrap-failure diagnostics. `IR Builtin` carries the
+  destination stack id for `str` without changing IR dump text.
+- Byte-array formatting decision: growable `[+]u8` values (string builders and
+  `std::io` read results) render as raw bytes in `str`/`format`, matching
+  string semantics; fixed `[u8; N]` and bounded arrays retain the existing
+  `[65, 66, 67]` debug-list output verified by the existing arrays fixture.
+  Existing suite behavior is preserved.
+- Generic call unification now understands array/array-seq-to-slice coercion
+  and `&array`-to-slice coercion (and `unify_generic_param` mirrors
+  `can_coerce`), allowing §10.4 `arr::fold(cases, ...)` and `arr::sort(&dyn,
+  ...)` to infer `T` consistently.
+- The exact IR snapshot `tests/codegen/hello/expected.ir` is retargeted in a
+  separate documented commit because real `std::io` lowering replaces the old
+  builtin stub shape; the test still emits IR, builds the hello binary, runs
+  it, and asserts `hello, Levy!` without weakening.
+- Known limits: M14 thread spawning/queues and M15 FFI remain unavailable, so
+  `std::thread` provides only `hardware_threads`/`sleep_ms`; `std::io`
+  `read_line` treats clean EOF as an empty successful line because `IoErr` has
+  no EOF variant; `pure` annotations on query helpers await M11.
+
+## M16 integration reconciliation (with M11/M13/M14/M15)
+
+- M16's real `std::io`/`std::str`/`std::arr`/`std::thread` wrappers replace the
+  earlier builtin-stub paths; duplicate legacy builtin variants for
+  `hardware_threads`/`sleep_ms` were removed in favor of the hidden
+  `__levy_thread_*` intrinsics used by `std/thread.levy`.
+- Codegen reconciled M16's dynamic `levy_builder` formatting with the
+  M13/M14/M15 aggregate kinds (`Optional` niche layout, `Handle`, `Pool`,
+  `Queue`/`Sender`/`Receiver`, `Thread`) and kept both the fixed-buffer append
+  helpers and the new builder helpers.
+- `runtime/levy_rt.c` keeps the M14/M15 pthread/Windows/setjmp preamble plus
+  M16's std primitives and dynamic byte append. Sanitizer fixture commands link
+  with `-pthread -lm`.

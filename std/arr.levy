@@ -1,8 +1,111 @@
-// std::arr — generic helpers; full Levy implementation lands in M16.
+// std::arr — real Levy generic array helpers using M10 generics/closures.
 
-pub fn swap[T](a: &T, b: &T);
-pub fn find[T, F: fn(&const T) -> bool](xs: [:]const T, pred: F) -> i64?;
-pub fn filter[T, F: fn(&const T) -> bool](xs: [:]const T, pred: F) -> [+]T;
-pub fn map[T, U, F: fn(&const T) -> U](xs: [:]const T, f: F) -> [+]U;
-pub fn fold[T, A, F: fn(A, &const T) -> A](xs: [:]const T, init: A, f: F) -> A;
-pub fn sort[T, F: fn(&const T, &const T) -> bool](xs: [:]T, less: F);
+pub fn swap[T](a: &T, b: &T) {
+    let tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+pub fn find[T, F: fn(&const T) -> bool](xs: [:]const T, pred: F) -> i64? {
+    var i: i64 = 0;
+    while i < xs.len {
+        if pred(&const xs[i]) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    return null;
+}
+
+pub fn filter[T, F: fn(&const T) -> bool](xs: [:]const T, pred: F) -> [+]T {
+    var out: [+]T = [];
+    var i: i64 = 0;
+    while i < xs.len {
+        if pred(&const xs[i]) {
+            out.push(xs[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn map[T, U, F: fn(&const T) -> U](xs: [:]const T, f: F) -> [+]U {
+    var out: [+]U = [];
+    var i: i64 = 0;
+    while i < xs.len {
+        out.push(f(&const xs[i]));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn fold[T, A, F: fn(A, &const T) -> A](xs: [:]const T, init: A, f: F) -> A {
+    var acc: A = init;
+    var i: i64 = 0;
+    while i < xs.len {
+        acc = f(acc, &const xs[i]);
+        i += 1;
+    }
+    return acc;
+}
+
+pub fn sort[T, F: fn(&const T, &const T) -> bool](xs: [:]T, less: F) {
+    let n = xs.len;
+    if n < 2 {
+        return;
+    }
+    var start: i64 = n / 2 - 1;
+    while start >= 0 {
+        var root: i64 = start;
+        while true {
+            let child = root * 2 + 1;
+            if child >= n {
+                break;
+            }
+            var pick = root;
+            if less(&const xs[pick], &const xs[child]) {
+                pick = child;
+            }
+            if child + 1 < n && less(&const xs[pick], &const xs[child + 1]) {
+                pick = child + 1;
+            }
+            if pick == root {
+                break;
+            }
+            let tmp = xs[root];
+            xs[root] = xs[pick];
+            xs[pick] = tmp;
+            root = pick;
+        }
+        start -= 1;
+    }
+    var end: i64 = n - 1;
+    while end > 0 {
+        let tmp = xs[0];
+        xs[0] = xs[end];
+        xs[end] = tmp;
+        end -= 1;
+        let size = end + 1;
+        var root: i64 = 0;
+        while true {
+            let child = root * 2 + 1;
+            if child >= size {
+                break;
+            }
+            var pick = root;
+            if less(&const xs[pick], &const xs[child]) {
+                pick = child;
+            }
+            if child + 1 < size && less(&const xs[pick], &const xs[child + 1]) {
+                pick = child + 1;
+            }
+            if pick == root {
+                break;
+            }
+            let t2 = xs[root];
+            xs[root] = xs[pick];
+            xs[pick] = t2;
+            root = pick;
+        }
+    }
+}
