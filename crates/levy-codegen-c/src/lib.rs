@@ -197,12 +197,14 @@ impl<'a> Gen<'a> {
         s.push_str("#include <stdint.h>\n");
         s.push_str("#include <stdbool.h>\n");
         s.push_str("#include <limits.h>\n");
-        s.push_str("#include <inttypes.h>\n\n");
+        s.push_str("#include <inttypes.h>\n#include <math.h>\n\n");
         if self.opts.release {
             s.push_str("/* release build: wrapping arithmetic, no debug overflow checks */\n");
-            s.push_str("#ifdef LEVY_DEBUG\n#undef LEVY_DEBUG\n#endif\n\n");
+            s.push_str("#ifdef LEVY_DEBUG\n#undef LEVY_DEBUG\n#endif\n");
+            s.push_str("#define LEVY_CHECKS 0\n\n");
         } else {
-            s.push_str("#define LEVY_DEBUG 1\n\n");
+            s.push_str("#define LEVY_DEBUG 1\n");
+            s.push_str("#define LEVY_CHECKS 1\n\n");
         }
         s.push_str(&format!(
             "const uint32_t levy_contract_mode = {};\n",
@@ -216,6 +218,7 @@ impl<'a> Gen<'a> {
         s.push_str("const size_t levy_contracts_len = 0;\n\n");
         s.push_str(&self.common_helpers());
         s.push_str(&self.arith_helpers());
+        s.push_str(&self.cast_helpers());
         // String literals.
         for (i, bytes) in self.prog.strings.iter().enumerate() {
             s.push_str(&format!("static const unsigned char levy_str_{}[] = {{", i));
@@ -324,6 +327,13 @@ static inline int levy_buf_append_f32(char *dst, size_t cap, int pos, float v) {
     if (n < 0) return pos;
     if ((size_t)n >= cap - (size_t)pos) return (int)(cap - 1u);
     return pos + n;
+}
+
+static inline double levy_fmod_euclid(double a, double b, const char *file, int line) {
+    if (b == 0.0) levy_divzero_abort(file, line);
+    double r = fmod(a, b);
+    if (r < 0.0) r += fabs(b);
+    return r;
 }
 
 static inline int levy_buf_append_char(char *dst, size_t cap, int pos, uint32_t c) {
@@ -557,6 +567,97 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 "static inline {ty} levy_mod_{suf}({ty} a, {ty} b, const char *file, int line) {{\n  if (b == 0) levy_divzero_abort(file, line);\n  return ({ty})(a % b);\n}}\n"
             ));
         }
+        s
+    }
+
+    fn cast_helpers(&self) -> String {
+        let ints: [(&str, &str, &str, &str, &str, bool, u32); 10] = [
+            ("i8", "int8_t", "uint8_t", "INT8_MIN", "INT8_MAX", true, 8),
+            ("i16", "int16_t", "uint16_t", "INT16_MIN", "INT16_MAX", true, 16),
+            ("i32", "int32_t", "uint32_t", "INT32_MIN", "INT32_MAX", true, 32),
+            ("i64", "int64_t", "uint64_t", "INT64_MIN", "INT64_MAX", true, 64),
+            ("isize", "intptr_t", "uintptr_t", "INTPTR_MIN", "INTPTR_MAX", true, 64),
+            ("u8", "uint8_t", "uint8_t", "0", "UINT8_MAX", false, 8),
+            ("u16", "uint16_t", "uint16_t", "0", "UINT16_MAX", false, 16),
+            ("u32", "uint32_t", "uint32_t", "0", "UINT32_MAX", false, 32),
+            ("u64", "uint64_t", "uint64_t", "0", "UINT64_MAX", false, 64),
+            ("usize", "uintptr_t", "uintptr_t", "0", "UINTPTR_MAX", false, 64),
+        ];
+        let mut s = String::new();
+        s.push_str("static inline _Noreturn void levy_cast_abort(const char *file, int line) {\n");
+        s.push_str("    levy_slice m; m.data = (void *)\"numeric cast out of range\"; m.len = 25;\n");
+        s.push_str("    levy_runtime_abort(m, file, line);\n    abort();\n}\n\n");
+        // Integer -> integer casts.
+        for (fs, fty, futy, _fmn, _fmx, fsigned, fbits) in ints.iter().copied() {
+            for (ts, tty, tuty, tmn, tmx, tsigned, tbits) in ints.iter().copied() {
+                let _ = futy;
+                let sv_decl = if fsigned { format!("int64_t sv = (int64_t)v;") } else { "int64_t sv = 0;".to_string() };
+                let uv_decl = if fsigned { "uint64_t uv = (uint64_t)(int64_t)v;".to_string() } else { "uint64_t uv = (uint64_t)v;".to_string() };
+                let check = if tsigned {
+                    if fsigned {
+                        format!("if (check && (sv < ({})) ) levy_cast_abort(f, l);\n    if (check && (sv > ({}))) levy_cast_abort(f, l);", tmn, tmx)
+                    } else {
+                        format!("if (check && (uv > (uint64_t)({}))) levy_cast_abort(f, l);", tmx)
+                    }
+                } else if fsigned {
+                    if tbits == 64 {
+                        "if (check && sv < 0) levy_cast_abort(f, l);".to_string()
+                    } else {
+                        format!("if (check && (sv < 0 || uv > (uint64_t)({}))) levy_cast_abort(f, l);", tmx)
+                    }
+                } else {
+                    if tbits < fbits {
+                        format!("if (check && (uv > (uint64_t)({}))) levy_cast_abort(f, l);", tmx)
+                    } else {
+                        "(void)check; check = false;".to_string()
+                    }
+                };
+                let ret = if tsigned {
+                    format!("{tuty} w = ({tuty})uv; {tty} out; memcpy(&out, &w, sizeof out); return out;")
+                } else {
+                    format!("return ({tty})uv;")
+                };
+                s.push_str(&format!(
+                    "static inline {tty} levy_cast_{fs}_{ts}({fty} v, bool check, const char *f, int l) {{\n    (void)f; (void)l; (void)check;\n    {sv_decl}\n    {uv_decl}\n    (void)sv; (void)uv;\n    {check}\n    {ret}\n}}\n"
+                ));
+            }
+        }
+        // Float -> integer: saturating, NaN -> 0 (author decision).
+        for (ffs, ffty) in [("f32", "float"), ("f64", "double")] {
+            for (ts, tty, _tuty, tmn, tmx, tsigned, _) in ints.iter().copied() {
+                let lo = if tsigned { format!("(long double)({})", tmn) } else { "(long double)0".to_string() };
+                let hi = format!("(long double)({})", tmx);
+                let conv = if tsigned { "return (T)(int64_t)v;" } else { "return (T)(uint64_t)v;" }.replace("T", tty);
+                s.push_str(&format!(
+                    "static inline {tty} levy_cast_{ffs}_{ts}({ffty} v, bool check, const char *f, int l) {{\n    (void)check; (void)f; (void)l;\n    if (v != v) return ({tty})0;\n    if ((long double)v <= {lo}) return ({tty})({tmn});\n    if ((long double)v >= {hi}) return ({tty})({tmx});\n    {conv}\n}}\n"
+                ));
+            }
+        }
+        // Integer -> float.
+        for (fs, fty, _, _, _, _, _) in ints.iter().copied() {
+            for (tfs, tfty) in [("f32", "float"), ("f64", "double")] {
+                s.push_str(&format!(
+                    "static inline {tfty} levy_cast_{fs}_{tfs}({fty} v, bool check, const char *f, int l) {{\n    (void)check; (void)f; (void)l; return ({tfty})v;\n}}\n"
+                ));
+            }
+        }
+        for (fs, fty) in [("f32", "float"), ("f64", "double")] {
+            for (ts, tty) in [("f32", "float"), ("f64", "double")] {
+                s.push_str(&format!(
+                    "static inline {tty} levy_cast_{fs}_{ts}({fty} v, bool check, const char *f, int l) {{\n    (void)check; (void)f; (void)l; return ({tty})v;\n}}\n"
+                ));
+            }
+        }
+        // Bool conversions.
+        for (ts, tty, _, _, _, _, _) in ints.iter().copied() {
+            s.push_str(&format!("static inline {tty} levy_cast_bool_{ts}(bool v, bool check, const char *f, int l) {{ (void)check; (void)f; (void)l; return ({tty})(v ? 1 : 0); }}\n"));
+            s.push_str(&format!("static inline bool levy_cast_{ts}_bool({tty} v, bool check, const char *f, int l) {{ (void)check; (void)f; (void)l; return v != 0; }}\n"));
+        }
+        for (fs, fty) in [("f32", "float"), ("f64", "double")] {
+            s.push_str(&format!("static inline bool levy_cast_{fs}_bool({fty} v, bool check, const char *f, int l) {{ (void)check; (void)f; (void)l; return v != 0.0; }}\n"));
+            s.push_str(&format!("static inline {fty} levy_cast_bool_{fs}(bool v, bool check, const char *f, int l) {{ (void)check; (void)f; (void)l; return v ? 1.0 : 0.0; }}\n"));
+        }
+        s.push('\n');
         s
     }
 
@@ -977,14 +1078,23 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     self.calc_binary_expr(*op, e.ty, lt, &ltmp, rt, &rtmp, depth, &mut pre)
                 }
             }
-            IrExprKind::Cast { expr, from, to, checked: _ } => {
+            IrExprKind::Cast { expr, from, to, mode } => {
                 let inner = self.emit_expr(expr, depth);
                 pre.extend(inner.pre);
-                // Debug range checks are intentionally conservative: C casts
-                // are well-defined for unsigned destinations and implementation-
-                // defined (two's-complement on supported targets) otherwise.
-                let _ = from;
-                format!("(({})({}))", c_type(*to), inner.code)
+                let f = type_suffix(*from);
+                let t = type_suffix(*to);
+                let check = match mode {
+                    levy_ir::CastMode::As => "LEVY_CHECKS != 0",
+                    levy_ir::CastMode::AlwaysChecked => "true",
+                    levy_ir::CastMode::AlwaysWrap => "false",
+                };
+                if matches!(from, IrType::CPtr | IrType::SliceU8 | IrType::Unit | IrType::Never)
+                    || matches!(to, IrType::CPtr | IrType::SliceU8 | IrType::Unit | IrType::Never)
+                {
+                    format!("(({})({}))", c_type(*to), inner.code)
+                } else {
+                    format!("levy_cast_{}_{}(({})({}), {}, __FILE__, __LINE__)", f, t, c_type(*from), inner.code, check)
+                }
             }
             IrExprKind::Call { def_id, args } => {
                 let mut arg_codes = Vec::new();
@@ -1334,8 +1444,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 let base = if op == BinOp::Div { "div" } else { "mod" };
                 if ty.is_float() {
                     if op == BinOp::Rem {
-                        // Floats have no C `%`; use fmod-equivalent check-free fallback.
-                        return format!("(0.0)");
+                        return format!("(({})(levy_fmod_euclid((double)({}), (double)({}), __FILE__, __LINE__)))", ct, a, b);
                     }
                     pre.push(Self::line(
                         depth,

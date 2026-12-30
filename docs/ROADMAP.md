@@ -377,7 +377,8 @@ without rework. Two small adjustments are recommended and used in this project:
 
 ## Session status
 
-- M0–M5 implemented in this session (see README/ARCHITECTURE and test output).
-- M6+ not started; their constructs parse into the AST and are rejected with
-  span-bearing "not yet implemented (milestone ...)" diagnostics where they
-  reach sema/IR/codegen.
+- M0–M5 implemented and tested; author-decision pass landed after M5.
+- M6–M18 not completed in the continuation run; see `docs/PROGRESS.md` for the
+  exact partial state and blocking architecture work.
+- Remaining constructs parse into the AST and are rejected with span-bearing
+  "not yet implemented (milestone ...)" diagnostics where they reach sema/IR.

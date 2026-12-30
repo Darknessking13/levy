@@ -1,0 +1,4 @@
+fn main() {
+    let a: i64 = 300;
+    let b: i8 = a as i8;
+}

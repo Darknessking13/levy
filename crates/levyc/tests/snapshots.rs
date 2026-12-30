@@ -198,3 +198,54 @@ fn cli_help_and_errors() {
     );
     let _ = Path::new("");
 }
+
+
+#[test]
+fn run_casts_fixture() {
+    let rel = "tests/run/casts";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_checked_cast_traps_in_debug() {
+    let rel = "tests/run/cast_trap";
+    let out = run_fixture(rel);
+    assert!(!out.status.success(), "checked cast should trap in debug builds");
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stderr")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
+}
+
+#[test]
+fn module_root_levy_toml_discovery_and_override() {
+    let dir = "/tmp/opencode/levy-root-test";
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(format!("{}/sub", dir)).unwrap();
+    std::fs::write(format!("{}/levy.toml", dir), "").unwrap();
+    std::fs::write(format!("{}/util.levy", dir), "pub fn answer() -> i32 { 7 }\n").unwrap();
+    std::fs::write(
+        format!("{}/sub/main.levy", dir),
+        "import util;\nimport std::io;\nfn main() { io::println(str(util::answer())); }\n",
+    ).unwrap();
+    for extra in [Vec::<&str>::new(), vec!["--root", dir]] {
+        let mut cmd = levyc();
+        cmd.arg("run").arg(format!("{}/sub/main.levy", dir));
+        for a in extra { cmd.arg(a); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "root test failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn contract_mode_defaults_by_build() {
+    let debug = levyc().arg("check").arg("examples/01_hello.levy").arg("--emit-c").output().unwrap();
+    assert!(debug.status.success());
+    assert!(String::from_utf8_lossy(&debug.stdout).contains("levy:contracts=full"));
+    let release = levyc().arg("check").arg("examples/01_hello.levy").arg("--release").arg("--emit-c").output().unwrap();
+    assert!(release.status.success());
+    assert!(String::from_utf8_lossy(&release.stdout).contains("levy:contracts=requires"));
+}

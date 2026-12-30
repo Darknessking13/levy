@@ -135,6 +135,16 @@ impl IrStmt {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastMode {
+    /// `as`: checked in debug, wrapping in release.
+    As,
+    /// `to[T](x)`: always checked.
+    AlwaysChecked,
+    /// `wrap[T](x)` and `as! T`: always wrapping.
+    AlwaysWrap,
+}
+
 #[derive(Clone, Debug)]
 pub struct IrExpr {
     pub kind: IrExprKind,
@@ -153,7 +163,7 @@ pub enum IrExprKind {
     Local(u32),
     Unary { op: UnaryOp, expr: Box<IrExpr> },
     Binary { op: BinOp, lhs: Box<IrExpr>, rhs: Box<IrExpr> },
-    Cast { expr: Box<IrExpr>, from: IrType, to: IrType, checked: bool },
+    Cast { expr: Box<IrExpr>, from: IrType, to: IrType, mode: CastMode },
     Call { def_id: u32, args: Vec<IrExpr> },
     Builtin { kind: BuiltinKind, args: Vec<IrExpr> },
     If { cond: Box<IrExpr>, then_block: IrBlock, else_branch: Option<Box<IrExpr>> },
@@ -287,9 +297,9 @@ fn dump_expr_inline(e: &IrExpr) -> String {
             op.symbol(),
             dump_expr_inline(rhs)
         ),
-        IrExprKind::Cast { expr, to, checked, .. } => format!(
-            "(cast{} {} -> {:?})",
-            if *checked { "" } else { "!" },
+        IrExprKind::Cast { expr, to, mode, .. } => format!(
+            "(cast{:?} {} -> {:?})",
+            mode,
             dump_expr_inline(expr),
             to
         ),
@@ -701,10 +711,6 @@ impl<'a> Lower<'a> {
                     self.not_impl("M9", "`??` coalescing", span);
                     return None;
                 }
-                if op == levy_ast::BinOp::Rem && matches!(node_ty.strip_refined(), Ty::Float(_)) {
-                    self.not_impl("M6", "floating-point remainder `%`", span);
-                    return None;
-                }
                 let l = self.lower_expr(module, lhs)?;
                 let r = self.lower_expr(module, rhs)?;
                 IrExprKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }
@@ -716,16 +722,42 @@ impl<'a> Lower<'a> {
                     self.unsupported_type(&tgt_ty, span);
                     return None;
                 };
+                let from = e.ty;
                 IrExprKind::Cast {
                     expr: Box::new(e),
-                    from: ty,
+                    from,
                     to,
-                    checked: kind == levy_ast::CastKind::Checked,
+                    mode: if kind == levy_ast::CastKind::Checked { CastMode::As } else { CastMode::AlwaysWrap },
                 }
             }
             levy_ast::ExprKind::Call { callee, args } => {
                 let res = self.checked.resolution(module, callee);
                 let callee_ast = self.checked.loaded.modules[module].ast.expr(callee).clone();
+                if let levy_ast::ExprKind::TypeApply { base, args: targs } = &callee_ast {
+                    let ast = &self.checked.loaded.modules[module].ast;
+                    if let levy_ast::ExprKind::Path { qual, .. } = ast.expr(*base) {
+                        if qual.len() == 1 && (qual[0].text == "to" || qual[0].text == "wrap") && targs.len() == 1 {
+                            let tynode = match ast.kind(targs[0]) {
+                                levy_ast::NodeKind::TypeArg(levy_ast::TypeArgKind::Type(t)) => Some(*t),
+                                _ => None,
+                            };
+                            if let Some(tn) = tynode {
+                                let target = self.checked.node_ty(module, tn).clone();
+                                if let Some(to) = map_ty(&target) {
+                                    if let Some(arg) = args.first() {
+                                        let e = self.lower_expr(module, *arg)?;
+                                        let from = e.ty;
+                                        let mode = if qual[0].text == "to" { CastMode::AlwaysChecked } else { CastMode::AlwaysWrap };
+                                        return Some(IrExpr { kind: IrExprKind::Cast { expr: Box::new(e), from, to, mode }, ty: to, span });
+                                    }
+                                } else {
+                                    self.unsupported_type(&target, span);
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
                 match res {
                     Resolution::Def(def) => {
                         let d = self.checked.def(def);

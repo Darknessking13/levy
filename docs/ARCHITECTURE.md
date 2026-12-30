@@ -76,3 +76,23 @@ pipeline (for example, codegen runs only after confirming an entry point).
 - `str(...)` currently uses a fixed 1024-byte local buffer in generated code;
   `std::str` real builders are an M16 deliverable.
 - Generated code is tested with `cc -std=c11 -Wall -Wextra -Werror`.
+
+
+## Planned ownership map for parallel milestones (M11–M16; not executed)
+
+This map is recorded before any parallel worktrees are created. No M11–M16
+worktree was started in this run because M6–M10 prerequisites did not land.
+
+| Milestone | Primary owner paths | Shared interfaces requiring integrator |
+|---|---|---|
+| M11 contracts | `crates/levy-sema/src/contracts.rs`, `crates/levy-analysis/src/contracts.rs`, `crates/levy-codegen-c/src/contracts.rs`, `runtime/levy_contract.c` | sema diagnostics hook, IR statement/expression hook, CLI mode plumbing |
+| M13 pools | `crates/levy-sema/src/pools.rs`, `crates/levy-analysis/src/pools.rs`, `crates/levy-codegen-c/src/pools.rs`, `runtime/levy_rt.c` pool section | aggregate layout table (M6), IR handles/pool ops, runtime header additions |
+| M14 threads/queues | `crates/levy-sema/src/flat.rs`, `crates/levy-codegen-c/src/threads.rs`, `runtime/levy_rt.c` thread/queue section | IR thread/queue ops, CLI link flags, split Sender/Receiver runtime API |
+| M15 FFI | `crates/levy-codegen-c/src/ffi.rs`, `crates/levyc/src/header.rs`, `tests/ffi/` | extern/export AST lowering, CLI `--header`, C ABI type layout |
+| M16 stdlib | `std/*.levy`, `crates/levy-sema/src/stdlib.rs` | builtin module resolution, variadic `str`/`format` lowering |
+| M12 refinements | `crates/levy-sema/src/fragment.rs`, `crates/levy-analysis/src/refinement.rs`, `crates/levy-codegen-c/src/refinement.rs` | M11 contract checks, const evaluator |
+| M17 diagnostics | `crates/levy-diag`, `tests/diagnostics/*`, diagnostic registry | all milestone diagnostic emitters |
+| M18 self-host | `docs/BOOTSTRAP.md`, `std/`, self-host test crate/dir | completed M6–M17 |
+
+Integrator owns `crates/levy-ir`, `crates/levyc`, shared tests, and merges
+worktrees one at a time, running the full suite after every merge.

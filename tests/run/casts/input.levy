@@ -1,0 +1,12 @@
+import std::io;
+fn main() {
+    let a: i64 = 300;
+    let b: i8 = wrap.[i8](a);
+    let c: u8 = 255;
+    let d: i8 = c as! i8;
+    let e: i32 = to.[i32](3.9);
+    let f: i32 = to.[i32](-2.9);
+    let g: f64 = 7.0 % -3.0;
+    let h: f64 = -7.0 % 3.0;
+    io::println(str(b, " ", d, " ", e, " ", f, " ", g, " ", h));
+}

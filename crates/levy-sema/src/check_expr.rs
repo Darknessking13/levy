@@ -1648,6 +1648,42 @@ fn check_call(
             }
         }
         Some(ExprKind::TypeApply { base, args: targs }) => {
+            // Author casts: to[T](x) / wrap[T](x).
+            let base_ast = self.loaded.modules[module].ast.expr(base).clone();
+            let is_cast_builtin = match &base_ast {
+                ExprKind::Path { qual, .. } if qual.len() == 1 => {
+                    matches!(qual[0].text.as_str(), "to" | "wrap")
+                }
+                _ => false,
+            };
+            if is_cast_builtin {
+                let name = match &base_ast { ExprKind::Path { qual, .. } => qual[0].text.clone(), _ => String::new() };
+                if targs.len() != 1 {
+                    self.err_pub("E1006", format!("`{}` expects one type argument", name), span);
+                }
+                let target = match targs.first().map(|t| self.loaded.modules[module].ast.kind(*t).clone()) {
+                    Some(NodeKind::TypeArg(levy_ast::TypeArgKind::Type(t))) => self.resolve_type_pub(module, t),
+                    _ => {
+                        self.err_pub("E1006", format!("`{}` expects a type argument", name), span);
+                        Ty::Error
+                    }
+                };
+                if args.len() != 1 {
+                    self.err_pub("E1006", format!("`{}` expects 1 value argument, found {}", name, args.len()), span);
+                }
+                if let Some(&a) = args.first() {
+                    let at = self.check_expr(ctx, a, None);
+                    let at = self.finalize_pub(module, a, &at);
+                    let ok = matches!(target.strip_refined(), Ty::Int(_) | Ty::Float(_) | Ty::Bool)
+                        && matches!(at.strip_refined(), Ty::Int(_) | Ty::Float(_) | Ty::Bool);
+                    if !ok && !target.is_error() && !at.is_error() {
+                        self.err_pub("E1006", format!("`{}` supports casts between numeric/bool primitives only", name), span);
+                    }
+                }
+                let ty = target;
+                self.set_expr_ty(module, node, ty.clone());
+                return ty;
+            }
             // Generic method or pool/queue constructor.
             let _ = (base, targs, args);
             let bty = self.infer_type_apply_receiver(ctx, base);

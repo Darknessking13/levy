@@ -145,9 +145,11 @@ defaults where they conflict.
 4. **Casts and wrapping — decided by author.** `as` casts trap on loss in
    debug/`full` mode and wrap deterministically in release; add `to[T](x)`
    (always checked) and `wrap[T](x)` (always wrapping). Float-to-int saturates,
-   NaN becomes 0. Float `%` follows Euclidean integer `%`. (Partial in this
-   continuation: float `%` still rejected pending cast/float lowering; see
-   `docs/PROGRESS.md`.)
+   NaN becomes 0. Float `%` follows Euclidean integer `%`. Implemented for
+   primitive numeric/bool casts. Levy's grammar spells type application `.[T]`,
+   so source syntax is `to.[i32](x)` / `wrap.[i32](x)`; `NEEDS-AUTHOR-REVIEW`
+   whether bare `to[T](x)` should also be accepted (it currently parses as index
+   syntax).
 5. **Contract default by build — decided by author.** Debug defaults to
    `--contracts=full`, release defaults to `--contracts=requires`; explicit flag
    wins. Spec §12.4/§12.7 text was edited to say this; this is the lone content
@@ -176,3 +178,13 @@ defaults where they conflict.
 - **Literal fallback outside `i32`.** Brief says untyped literals default to
   `i32`; we chose deterministic fallback `i32 -> u32 -> i64 -> u64` for values
   that do not fit `i32` so existing large literals remain expressible.
+
+
+## Continuation status
+
+- No language-semantics ambiguity beyond those above was resolved in this run;
+  implemented changes are recorded in `docs/PROGRESS.md`.
+- Test fixture updates due to the author `i32` literal-default decision:
+  `tests/diagnostics/not_implemented/expected.diagnostics` (`[i32; 3]`) and
+  `tests/run/control_flow/input.levy` (`total: i32`). These are behavior changes
+  from a recorded author decision, not test weakening.
