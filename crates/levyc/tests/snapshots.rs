@@ -1186,3 +1186,171 @@ fn m11_sanitized_with_multiple_c_compilers() {
         assert!(ran >= 2, "expected gcc and clang sanitizer builds for {}, got {}", tag, ran);
     }
 }
+
+#[test]
+fn run_m13_pools_fixture() {
+    let rel = "tests/run/m13_pools";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+fn check_m13_abort_fixture(rel: &str) {
+    let out = run_fixture(rel);
+    assert!(!out.status.success(), "{} should abort", rel);
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stderr")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
+}
+
+#[test]
+fn run_m13_pool_stale_abort_fixture() {
+    check_m13_abort_fixture("tests/run/m13_pool_stale");
+}
+
+#[test]
+fn run_m13_pool_cross_abort_fixture() {
+    check_m13_abort_fixture("tests/run/m13_pool_cross");
+}
+
+#[test]
+fn run_m13_pool_double_free_abort_fixture() {
+    check_m13_abort_fixture("tests/run/m13_pool_double_free");
+}
+
+#[test]
+fn run_m13_pool_null_abort_fixture() {
+    check_m13_abort_fixture("tests/run/m13_pool_null");
+}
+
+#[test]
+fn run_m13_pool_clear_abort_fixture() {
+    check_m13_abort_fixture("tests/run/m13_pool_clear_abort");
+}
+
+#[test]
+fn diagnostic_m13_pool_nonfixed() {
+    check_diagnostic_snapshot("tests/diagnostics/m13_pool_nonfixed");
+}
+
+#[test]
+fn diagnostic_m13_pool_free_borrowed() {
+    check_diagnostic_snapshot("tests/diagnostics/m13_pool_free_borrowed");
+}
+
+#[test]
+fn diagnostic_m13_pool_get_borrowed() {
+    check_diagnostic_snapshot("tests/diagnostics/m13_pool_get_borrowed");
+}
+
+#[test]
+fn diagnostic_m13_pool_try_free_borrowed() {
+    check_diagnostic_snapshot("tests/diagnostics/m13_pool_try_free_borrowed");
+}
+
+#[test]
+fn m13_sanitized_with_multiple_c_compilers() {
+    let rt = root().join("runtime");
+    let cases = [
+        ("tests/run/m13_pools", true),
+        ("tests/run/m13_pool_stale", false),
+        ("tests/run/m13_pool_cross", false),
+        ("tests/run/m13_pool_double_free", false),
+        ("tests/run/m13_pool_null", false),
+        ("tests/run/m13_pool_clear_abort", false),
+    ];
+    for (rel, expect_success) in cases {
+        let out = levyc()
+            .arg("check")
+            .arg(format!("{}/input.levy", rel))
+            .arg("--emit-c")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let tag = rel.rsplit('/').next().unwrap();
+        let c_path = format!(
+            "/tmp/opencode/levy-test-m13-{}-{}-{}.c",
+            tag,
+            std::process::id(),
+            expect_success
+        );
+        std::fs::write(&c_path, &out.stdout).unwrap();
+        let expected_stdout = if expect_success {
+            std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap()
+        } else {
+            String::new()
+        };
+        let expected_stderr = if expect_success {
+            String::new()
+        } else {
+            std::fs::read_to_string(fixture(rel).join("expected.stderr")).unwrap()
+        };
+        let mut ran = 0usize;
+        let mut last_err = String::new();
+        for cc in ["gcc", "clang"] {
+            if Command::new(cc).arg("--version").output().is_err() {
+                continue;
+            }
+            let exe = format!(
+                "/tmp/opencode/levy-test-m13-{}-{}-{}-{}",
+                tag,
+                std::process::id(),
+                expect_success,
+                cc
+            );
+            let comp = Command::new(cc)
+                .args([
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=all",
+                    "-I",
+                ])
+                .arg(&rt)
+                .arg(&c_path)
+                .arg(rt.join("levy_rt.c"))
+                .arg(rt.join("levy_contract.c"))
+                .args(["-lm", "-o", &exe])
+                .output()
+                .unwrap();
+            if !comp.status.success() {
+                last_err = format!(
+                    "{} rejected generated C for {}:\n{}",
+                    cc,
+                    rel,
+                    String::from_utf8_lossy(&comp.stderr)
+                );
+                continue;
+            }
+            let run = Command::new(&exe).output().unwrap();
+            if run.status.success() != expect_success {
+                last_err = format!(
+                    "{} sanitized run had unexpected status for {}:\n{}",
+                    cc,
+                    rel,
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                let _ = std::fs::remove_file(&exe);
+                continue;
+            }
+            if expect_success {
+                assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
+                assert_eq!(String::from_utf8_lossy(&run.stderr), "");
+            } else {
+                assert_eq!(String::from_utf8_lossy(&run.stderr), expected_stderr);
+            }
+            let _ = std::fs::remove_file(&exe);
+            ran += 1;
+        }
+        let _ = std::fs::remove_file(&c_path);
+        assert!(last_err.is_empty(), "{}", last_err);
+        assert!(
+            ran >= 2,
+            "expected gcc and clang sanitizer builds for {}, only {} compiler(s) available",
+            rel,
+            ran
+        );
+    }
+}

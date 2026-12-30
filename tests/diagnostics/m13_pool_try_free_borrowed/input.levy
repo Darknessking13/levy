@@ -1,0 +1,9 @@
+struct Entity { hp: i32 }
+fn main() {
+    var pool = Pool.[Entity].new();
+    let h = pool.alloc(Entity { hp: 10 });
+    if let Some(e) = pool.get(h) {
+        pool.try_free(h);
+        e.hp = 5;
+    }
+}

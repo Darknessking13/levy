@@ -557,6 +557,26 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             let bt = self.check_expr(ctx, base, None);
             let bt = self.finalize_pub(module, base, &bt);
             let bt = bt.deref_for_access().clone();
+            if let Ty::Pool(inner) = bt.strip_refined() {
+                let elem = (**inner).clone();
+                let hty = Ty::Handle(Box::new(elem.clone()));
+                let it = self.check_expr(ctx, index, Some(hty.clone()));
+                let it = self.finalize_pub(module, index, &it);
+                if !it.is_error() && it.strip_refined() != &hty {
+                    let sp = self.span_of(module, index);
+                    self.err_pub(
+                        "E0303",
+                        format!(
+                            "pool index must have type `{}`, found `{}`",
+                            self.ty_str(&hty),
+                            self.ty_str(&it)
+                        ),
+                        sp,
+                    );
+                }
+                self.set_expr_ty(module, node, elem.clone());
+                return elem;
+            }
             let it = self.check_expr(ctx, index, Some(Ty::Int(IntTy::I64)));
             let it = self.finalize_pub(module, index, &it);
             if !it.is_int() && !it.is_error() {
@@ -572,10 +592,6 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
                     (**elem).clone()
                 }
                 Ty::Error => Ty::Error,
-                Ty::Pool(inner) => {
-                    self.not_impl_pub("M13", "pool indexing", span);
-                    (**inner).clone()
-                }
                 other => {
                     self.err_pub(
                         "E1004",
@@ -2082,8 +2098,16 @@ fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Na
                 Ty::Error
             }
         }
-        Ty::Pool(_) | Ty::Queue(_) => {
-            self.not_impl_pub("M13", "pool/queue field access", span);
+        Ty::Pool(_) => {
+            self.err_pub(
+                "E1004",
+                format!("pool type `{}` has no field `{}`", self.ty_str(&bt), name.text),
+                span,
+            );
+            Ty::Error
+        }
+        Ty::Queue(_) => {
+            self.not_impl_pub("M14", "queue field access", span);
             Ty::Error
         }
         Ty::Error => Ty::Error,
@@ -2899,18 +2923,72 @@ fn is_printable(&self, t: &Ty) -> bool {
 fn check_method_call(
     &mut self,
     ctx: &mut FnCtx,
-    _node: NodeId,
+    node: NodeId,
     base: NodeId,
     name: &Name,
     args: &[NodeId],
     span: Span,
 ) -> Ty {
     let module = ctx.module;
+    let m = name.text.as_str();
+    // Built-in generic constructor `Pool.[T].new()` / `Queue.[T].new()`.
+    if let ExprKind::TypeApply { base: tbase, args: targs } =
+        self.loaded.modules[module].ast.expr(base).clone()
+    {
+        if let ExprKind::Path { qual, .. } =
+            self.loaded.modules[module].ast.expr(tbase).clone()
+        {
+            if qual.len() == 1 && qual[0].text == "Pool" {
+                if m != "new" {
+                    self.err_pub(
+                        "E1004",
+                        format!("no method `{}` on the `Pool` type constructor", m),
+                        span,
+                    );
+                    for &a in args {
+                        let _ = self.check_expr(ctx, a, None);
+                    }
+                    return Ty::Error;
+                }
+                if !args.is_empty() {
+                    self.err_pub(
+                        "E1006",
+                        format!("`Pool.new` expects 0 arguments, found {}", args.len()),
+                        span,
+                    );
+                    for &a in args {
+                        let _ = self.check_expr(ctx, a, None);
+                    }
+                }
+                let elem = match targs.first().copied() {
+                    Some(t) => self.resolve_type_arg_type(module, t),
+                    None => {
+                        self.err_pub("E1006", "`Pool` requires a type argument", span);
+                        Ty::Error
+                    }
+                };
+                if targs.len() > 1 {
+                    self.err_pub(
+                        "E1006",
+                        format!("`Pool` expects 1 type argument, found {}", targs.len()),
+                        span,
+                    );
+                }
+                let ty = Ty::Pool(Box::new(elem));
+                self.pool_type_checks.push((ty.clone(), span));
+                self.set_expr_ty(module, node, ty.clone());
+                return ty;
+            }
+        }
+    }
     let recv = self.check_expr(ctx, base, None);
     let recv = self.finalize_pub(module, base, &recv);
     let rbase = recv.deref_for_access().clone();
-    let m = name.text.as_str();
-    if matches!(m, "push" | "append" | "clear" | "truncate" | "pop_n" | "reserve" | "pop") {
+    if matches!(
+        m,
+        "push" | "append" | "clear" | "truncate" | "pop_n" | "reserve" | "pop"
+            | "alloc" | "free" | "try_free"
+    ) {
         self.check_mutation_purity(ctx, base, span, Some(m));
     }
     match &rbase {
@@ -3100,12 +3178,83 @@ fn check_method_call(
             }
             Ty::Error
         }
-        Ty::Pool(_) => {
-            self.not_impl_pub("M13", &format!("pool methods (`.{}`)", m), span);
-            for &a in args {
-                let _ = self.check_expr(ctx, a, None);
+        Ty::Pool(inner) => {
+            let elem = (**inner).clone();
+            let handle_ty = Ty::Handle(Box::new(elem.clone()));
+            let check_arg = |this: &mut Self,
+                             ctx: &mut FnCtx,
+                             want: &Ty,
+                             args: &[NodeId],
+                             span: Span|
+             -> Ty {
+                if args.len() != 1 {
+                    this.err_pub("E1006", format!("`{}` expects 1 argument, found {}", m, args.len()), span);
+                }
+                if let Some(&a) = args.first() {
+                    let at = this.check_expr(ctx, a, Some(want.clone()));
+                    let at = this.finalize_pub(ctx.module, a, &at);
+                    this.check_implicit_copy(ctx.module, a, want);
+                    if !this.coerce_pub(ctx, a, &at, want) {
+                        let sp = this.span_of(ctx.module, a);
+                        this.mismatch(sp, want, &at);
+                    }
+                }
+                Ty::Error
+            };
+            match m {
+                "alloc" => {
+                    self.check_receiver_assignable(ctx, base, span);
+                    let _ = check_arg(self, ctx, &elem, args, span);
+                    handle_ty
+                }
+                "get" => {
+                    self.check_receiver_assignable(ctx, base, span);
+                    let _ = check_arg(self, ctx, &handle_ty, args, span);
+                    Ty::Optional(Box::new(Ty::Ref {
+                        is_const: false,
+                        inner: Box::new(elem),
+                    }))
+                }
+                "get_const" => {
+                    let _ = check_arg(self, ctx, &handle_ty, args, span);
+                    Ty::Optional(Box::new(Ty::Ref {
+                        is_const: true,
+                        inner: Box::new(elem),
+                    }))
+                }
+                "valid" => {
+                    let _ = check_arg(self, ctx, &handle_ty, args, span);
+                    Ty::Bool
+                }
+                "free" => {
+                    self.check_receiver_assignable(ctx, base, span);
+                    let _ = check_arg(self, ctx, &handle_ty, args, span);
+                    Ty::Unit
+                }
+                "try_free" => {
+                    self.check_receiver_assignable(ctx, base, span);
+                    let _ = check_arg(self, ctx, &handle_ty, args, span);
+                    Ty::Bool
+                }
+                "clear" => {
+                    self.check_receiver_assignable(ctx, base, span);
+                    if !args.is_empty() {
+                        self.err_pub("E1006", format!("`clear` expects no arguments, found {}", args.len()), span);
+                    }
+                    Ty::Unit
+                }
+                _ => {
+                    self.err_pub(
+                        "E1004",
+                        format!("no method `{}` on pool type `{}`", m, self.ty_str(&rbase)),
+                        span,
+                    );
+                    for &a in args {
+                        let _ = self.check_expr(ctx, a, None);
+                    }
+                    Ty::Error
+                }
             }
-            Ty::Error
         }
         Ty::Queue(_) => {
             self.not_impl_pub("M14", &format!("queue methods (`.{}`)", m), span);

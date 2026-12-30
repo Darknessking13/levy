@@ -1,0 +1,11 @@
+error[E0104]: cannot call `try_free` on pool `pool` while reference `e` is still live
+ --> input.levy:6:9
+  |
+5 |     if let Some(e) = pool.get(h) {
+  |                 - `e` borrows from pool `pool` here
+6 |         pool.try_free(h);
+  |         ---------------- frees slots of `pool` while `e` is live
+7 |         e.hp = 5;
+  |         - `e` is later used here
+  |
+  = help: finish using `e` before calling `pool.try_free`, or keep using a `T@` handle instead

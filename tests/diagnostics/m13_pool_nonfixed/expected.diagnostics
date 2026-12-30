@@ -1,0 +1,6 @@
+error[E1004]: `Pool[T]` requires a fixed-size element type, but `[+]i64` is not Fixed
+ --> input.levy:2:16
+  |
+2 |     var pool = Pool.[[+]i64].new();
+  |                ^
+  |

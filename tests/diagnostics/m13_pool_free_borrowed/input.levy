@@ -1,0 +1,8 @@
+struct Entity { hp: i32 }
+fn main() {
+    var pool = Pool.[Entity].new();
+    let h = pool.alloc(Entity { hp: 10 });
+    let r = &pool[h];
+    pool.free(h);
+    r.hp = 5;
+}

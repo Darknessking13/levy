@@ -1,0 +1,14 @@
+Goblin hp=15
+stale lookup = -1
+try_free again = false
+valid hero=true goblin=false
+const hp=100
+handle copy eq=true
+bag hp=100
+bag pair=100,100
+empty handle = null
+reused=77 new_valid=true old_valid=false
+cross valid=false try_free=false other=true other_hp=55
+cleared=false,false
+fresh valid=true old_cleared=false hp=9
+made=12

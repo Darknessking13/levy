@@ -167,6 +167,7 @@ pub struct Sema {
     refinements: Vec<RefinementInfo>,
     type_locals: Vec<(String, LocalId)>,
     fragment_bad_span: Option<Span>,
+    pool_type_checks: Vec<(Ty, Span)>,
 }
 
 pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram {
@@ -232,6 +233,7 @@ impl Sema {
             refinements: Vec::new(),
             type_locals: Vec::new(),
             fragment_bad_span: None,
+            pool_type_checks: Vec::new(),
         }
     }
 
@@ -299,6 +301,7 @@ impl Sema {
         self.resolve_generic_params();
         self.resolve_aliases();
         self.resolve_decls();
+        self.check_pool_element_types();
         self.check_defaults_and_bodies();
         self.check_refinements();
         self.source_def_count = self.defs.len();
@@ -308,8 +311,28 @@ impl Sema {
         // now that const/value parameters are concrete. Identical diagnostics
         // are deduplicated by the caller.
         self.check_refinements();
+        self.check_pool_element_types();
         self.check_contract_error_rules();
         self.check_m9_rules();
+    }
+
+    fn check_pool_element_types(&mut self) {
+        let checks = std::mem::take(&mut self.pool_type_checks);
+        for (ty, span) in checks {
+            if let Ty::Pool(inner) = ty.strip_refined() {
+                if !self.ty_is_fixed(inner) {
+                    let inner_s = self.ty_string(inner);
+                    self.err(
+                        "E1004",
+                        format!(
+                            "`Pool[T]` requires a fixed-size element type, but `{}` is not Fixed",
+                            inner_s
+                        ),
+                        span,
+                    );
+                }
+            }
+        }
     }
 
     fn register_own_items(&mut self) {
@@ -1147,7 +1170,9 @@ impl Sema {
                 if !args.is_empty() {
                     let inner = self.resolve_type_arg_type(module, args[0]);
                     if builtin == "Pool" {
-                        return Ty::Pool(Box::new(inner));
+                        let ty = Ty::Pool(Box::new(inner));
+                        self.pool_type_checks.push((ty.clone(), span));
+                        return ty;
                     } else if builtin == "Queue" {
                         return Ty::Queue(Box::new(inner));
                     }
