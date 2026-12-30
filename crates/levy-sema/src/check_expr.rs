@@ -1,0 +1,2856 @@
+impl Sema {
+// Included inside `impl Sema` from check.rs.
+
+fn check_block(&mut self, ctx: &mut FnCtx, block: NodeId, expected: Option<Ty>) -> Ty {
+    let b = match self.loaded.modules[ctx.module].ast.block(block).cloned() {
+        Some(b) => b,
+        None => return Ty::Error,
+    };
+    ctx.scopes.push(HashMap::new());
+    for stmt in b.stmts {
+        self.check_stmt(ctx, stmt);
+    }
+    let ty = if let Some(tail) = b.tail {
+        let t = self.check_expr(ctx, tail, expected.clone());
+        let t = self.finalize_pub(ctx.module, tail, &t);
+        if let Some(exp) = &expected {
+            if !self.coerce_pub(ctx, tail, &t, exp) {
+                let sp = self.span_of(ctx.module, tail);
+                self.mismatch(sp, exp, &t);
+                Ty::Error
+            } else {
+                t
+            }
+        } else {
+            t
+        }
+    } else {
+        Ty::Unit
+    };
+    ctx.scopes.pop();
+    ty
+}
+
+fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
+    let kind = match self.loaded.modules[ctx.module].ast.kind(stmt).clone() {
+        NodeKind::Stmt(s) => s,
+        _ => return,
+    };
+    match kind {
+        StmtKind::Let { kind: bkind, pat, ty, init, span } => {
+            let annotated = ty.map(|t| self.resolve_type_pub(ctx.module, t));
+            let init_ty = init.map(|i| {
+                let t = self.check_expr(ctx, i, annotated.clone());
+                let t = self.finalize_pub(ctx.module, i, &t);
+                if let Some(ann) = &annotated {
+                    if !self.coerce_pub(ctx, i, &t, ann) {
+                        let sp = self.span_of(ctx.module, i);
+                        self.mismatch(sp, ann, &t);
+                    }
+                }
+                t
+            });
+            let bind_ty = match (&annotated, &init_ty) {
+                (Some(a), _) => a.clone(),
+                (None, Some(t)) => t.clone(),
+                (None, None) => {
+                    self.err_pub(
+                        "E1004",
+                        format!("cannot infer the type of `{}` binding without a type annotation or initializer", match bkind {
+                            BindingKind::Let => "let",
+                            BindingKind::Var => "var",
+                            BindingKind::Const => "const",
+                        }),
+                        span,
+                    );
+                    Ty::Error
+                }
+            };
+            let mutable = bkind == BindingKind::Var;
+            let is_const = bkind == BindingKind::Const;
+            let mut binds = Vec::new();
+            self.collect_let_pattern(ctx, pat, &bind_ty, mutable, is_const, &mut binds, span);
+            for b in binds {
+                self.insert_local(ctx, &b.name, b.ty, mutable, is_const, b.span, b.node);
+            }
+            if init.is_none() && annotated.is_some() && mutable {
+                // `var x: T;` is allowed if T has a default (M6 type defaults).
+            }
+        }
+        StmtKind::Defer { body, span } => {
+            self.not_impl_pub("M9", "`defer` cleanup statements", span);
+            // Still check the body so unrelated errors surface.
+            let b = self.loaded.modules[ctx.module].ast.kind(body).clone();
+            match b {
+                NodeKind::Block(_) => {
+                    self.check_block(ctx, body, Some(Ty::Unit));
+                }
+                NodeKind::Stmt(_) => self.check_stmt(ctx, body),
+                _ => {
+                    let _ = self.check_expr(ctx, body, None);
+                }
+            }
+        }
+        StmtKind::Guard { kind, span } => {
+            self.not_impl_pub("M9", "`guard` statements", span);
+            match kind {
+                GuardKind::Let { expr, else_block, .. } => {
+                    let _ = self.check_expr(ctx, expr, None);
+                    self.check_block(ctx, else_block, Some(Ty::Unit));
+                }
+                GuardKind::Expr { cond, else_block, .. } => {
+                    let t = self.check_expr(ctx, cond, Some(Ty::Bool));
+                    self.require_bool(ctx, cond, &t, "`guard` condition");
+                    if let Some(e) = else_block {
+                        self.check_block(ctx, e, Some(Ty::Unit));
+                    }
+                }
+            }
+        }
+        StmtKind::Assert { cond, span } => {
+            self.not_impl_pub("M11", "`assert` statements", span);
+            let t = self.check_expr(ctx, cond, Some(Ty::Bool));
+            self.require_bool(ctx, cond, &t, "`assert` condition");
+        }
+        StmtKind::Assign { lhs, op, rhs, op_span, span } => {
+            let lhs_ty = self.check_expr(ctx, lhs, None);
+            let lhs_ty = self.finalize_pub(ctx.module, lhs, &lhs_ty);
+            if op == AssignOp::Eq {
+                self.check_assignable(ctx, lhs, span);
+                let rt = self.check_expr(ctx, rhs, Some(lhs_ty.clone()));
+                let rt = self.finalize_pub(ctx.module, rhs, &rt);
+                if !self.coerce_pub(ctx, rhs, &rt, &lhs_ty) {
+                    let sp = self.span_of(ctx.module, rhs);
+                    self.mismatch(sp, &lhs_ty, &rt);
+                }
+            } else {
+                self.check_assignable(ctx, lhs, span);
+                let rt = self.check_expr(ctx, rhs, Some(lhs_ty.clone()));
+                let rt = self.finalize_pub(ctx.module, rhs, &rt);
+                if !lhs_ty.is_int() && !matches!(lhs_ty, Ty::Float(_)) {
+                    self.err_pub(
+                        "E0303",
+                        format!(
+                            "compound assignment requires a numeric left-hand side, found `{}`",
+                            self.ty_str(&lhs_ty)
+                        ),
+                        op_span,
+                    );
+                } else if !self.coerce_pub(ctx, rhs, &rt, &lhs_ty) {
+                    self.bin_type_error(span, &lhs_ty, &rt, op);
+                }
+            }
+        }
+        StmtKind::Expr { expr, .. } => {
+            let _ = self.check_expr(ctx, expr, None);
+        }
+    }
+}
+
+fn check_assignable(&mut self, ctx: &mut FnCtx, lhs: NodeId, span: Span) {
+    if let Some(info) = self.place_info(ctx, lhs) {
+        if info.root_local.is_some() && !info.mutable {
+            let name = info.root_name.unwrap_or_else(|| "binding".to_string());
+            let kind = if info.is_const { "const" } else { "let" };
+            self.err_pub(
+                "E0204",
+                format!("cannot assign to immutable `{}` binding `{}`", kind, name),
+                span,
+            );
+        }
+    }
+}
+
+fn collect_let_pattern(
+    &mut self,
+    ctx: &mut FnCtx,
+    pat: NodeId,
+    ty: &Ty,
+    mutable: bool,
+    is_const: bool,
+    out: &mut Vec<PatBind>,
+    span: Span,
+) {
+    let pk = match self.loaded.modules[ctx.module].ast.pattern(pat).cloned() {
+        Some(p) => p,
+        None => return,
+    };
+    match pk {
+        PatternKind::Wildcard => {}
+        PatternKind::Path { qual, variant, sub } => {
+            if variant.is_none() && matches!(sub, PatternSub::None) && qual.len() == 1 {
+                out.push(PatBind {
+                    name: qual[0].text.clone(),
+                    ty: ty.clone(),
+                    span: qual[0].span,
+                    node: Some(pat),
+                });
+                self.set_expr_res(ctx.module, pat, Resolution::Local(LocalId(u32::MAX)));
+                // Correct resolution is filled when the local is inserted.
+                let _ = (mutable, is_const, span);
+            } else if let PatternKind::Tuple(_) = PatternKind::Error {
+                let _ = span;
+            } else {
+                self.err_pub(
+                    "E1004",
+                    "refutable pattern is not allowed in a `let` binding",
+                    self.span_of(ctx.module, pat),
+                );
+            }
+        }
+        PatternKind::Tuple(elems) => {
+            for (i, e) in elems.iter().enumerate() {
+                let ety = match ty {
+                    Ty::Tuple(ts) => ts.get(i).cloned().unwrap_or(Ty::Error),
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        self.err_pub(
+                            "E1004",
+                            format!("tuple pattern cannot match value of type `{}`", self.ty_str(ty)),
+                            self.span_of(ctx.module, pat),
+                        );
+                        Ty::Error
+                    }
+                };
+                self.collect_let_pattern(ctx, *e, &ety, mutable, is_const, out, span);
+            }
+        }
+        PatternKind::Error => {}
+        _ => {
+            self.err_pub(
+                "E1004",
+                "refutable pattern is not allowed in a `let` binding",
+                self.span_of(ctx.module, pat),
+            );
+        }
+    }
+}
+
+fn insert_local(
+    &mut self,
+    ctx: &mut FnCtx,
+    name: &str,
+    ty: Ty,
+    mutable: bool,
+    is_const: bool,
+    span: Span,
+    node: Option<NodeId>,
+) -> LocalId {
+    if name.is_empty() {
+        return LocalId(u32::MAX);
+    }
+    let id = self.new_local_pub(
+        ctx.module,
+        Some(ctx.fn_node),
+        name.to_string(),
+        ty,
+        mutable,
+        is_const,
+        span,
+    );
+    if let Some(last) = ctx.scopes.last_mut() {
+        last.insert(name.to_string(), id);
+    } else {
+        ctx.scopes.push(HashMap::new());
+        ctx.scopes.last_mut().unwrap().insert(name.to_string(), id);
+    }
+    if let Some(n) = node {
+        if self.loaded.modules[ctx.module].ast.pattern(n).is_some() {
+            self.set_expr_res(ctx.module, n, Resolution::Local(id));
+        }
+    }
+    id
+}
+
+fn require_bool(&mut self, ctx: &mut FnCtx, node: NodeId, ty: &Ty, what: &str) {
+    if !matches!(ty, Ty::Bool | Ty::Error | Ty::IntLit | Ty::Never) {
+        let sp = self.span_of(ctx.module, node);
+        self.err_pub(
+            "E0301",
+            format!("{} must have type `bool`, found `{}`", what, self.ty_str(ty)),
+            sp,
+        );
+    }
+}
+
+fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) -> Ty {
+    let module = ctx.module;
+    let ek = self.loaded.modules[module].ast.expr(node).clone();
+    let span = self.span_of(module, node);
+    match ek {
+        ExprKind::Error => Ty::Error,
+        ExprKind::IntLit { .. } | ExprKind::CharLit(_) => {
+            if let Some(exp) = &expected {
+                let target = exp.strip_refined();
+                if matches!(target, Ty::Int(_)) {
+                    let exp2 = target.clone();
+                    if self.lit_value(module, node).is_some() {
+                        if self.adapt_literal(module, node, &exp2) {
+                            let t = self.expr_ty(module, node);
+                            if !t.is_error() {
+                                return t;
+                            }
+                            return Ty::Error;
+                        }
+                    }
+                }
+            }
+            let v = self.lit_value(module, node);
+            let ty = match v {
+                Some(v) if v >= i64::MIN as i128 && v <= i64::MAX as i128 => {
+                    Ty::Int(IntTy::I64)
+                }
+                Some(v) if v >= 0 && v <= u64::MAX as i128 => Ty::Int(IntTy::U64),
+                Some(_) => {
+                    self.err_pub("E1004", "integer literal does not fit in i64 or u64", span);
+                    Ty::Error
+                }
+                None => Ty::Error,
+            };
+            self.set_literal_type(module, node, ty.clone());
+            ty
+        }
+        ExprKind::FloatLit(_) => {
+            let ty = match expected.as_ref().map(|t| t.strip_refined()) {
+                Some(Ty::Float(f)) => Ty::Float(*f),
+                Some(Ty::Int(_)) | Some(Ty::Bool) => {
+                    // Float literals do not implicitly become ints.
+                    Ty::Float(FloatTy::F64)
+                }
+                _ => Ty::Float(FloatTy::F64),
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        ExprKind::StrLit(_) => {
+            let ty = Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        ExprKind::BoolLit(_) => {
+            self.set_expr_ty(module, node, Ty::Bool);
+            Ty::Bool
+        }
+        ExprKind::NullLit => {
+            if let Some(exp) = &expected {
+                let base = exp.strip_refined();
+                if let Ty::Optional(_) = base {
+                    let t = exp.clone();
+                    self.set_expr_ty(module, node, t.clone());
+                    return t;
+                }
+            }
+            self.err_pub(
+                "E1004",
+                "cannot infer the type of `null`; add an explicit optional type annotation",
+                span,
+            );
+            Ty::Error
+        }
+        ExprKind::SelfExpr => {
+            self.not_impl_pub("M6", "`self` expressions in methods", span);
+            Ty::Error
+        }
+        ExprKind::Path { qual, args } => {
+            if !args.is_empty() {
+                self.not_impl_pub("M10", "generic arguments on values", span);
+            }
+            self.check_path_value(ctx, node, &qual, span)
+        }
+        ExprKind::StructLit { qual, args, fields, rest } => {
+            if !args.is_empty() {
+                self.not_impl_pub("M10", "generic arguments on struct literals", span);
+            }
+            self.check_struct_lit(ctx, node, &qual, &fields, rest, &expected, span)
+        }
+        ExprKind::Tuple(elems) => {
+            let exp_elems = match expected.as_ref().map(|t| t.strip_refined()) {
+                Some(Ty::Tuple(ts)) => Some(ts.clone()),
+                _ => None,
+            };
+            let mut tys = Vec::new();
+            for (i, &e) in elems.iter().enumerate() {
+                let e_exp = exp_elems.as_ref().and_then(|ts| ts.get(i).cloned());
+                let t = self.check_expr(ctx, e, e_exp);
+                let t = self.finalize_pub(module, e, &t);
+                if let Some(ex) = exp_elems.as_ref().and_then(|ts| ts.get(i)) {
+                    if !self.coerce_pub(ctx, e, &t, ex) {
+                        let sp = self.span_of(module, e);
+                        self.mismatch(sp, ex, &t);
+                    }
+                }
+                tys.push(t);
+            }
+            let ty = if tys.is_empty() { Ty::Unit } else { Ty::Tuple(tys) };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        ExprKind::ArrayLit(elems) => self.check_array_lit(ctx, node, &elems, &expected, span),
+        ExprKind::Unary { op, expr } => self.check_unary(ctx, node, op, expr, &expected, span),
+        ExprKind::Binary { op, lhs, rhs, op_span } => {
+            self.check_binary(ctx, node, op, lhs, rhs, op_span, &expected, span)
+        }
+        ExprKind::Cast { expr, ty, kind: _ } => {
+            let target = self.resolve_type_pub(module, ty);
+            let src = self.check_expr(ctx, expr, None);
+            let src = self.finalize_pub(module, expr, &src);
+            let _ = src;
+            self.set_expr_ty(module, node, target.clone());
+            target
+        }
+        ExprKind::Call { callee, args } => self.check_call(ctx, node, callee, &args, &expected, span),
+        ExprKind::Field { base, name } => self.check_field(ctx, node, base, &name, span),
+        ExprKind::TupleIndex { base, index } => {
+            let bt = self.check_expr(ctx, base, None);
+            let bt = self.finalize_pub(module, base, &bt);
+            let ty = match bt.strip_refined() {
+                Ty::Tuple(ts) => match ts.get(index as usize) {
+                    Some(t) => t.clone(),
+                    None => {
+                        self.err_pub(
+                            "E1004",
+                            format!("tuple index `{}` is out of range for tuple of length {}", index, ts.len()),
+                            span,
+                        );
+                        Ty::Error
+                    }
+                },
+                Ty::Error => Ty::Error,
+                other => {
+                    self.err_pub(
+                        "E1004",
+                        format!("cannot index tuple field `.{}` on type `{}`", index, self.ty_str(other)),
+                        span,
+                    );
+                    Ty::Error
+                }
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        ExprKind::Index { base, index } => {
+            let bt = self.check_expr(ctx, base, None);
+            let bt = self.finalize_pub(module, base, &bt);
+            let it = self.check_expr(ctx, index, Some(Ty::Int(IntTy::I64)));
+            let it = self.finalize_pub(module, index, &it);
+            if !it.is_int() && !it.is_error() {
+                let sp = self.span_of(module, index);
+                self.err_pub(
+                    "E0303",
+                    format!("array index must have an integer type, found `{}`", self.ty_str(&it)),
+                    sp,
+                );
+            }
+            let ty = match bt.strip_refined() {
+                Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } | Ty::Slice { inner: elem, .. } => {
+                    (**elem).clone()
+                }
+                Ty::Error => Ty::Error,
+                Ty::Pool(inner) => {
+                    self.not_impl_pub("M13", "pool indexing", span);
+                    (**inner).clone()
+                }
+                other => {
+                    self.err_pub(
+                        "E1004",
+                        format!("cannot index value of type `{}`", self.ty_str(other)),
+                        span,
+                    );
+                    Ty::Error
+                }
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        ExprKind::Slice { base, lo, hi, inclusive: _ } => {
+            let bt = self.check_expr(ctx, base, None);
+            let bt = self.finalize_pub(module, base, &bt);
+            for b in [lo, hi].into_iter().flatten() {
+                let t = self.check_expr(ctx, b, Some(Ty::Int(IntTy::I64)));
+                let t = self.finalize_pub(module, b, &t);
+                if !t.is_int() && !t.is_error() {
+                    let sp = self.span_of(module, b);
+                    self.err_pub(
+                        "E0303",
+                        format!("slice bound must have an integer type, found `{}`", self.ty_str(&t)),
+                        sp,
+                    );
+                }
+            }
+            let ty = match bt.strip_refined() {
+                Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } => {
+                    Ty::Slice { is_const: false, inner: elem.clone() }
+                }
+                Ty::Slice { is_const, inner } => {
+                    Ty::Slice { is_const: *is_const, inner: inner.clone() }
+                }
+                Ty::Error => Ty::Error,
+                other => {
+                    self.err_pub(
+                        "E1004",
+                        format!("cannot slice value of type `{}`", self.ty_str(other)),
+                        span,
+                    );
+                    Ty::Error
+                }
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        ExprKind::Try(inner) => {
+            self.not_impl_pub("M9", "`?` error propagation", span);
+            let _ = self.check_expr(ctx, inner, None);
+            Ty::Error
+        }
+        ExprKind::Bang(inner) => {
+            self.not_impl_pub("M9", "`!` force unwrap", span);
+            let _ = self.check_expr(ctx, inner, None);
+            Ty::Error
+        }
+        ExprKind::TypeApply { base, args } => {
+            let _ = (base, args);
+            self.not_impl_pub("M10", "generic value application (`.[...]`)", span);
+            Ty::Error
+        }
+        ExprKind::Closure { params, body } => {
+            self.not_impl_pub("M10", "closures and function values", span);
+            for p in params {
+                if let NodeKind::ClosureParam(cp) = self.loaded.modules[module].ast.kind(p).clone() {
+                    if let Some(t) = cp.ty {
+                        let _ = self.resolve_type_pub(module, t);
+                    }
+                    let _ = self.check_expr(ctx, body, None);
+                }
+            }
+            Ty::Error
+        }
+        ExprKind::Quant { var, lo, hi, body, .. } => {
+            self.not_impl_pub("M11", "`forall`/`exists` quantifiers", span);
+            let _ = self.check_expr(ctx, lo, None);
+            let _ = self.check_expr(ctx, hi, None);
+            ctx.scopes.push(HashMap::new());
+            self.insert_local(
+                ctx,
+                &var.text,
+                Ty::Int(IntTy::I64),
+                false,
+                false,
+                var.span,
+                None,
+            );
+            let _ = self.check_expr(ctx, body, Some(Ty::Bool));
+            ctx.scopes.pop();
+            Ty::Error
+        }
+        ExprKind::If { let_pat, cond, then_block, else_branch } => {
+            self.check_if(ctx, node, let_pat, cond, then_block, else_branch, &expected, span)
+        }
+        ExprKind::Match { scrut, arms } => self.check_match(ctx, node, scrut, &arms, &expected, span),
+        ExprKind::While { let_pat, cond, contracts, body } => {
+            if let Some(p) = let_pat {
+                self.not_impl_pub("M9", "`while let`", self.span_of(module, p));
+            }
+            if let Some(c) = contracts.first() {
+                self.not_impl_pub("M11", "loop contracts (`invariant`/`decreases`)", c.keyword_span);
+            }
+            let t = self.check_expr(ctx, cond, Some(Ty::Bool));
+            self.require_bool(ctx, cond, &t, "`while` condition");
+            ctx.loop_depth += 1;
+            let _ = self.check_block(ctx, body, Some(Ty::Unit));
+            ctx.loop_depth -= 1;
+            self.set_expr_ty(module, node, Ty::Unit);
+            Ty::Unit
+        }
+        ExprKind::For { binding, iter, range_end, contracts, body } => {
+            if let Some(c) = contracts.first() {
+                self.not_impl_pub("M11", "loop contracts (`invariant`/`decreases`)", c.keyword_span);
+            }
+            self.check_for(ctx, node, &binding, iter, range_end, body, span)
+        }
+        ExprKind::Loop { body } => {
+            ctx.loop_depth += 1;
+            let _ = self.check_block(ctx, body, Some(Ty::Unit));
+            ctx.loop_depth -= 1;
+            self.set_expr_ty(module, node, Ty::Unit);
+            Ty::Unit
+        }
+        ExprKind::Block(body) => {
+            let t = self.check_block(ctx, body, expected.clone());
+            let t = self.finalize_pub(module, node, &t);
+            self.set_expr_ty(module, node, t.clone());
+            t
+        }
+        ExprKind::Return(expr) => {
+            let ret = ctx.ret.clone();
+            match expr {
+                Some(e) => {
+                    let t = self.check_expr(ctx, e, Some(ret.clone()));
+                    let t = self.finalize_pub(module, e, &t);
+                    if !self.coerce_pub(ctx, e, &t, &ret) {
+                        let sp = self.span_of(module, e);
+                        self.mismatch(sp, &ret, &t);
+                    }
+                }
+                None => {
+                    if !matches!(ret, Ty::Unit | Ty::Error) {
+                        self.err_pub(
+                            "E1004",
+                            format!(
+                                "`return` without a value in function returning `{}`",
+                                self.ty_str(&ret)
+                            ),
+                            span,
+                        );
+                    }
+                }
+            }
+            self.set_expr_ty(module, node, Ty::Never);
+            Ty::Never
+        }
+        ExprKind::Bail { expr, .. } => {
+            self.not_impl_pub("M9", "`bail ... to` multi-frame returns", span);
+            let _ = self.check_expr(ctx, expr, None);
+            self.set_expr_ty(module, node, Ty::Never);
+            Ty::Never
+        }
+        ExprKind::Break(expr) => {
+            if let Some(e) = expr {
+                let _ = self.check_expr(ctx, e, None);
+            }
+            if ctx.loop_depth == 0 {
+                self.err_pub("E1004", "`break` outside of a loop", span);
+            }
+            self.set_expr_ty(module, node, Ty::Never);
+            Ty::Never
+        }
+        ExprKind::Continue => {
+            if ctx.loop_depth == 0 {
+                self.err_pub("E1004", "`continue` outside of a loop", span);
+            }
+            self.set_expr_ty(module, node, Ty::Never);
+            Ty::Never
+        }
+        ExprKind::Builtin(b) => self.check_builtin_expr(ctx, node, b, &expected, span),
+    }
+}
+
+fn check_array_lit(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    elems: &ArrayElems,
+    expected: &Option<Ty>,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    let exp_elem = match expected.as_ref().map(|t| t.strip_refined()) {
+        Some(Ty::Array { elem, .. }) => Some((**elem).clone()),
+        Some(Ty::ArraySeq { elem, .. }) => Some((**elem).clone()),
+        Some(Ty::Slice { inner, .. }) => Some((**inner).clone()),
+        _ => None,
+    };
+    let mut elem_ty = exp_elem;
+    match elems {
+        ArrayElems::List(items) => {
+            for &it in items {
+                let t = self.check_expr(ctx, it, elem_ty.clone());
+                let t = self.finalize_pub(module, it, &t);
+                match &elem_ty {
+                    None => elem_ty = Some(t),
+                    Some(et) => {
+                        if !self.can_coerce_pub(&t, et) {
+                            if matches!(t, Ty::IntLit) {
+                                let _ = self.coerce_pub(ctx, it, &t, et);
+                            } else {
+                                let sp = self.span_of(module, it);
+                                self.mismatch(sp, et, &t);
+                            }
+                        }
+                    }
+                }
+            }
+            let elem = match elem_ty {
+                Some(e) => e,
+                None => match expected.as_ref().map(|t| t.strip_refined()) {
+                    Some(Ty::Array { elem, .. }) | Some(Ty::ArraySeq { elem, .. }) => (**elem).clone(),
+                    _ => {
+                        self.err_pub("E1004", "cannot infer element type of empty array literal", span);
+                        Ty::Error
+                    }
+                },
+            };
+            let ty = match expected.as_ref().map(|t| t.strip_refined()) {
+                Some(Ty::ArraySeq { kind, .. }) => {
+                    Ty::ArraySeq { elem: Box::new(elem), kind: kind.clone() }
+                }
+                Some(Ty::Slice { is_const, .. }) => {
+                    Ty::Slice { is_const: *is_const, inner: Box::new(elem) }
+                }
+                _ => Ty::Array { elem: Box::new(elem), len: items.len() as u64 },
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        ArrayElems::Repeat(value, count) => {
+            let t = self.check_expr(ctx, *value, elem_ty.clone());
+            let t = self.finalize_pub(module, *value, &t);
+            let _ = self.check_expr(ctx, *count, Some(Ty::Int(IntTy::Usize)));
+            let n = self.eval_const_int_pub(module, *count).unwrap_or(0).max(0) as u64;
+            let ty = match expected.as_ref().map(|t| t.strip_refined()) {
+                Some(Ty::ArraySeq { kind, .. }) => {
+                    Ty::ArraySeq { elem: Box::new(t), kind: kind.clone() }
+                }
+                _ => Ty::Array { elem: Box::new(t), len: n },
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+    }
+}
+
+fn check_unary(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    op: UnaryOp,
+    expr: NodeId,
+    expected: &Option<Ty>,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    if op == UnaryOp::Neg {
+        // Handle negative integer literals as a single untyped constant so
+        // that `-128` adapts to `i8` and `-2147483648` to `i32`.
+        let is_literal = matches!(
+            self.loaded.modules[module].ast.kind(expr),
+            NodeKind::Expr(ExprKind::IntLit { .. }) | NodeKind::Expr(ExprKind::CharLit(_))
+        );
+        if is_literal && self.lit_value(module, node).is_some() {
+            if let Some(exp) = expected {
+                let target = exp.strip_refined().clone();
+                if matches!(target, Ty::Int(_)) {
+                    if self.adapt_literal(module, node, &target) {
+                        let t = self.expr_ty(module, node);
+                        if !t.is_error() {
+                            return t;
+                        }
+                        return Ty::Error;
+                    }
+                }
+            }
+            let ty = match self.lit_value(module, node) {
+                Some(v) if v >= i64::MIN as i128 && v <= i64::MAX as i128 => Ty::Int(IntTy::I64),
+                Some(v) if v >= 0 && v <= u64::MAX as i128 => Ty::Int(IntTy::U64),
+                _ => Ty::Error,
+            };
+            self.set_literal_type(module, node, ty.clone());
+            return ty;
+        }
+    }
+    let t = self.check_expr(ctx, expr, expected.clone());
+    let t = self.finalize_pub(module, expr, &t);
+    let ty = match op {
+        UnaryOp::Neg => {
+            if !t.is_numeric() && !t.is_error() {
+                self.err_pub(
+                    "E0303",
+                    format!("cannot negate value of type `{}`", self.ty_str(&t)),
+                    span,
+                );
+                Ty::Error
+            } else {
+                t
+            }
+        }
+        UnaryOp::Not => {
+            self.require_bool(ctx, expr, &t, "`!` operand");
+            Ty::Bool
+        }
+        UnaryOp::BitNot => {
+            if !t.is_int() && !t.is_error() {
+                self.err_pub(
+                    "E0303",
+                    format!("cannot apply `~` to value of type `{}`", self.ty_str(&t)),
+                    span,
+                );
+                Ty::Error
+            } else {
+                t
+            }
+        }
+        UnaryOp::Deref => match t.strip_refined() {
+            Ty::Ref { inner, .. } => (**inner).clone(),
+            Ty::Error => Ty::Error,
+            other => {
+                self.err_pub(
+                    "E1004",
+                    format!("cannot dereference value of type `{}`", self.ty_str(other)),
+                    span,
+                );
+                Ty::Error
+            }
+        },
+        UnaryOp::Addr | UnaryOp::AddrConst => {
+            let is_const = op == UnaryOp::AddrConst;
+            if !is_const {
+                if let Some(info) = self.place_info(ctx, expr) {
+                    if !info.mutable && !info.is_const {
+                        let name = info.root_name.clone().unwrap_or_else(|| "binding".to_string());
+                        let d = levy_diag::Diagnostic::error(
+                            "E0205",
+                            format!(
+                                "cannot take mutable reference `&{}` to immutable `let` binding",
+                                name
+                            ),
+                            span,
+                        )
+                        .label(info.decl_span, format!("declared `let` (immutable) here"))
+                        .label(
+                            span,
+                            format!("mutable borrow `&{}` requires `var`", self.ty_str(&info.ty)),
+                        )
+                        .help(format!(
+                            "change `let {}` to `var {}`, or accept `&const {}` if the callee only reads it",
+                            name, name, self.ty_str(&info.ty)
+                        ));
+                        self.diagnostics.push(d);
+                    } else if !info.mutable && info.is_const {
+                        let name = info.root_name.clone().unwrap_or_else(|| "binding".to_string());
+                        self.err_pub(
+                            "E0205",
+                            format!(
+                                "cannot take mutable reference `&{}` to immutable `const` binding",
+                                name
+                            ),
+                            span,
+                        );
+                    }
+                }
+            }
+            Ty::Ref { is_const, inner: Box::new(t) }
+        }
+    };
+    self.set_expr_ty(module, node, ty.clone());
+    ty
+}
+
+fn check_binary(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    op: BinOp,
+    lhs: NodeId,
+    rhs: NodeId,
+    op_span: Span,
+    expected: &Option<Ty>,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    if op == BinOp::Coalesce {
+        self.not_impl_pub("M9", "`??` optional coalescing", op_span);
+        let _ = self.check_expr(ctx, lhs, None);
+        let _ = self.check_expr(ctx, rhs, None);
+        self.set_expr_ty(module, node, Ty::Error);
+        return Ty::Error;
+    }
+    if op == BinOp::And || op == BinOp::Or {
+        let lt = self.check_expr(ctx, lhs, Some(Ty::Bool));
+        let lt = self.finalize_pub(module, lhs, &lt);
+        self.require_bool(ctx, lhs, &lt, "logical operand");
+        let rt = self.check_expr(ctx, rhs, Some(Ty::Bool));
+        let rt = self.finalize_pub(module, rhs, &rt);
+        self.require_bool(ctx, rhs, &rt, "logical operand");
+        self.set_expr_ty(module, node, Ty::Bool);
+        return Ty::Bool;
+    }
+    let lhs_lit = self.is_literalish(module, lhs);
+    let rhs_lit = self.is_literalish(module, rhs);
+    let lt;
+    let rt;
+    if lhs_lit && rhs_lit {
+        let target = match expected.as_ref().map(|t| t.strip_refined()) {
+            Some(Ty::Int(i)) => Some(Ty::Int(*i)),
+            Some(Ty::Float(f)) => Some(Ty::Float(*f)),
+            _ => None,
+        };
+        let lt0 = self.check_expr(ctx, lhs, target.clone());
+        let rt0 = self.check_expr(ctx, rhs, target.clone());
+        lt = self.finalize_pub(module, lhs, &lt0);
+        rt = self.finalize_pub(module, rhs, &rt0);
+    } else if lhs_lit && !rhs_lit {
+        let rt0 = self.check_expr(ctx, rhs, None);
+        rt = self.finalize_pub(module, rhs, &rt0);
+        let hint = if rt.is_numeric() { Some(rt.clone()) } else { None };
+        let lt0 = self.check_expr(ctx, lhs, hint);
+        lt = self.finalize_pub(module, lhs, &lt0);
+    } else if rhs_lit && !lhs_lit {
+        let lt0 = self.check_expr(ctx, lhs, None);
+        lt = self.finalize_pub(module, lhs, &lt0);
+        let hint = if lt.is_numeric() { Some(lt.clone()) } else { None };
+        let rt0 = self.check_expr(ctx, rhs, hint);
+        rt = self.finalize_pub(module, rhs, &rt0);
+    } else {
+        let lt0 = self.check_expr(ctx, lhs, None);
+        lt = self.finalize_pub(module, lhs, &lt0);
+        let rt0 = self.check_expr(ctx, rhs, None);
+        rt = self.finalize_pub(module, rhs, &rt0);
+    }
+
+    let result = match op {
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if lt.is_int() && rt.is_int() {
+                match (lt.as_int(), rt.as_int()) {
+                    (Some(a), Some(b)) if a != b => {
+                        self.mixed_width_error(span, &lt, &rt, op, true);
+                    }
+                    _ => {}
+                }
+            } else if matches!((&lt, &rt), (Ty::Float(a), Ty::Float(b)) if a == b) {
+                // okay
+            } else if !lt.is_error() && !rt.is_error() {
+                self.err_pub(
+                    "E0303",
+                    format!(
+                        "cannot compare `{}` and `{}` with `{}`",
+                        self.ty_str(&lt),
+                        self.ty_str(&rt),
+                        op.symbol()
+                    ),
+                    span,
+                );
+            }
+            Ty::Bool
+        }
+        BinOp::Eq | BinOp::Ne => {
+            if lt.is_error() || rt.is_error() {
+                // already diagnosed
+            } else if lt.is_int() && rt.is_int() {
+                if lt.as_int() != rt.as_int() {
+                    self.mixed_width_error(span, &lt, &rt, op, true);
+                }
+            } else if self.can_coerce_pub(&lt, &rt) || self.can_coerce_pub(&rt, &lt) {
+                // structural equality is permitted for equal types
+            } else {
+                self.err_pub(
+                    "E0303",
+                    format!(
+                        "cannot compare `{}` and `{}` with `{}`",
+                        self.ty_str(&lt),
+                        self.ty_str(&rt),
+                        op.symbol()
+                    ),
+                    span,
+                );
+            }
+            Ty::Bool
+        }
+        BinOp::Shl | BinOp::Shr => {
+            if !lt.is_int() && !lt.is_error() {
+                self.err_pub(
+                    "E0303",
+                    format!("shift left operand must be an integer, found `{}`", self.ty_str(&lt)),
+                    span,
+                );
+                Ty::Error
+            } else if !rt.is_int() && !rt.is_error() {
+                self.err_pub(
+                    "E0303",
+                    format!("shift amount must be an integer, found `{}`", self.ty_str(&rt)),
+                    span,
+                );
+                Ty::Error
+            } else {
+                lt.clone()
+            }
+        }
+        _ => {
+            if lt.is_error() || rt.is_error() {
+                Ty::Error
+            } else if !lt.is_numeric() || !rt.is_numeric() {
+                self.err_pub(
+                    "E0303",
+                    format!(
+                        "operator `{}` cannot be applied to `{}` and `{}`",
+                        op.symbol(),
+                        self.ty_str(&lt),
+                        self.ty_str(&rt)
+                    ),
+                    span,
+                );
+                Ty::Error
+            } else if lt.as_int().is_some() && rt.as_int().is_some() {
+                if lt.as_int() != rt.as_int() {
+                    self.mixed_width_error(span, &lt, &rt, op, false);
+                    Ty::Error
+                } else {
+                    lt.clone()
+                }
+            } else if let (Ty::Float(a), Ty::Float(b)) = (&lt, &rt) {
+                if a != b {
+                    self.mixed_width_error(span, &lt, &rt, op, false);
+                    Ty::Error
+                } else {
+                    lt.clone()
+                }
+            } else {
+                self.mixed_width_error(span, &lt, &rt, op, false);
+                Ty::Error
+            }
+        }
+    };
+    self.set_expr_ty(module, node, result.clone());
+    result
+}
+
+fn mixed_width_error(&mut self, span: Span, lt: &Ty, rt: &Ty, op: BinOp, _is_cmp: bool) {
+    let verb = match op {
+        BinOp::Add | BinOp::AddWrap => "add",
+        BinOp::Sub | BinOp::SubWrap => "subtract",
+        BinOp::Mul | BinOp::MulWrap => "multiply",
+        BinOp::Div => "divide",
+        BinOp::Rem => "take the remainder of",
+        BinOp::Shl | BinOp::Shr => "shift",
+        BinOp::BitAnd => "combine",
+        BinOp::BitOr => "combine",
+        BinOp::BitXor => "combine",
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => "compare",
+        _ => "combine",
+    };
+    let l = self.ty_str(lt);
+    let r = self.ty_str(rt);
+    let (sym_l, sym_r) = match op {
+        BinOp::Add | BinOp::AddWrap => ("+", "+"),
+        _ => (op.symbol(), op.symbol()),
+    };
+    let d = levy_diag::Diagnostic::error(
+        "E0302",
+        format!("cannot {} `{}` and `{}` without an explicit cast", verb, l, r),
+        span,
+    )
+    .note("Levy performs arithmetic at exact operand widths and never widens signed/unsigned implicitly")
+    .help(format!(
+        "cast explicitly, e.g., `(a as i64) {} (b as i64)` or `a {} (b as {})`",
+        sym_l, sym_r, r
+    ));
+    self.diagnostics.push(d);
+}
+
+fn bin_type_error(&mut self, span: Span, lt: &Ty, rt: &Ty, op: AssignOp) {
+    let _ = op;
+    self.err_pub(
+        "E0302",
+        format!(
+            "cannot assign value of type `{}` to `{}` without an explicit cast",
+            self.ty_str(rt),
+            self.ty_str(lt)
+        ),
+        span,
+    );
+}
+
+fn is_literalish(&self, module: usize, node: NodeId) -> bool {
+    match self.loaded.modules[module].ast.kind(node) {
+        NodeKind::Expr(ExprKind::IntLit { .. })
+        | NodeKind::Expr(ExprKind::CharLit(_))
+        | NodeKind::Expr(ExprKind::FloatLit(_)) => true,
+        NodeKind::Expr(ExprKind::Unary { op: UnaryOp::Neg, expr }) => {
+            self.is_literalish(module, *expr)
+        }
+        NodeKind::Expr(ExprKind::Unary { op: UnaryOp::BitNot, expr }) => {
+            self.is_literalish(module, *expr)
+        }
+        _ => false,
+    }
+}
+
+fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], span: Span) -> Ty {
+    let module = ctx.module;
+    // Local variable.
+    if qual.len() == 1 {
+        let name = &qual[0].text;
+        if let Some(local) = self.lookup_local_ctx(ctx, name) {
+            self.set_expr_res(module, node, Resolution::Local(local));
+            let ty = self.local_info(local).ty.clone();
+            self.set_expr_ty(module, node, ty.clone());
+            return ty;
+        }
+    }
+    // Enum variant with `Enum::Variant` path syntax.
+    if qual.len() >= 2 {
+        let ename = &qual[qual.len() - 2];
+        let vname = &qual[qual.len() - 1];
+        if let Some(def) = self.module_scope_own(module, &ename.text) {
+            if let DefKind::Enum(info) = self.def_clone(def).kind {
+                if let Some(vi) = info.variants.iter().position(|v| v.name == vname.text) {
+                    if !matches!(info.variants[vi].kind, VariantKindInfo::Unit) {
+                        self.err_pub(
+                            "E1004",
+                            format!(
+                                "enum variant `{}.{}` requires a payload",
+                                info.name, vname.text
+                            ),
+                            span,
+                        );
+                    }
+                    self.set_expr_res(module, node, Resolution::EnumVariant { def, variant: vi as u32 });
+                    let ty = Ty::Enum { def, var_mode: false };
+                    self.set_expr_ty(module, node, ty.clone());
+                    return ty;
+                }
+                self.err_pub(
+                    "E1004",
+                    format!("enum `{}` has no variant `{}`", info.name, vname.text),
+                    span,
+                );
+                return Ty::Error;
+            }
+        }
+    }
+    let res = self.resolve_path_expr(Some(ctx), module, qual, span, Some(node));
+    match res {
+        Resolution::Local(_) => {
+            let ty = self.expr_ty(module, node);
+            ty
+        }
+        Resolution::Def(def) => {
+            let d = self.def_clone(def);
+            match d.kind {
+                DefKind::Global(g) => {
+                    let ty = g.ty.unwrap_or(Ty::Error);
+                    self.set_expr_ty(module, node, ty.clone());
+                    ty
+                }
+                DefKind::Fn(f) => {
+                    let params = f.params.iter().map(|p| p.ty.clone()).collect();
+                    let ty = Ty::Fn { params, ret: Box::new(f.ret.clone()) };
+                    self.set_expr_ty(module, node, ty.clone());
+                    ty
+                }
+                DefKind::Enum(info) => {
+                    self.err_pub(
+                        "E1004",
+                        format!("enum `{}` must be qualified by a variant name", info.name),
+                        span,
+                    );
+                    Ty::Error
+                }
+                DefKind::Struct(info) => {
+                    self.err_pub(
+                        "E1004",
+                        format!("struct `{}` cannot be used as a value; use a struct literal", info.name),
+                        span,
+                    );
+                    Ty::Error
+                }
+                DefKind::Alias(_) | DefKind::Pending => Ty::Error,
+            }
+        }
+        Resolution::Builtin(b) => {
+            let ty = match b {
+                BuiltinKind::Str => Ty::Fn {
+                    params: vec![Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) }],
+                    ret: Box::new(Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) }),
+                },
+                BuiltinKind::Abort | BuiltinKind::Exit => {
+                    Ty::Fn { params: Vec::new(), ret: Box::new(Ty::Never) }
+                }
+                BuiltinKind::Some => Ty::Error,
+                BuiltinKind::Ok | BuiltinKind::Err => Ty::Error,
+                _ => Ty::Error,
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        Resolution::EnumVariant { def, .. } => {
+            let ty = Ty::Enum { def, var_mode: false };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        Resolution::Module(_) | Resolution::None => Ty::Error,
+    }
+}
+
+fn check_struct_lit(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    qual: &[Name],
+    fields: &[NodeId],
+    rest: bool,
+    _expected: &Option<Ty>,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    // Enum struct-variant literal: `Enum.Variant { ... }` parsed as qual
+    // `[Enum, Variant]` (or path resolution by module).
+    let mut enum_ctor: Option<(DefId, usize, Vec<FieldInfo>, String)> = None;
+    let mut struct_def: Option<(DefId, Vec<FieldInfo>, String)> = None;
+    if qual.len() == 2 {
+        let ename = &qual[0].text;
+        let vname = &qual[1].text;
+        let def = self.lookup_type_def_simple(module, ename);
+        if let Some(def) = def {
+            if let DefKind::Enum(info) = self.def_clone(def).kind {
+                if let Some(vi) = info.variants.iter().position(|v| v.name == *vname) {
+                    match &info.variants[vi].kind {
+                        VariantKindInfo::Struct(fs) => {
+                            enum_ctor = Some((def, vi, fs.clone(), info.name.clone()));
+                        }
+                        _ => {
+                            self.err_pub(
+                                "E1004",
+                                format!(
+                                    "enum variant `{}.{}` has no named fields",
+                                    info.name, vname
+                                ),
+                                span,
+                            );
+                            return Ty::Error;
+                        }
+                    }
+                } else {
+                    self.err_pub(
+                        "E1004",
+                        format!("enum `{}` has no variant `{}`", info.name, vname),
+                        span,
+                    );
+                    return Ty::Error;
+                }
+            }
+        }
+    }
+    if enum_ctor.is_none() {
+        let ty = self.resolve_type_name(module, qual, span);
+        match ty {
+            Some(def) => match self.def_clone(def).kind {
+                DefKind::Struct(info) => struct_def = Some((def, info.fields.clone(), info.name.clone())),
+                DefKind::Enum(info) => {
+                    self.err_pub(
+                        "E1004",
+                        format!("enum `{}` requires a variant in a struct literal", info.name),
+                        span,
+                    );
+                    return Ty::Error;
+                }
+                _ => {
+                    self.err_pub("E1004", format!("`{}` is not a struct type", qual.last().map(|n| n.text.as_str()).unwrap_or("")), span);
+                    return Ty::Error;
+                }
+            },
+            None => return Ty::Error,
+        }
+    }
+    let struct_id = struct_def.as_ref().map(|x| x.0);
+    let (field_infos, name_for_msg, _is_enum) = if let Some((_, _, fs, n)) = &enum_ctor {
+        (fs.clone(), n.clone(), true)
+    } else {
+        let (_, fs, n) = struct_def.unwrap();
+        (fs, n, false)
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for &fid in fields {
+        let f = match Some(self.loaded.modules[module].ast.kind(fid).clone()) {
+            Some(NodeKind::FieldInit(f)) => f,
+            _ => continue,
+        };
+        let (fname, value_node) = match &f.name {
+            Some(n) => (n.text.clone(), f.value),
+            None => {
+                // Shorthand `S { x }`: the value expression must be a local name.
+                let v = Some(self.loaded.modules[module].ast.expr(f.value).clone());
+                match v {
+                    Some(ExprKind::Path { qual, .. }) if qual.len() == 1 => {
+                        (qual[0].text.clone(), f.value)
+                    }
+                    _ => {
+                        self.err_pub(
+                            "E1004",
+                            "shorthand field initializer must be an identifier; write `field: value`",
+                            f.span,
+                        );
+                        continue;
+                    }
+                }
+            }
+        };
+        let Some(finfo) = field_infos.iter().find(|x| x.name == fname) else {
+            // Field visibility on imported private fields.
+            let avail = field_infos.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ");
+            self.err_pub(
+                "E1004",
+                format!("unknown field `{}` in `{}` (fields: {})", fname, name_for_msg, avail),
+                f.span,
+            );
+            let _ = self.check_expr(ctx, value_node, None);
+            continue;
+        };
+        if seen.contains(&fname) {
+            self.err_pub(
+                "E1002",
+                format!("field `{}` specified more than once in `{}` literal", fname, name_for_msg),
+                f.span,
+            );
+        }
+        seen.push(fname.clone());
+        let vt = self.check_expr(ctx, value_node, Some(finfo.ty.clone()));
+        let vt = self.finalize_pub(module, value_node, &vt);
+        if !self.coerce_pub(ctx, value_node, &vt, &finfo.ty) {
+            let sp = self.span_of(module, value_node);
+            self.mismatch(sp, &finfo.ty, &vt);
+        }
+    }
+    if !rest {
+        for finfo in &field_infos {
+            if !seen.contains(&finfo.name) && finfo.default.is_none() {
+                self.err_pub(
+                    "E1004",
+                    format!("missing field `{}` in `{}` literal", finfo.name, name_for_msg),
+                    span,
+                );
+            }
+        }
+    }
+    let ty = if let Some((def, _, _, _)) = enum_ctor {
+        Ty::Enum { def, var_mode: false }
+    } else {
+        Ty::Struct(struct_id.unwrap())
+    };
+    self.set_expr_ty(module, node, ty.clone());
+    ty
+}
+
+fn lookup_type_def_simple(&self, module: usize, name: &str) -> Option<DefId> {
+    let own = self.module_scope_simple(module, name)?;
+    Some(own)
+}
+
+fn module_scope_simple(&self, module: usize, name: &str) -> Option<DefId> {
+    // `own` is private to check.rs, but included code has access.
+    if let Some(&id) = self.module_scopes[module].own.get(name) {
+        return Some(id);
+    }
+    if let Some(ScopeItem::Def(id)) = self.module_scopes[module].imported_items.get(name) {
+        return Some(*id);
+    }
+    None
+}
+
+fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Name, span: Span) -> Ty {
+    let module = ctx.module;
+    // Enum unit variant as `Enum.Variant`.
+    if let ExprKind::Path { qual, .. } = self.loaded.modules[module].ast.expr(base).clone() {
+        if qual.len() == 1 {
+            if let Some(def) = self.module_scope_simple(module, &qual[0].text) {
+                if let DefKind::Enum(info) = self.def_clone(def).kind {
+                    if let Some(vi) = info.variants.iter().position(|v| v.name == name.text) {
+                        if !matches!(info.variants[vi].kind, VariantKindInfo::Unit) {
+                            self.err_pub(
+                                "E1004",
+                                format!(
+                                    "enum variant `{}.{}` requires a payload",
+                                    info.name, name.text
+                                ),
+                                span,
+                            );
+                        }
+                        self.set_expr_res(module, base, Resolution::Def(def));
+                        self.set_expr_res(
+                            module,
+                            node,
+                            Resolution::EnumVariant { def, variant: vi as u32 },
+                        );
+                        let ty = Ty::Enum { def, var_mode: false };
+                        self.set_expr_ty(module, node, ty.clone());
+                        return ty;
+                    }
+                    self.err_pub(
+                        "E1004",
+                        format!("enum `{}` has no variant `{}`", info.name, name.text),
+                        span,
+                    );
+                    return Ty::Error;
+                }
+            }
+        }
+    }
+    let bt = self.check_expr(ctx, base, None);
+    let bt = self.finalize_pub(module, base, &bt);
+    let ty = match bt.strip_refined() {
+        Ty::Struct(def) => {
+            let info = match self.def_clone(*def).kind {
+                DefKind::Struct(s) => s,
+                _ => {
+                    return Ty::Error;
+                }
+            };
+            match info.fields.iter().find(|f| f.name == name.text) {
+                Some(f) => f.ty.clone(),
+                None => {
+                    let avail = info.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
+                    self.err_pub(
+                        "E1004",
+                        format!(
+                            "struct `{}` has no field `{}` (fields: {})",
+                            info.name, name.text, avail
+                        ),
+                        span,
+                    );
+                    Ty::Error
+                }
+            }
+        }
+        Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. } => {
+            if name.text == "len" {
+                Ty::Int(IntTy::I64)
+            } else {
+                self.err_pub(
+                    "E1004",
+                    format!(
+                        "arrays and slices have no field `{}`; available property is `len`",
+                        name.text
+                    ),
+                    span,
+                );
+                Ty::Error
+            }
+        }
+        Ty::Pool(_) | Ty::Queue(_) => {
+            self.not_impl_pub("M13", "pool/queue field access", span);
+            Ty::Error
+        }
+        Ty::Error => Ty::Error,
+        other => {
+            self.err_pub(
+                "E1004",
+                format!("type `{}` has no field `{}`", self.ty_str(other), name.text),
+                span,
+            );
+            Ty::Error
+        }
+    };
+    self.set_expr_ty(module, node, ty.clone());
+    ty
+}
+
+fn check_call(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    callee: NodeId,
+    args: &[NodeId],
+    expected: &Option<Ty>,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    let callee_kind = Some(self.loaded.modules[module].ast.expr(callee).clone());
+    let ty = match callee_kind {
+        Some(ExprKind::Path { qual, args: targs }) => {
+            if !targs.is_empty() {
+                self.not_impl_pub("M10", "generic function calls", span);
+            }
+            // Builtin constructors and global prelude functions.
+            let mut res: Option<Resolution> = None;
+            if qual.len() == 1 {
+                if let Some(local) = self.lookup_local_ctx(ctx, &qual[0].text) {
+                    self.set_expr_res(module, callee, Resolution::Local(local));
+                    res = Some(Resolution::Local(local));
+                }
+            }
+            if res.is_none() {
+                if qual.len() == 1 {
+                    if let Some(&id) = self.module_scopes[module].own.get(&qual[0].text) {
+                        self.set_expr_res(module, callee, Resolution::Def(id));
+                        res = Some(Resolution::Def(id));
+                    }
+                }
+            }
+            if res.is_none() {
+                if let Some(b) = self.builtin_value(qual.last().map(|n| n.text.as_str()).unwrap_or("")) {
+                    if qual.len() == 1 {
+                        self.set_expr_res(module, callee, Resolution::Builtin(b));
+                        res = Some(Resolution::Builtin(b));
+                    }
+                }
+            }
+            if res.is_none() {
+                let r = self.resolve_path_expr(Some(ctx), module, &qual, span, Some(callee));
+                res = Some(r);
+            }
+            match res.unwrap_or(Resolution::None) {
+                Resolution::Def(def) => match self.def_clone(def).kind {
+                    DefKind::Fn(f) => {
+                        if args.len() != f.params.len() {
+                            self.err_pub(
+                                "E1006",
+                                format!(
+                                    "function `{}` expects {} argument{}, found {}",
+                                    f.name,
+                                    f.params.len(),
+                                    if f.params.len() == 1 { "" } else { "s" },
+                                    args.len()
+                                ),
+                                span,
+                            );
+                        }
+                        for (i, &a) in args.iter().enumerate() {
+                            if let Some(p) = f.params.get(i) {
+                                let at = self.check_expr(ctx, a, Some(p.ty.clone()));
+                                let at = self.finalize_pub(module, a, &at);
+                                if !self.coerce_pub(ctx, a, &at, &p.ty) {
+                                    let sp = self.span_of(module, a);
+                                    self.mismatch(sp, &p.ty, &at);
+                                }
+                            } else {
+                                let _ = self.check_expr(ctx, a, None);
+                            }
+                        }
+                        f.ret
+                    }
+                    DefKind::Struct(info) => {
+                        self.err_pub(
+                            "E1004",
+                            format!("struct `{}` cannot be called as a function; use a struct literal", info.name),
+                            span,
+                        );
+                        Ty::Error
+                    }
+                    DefKind::Enum(info) => {
+                        self.err_pub(
+                            "E1004",
+                            format!("enum `{}` cannot be called as a function", info.name),
+                            span,
+                        );
+                        Ty::Error
+                    }
+                    DefKind::Global(_) => {
+                        self.err_pub("E1004", "global variable is not callable", span);
+                        Ty::Error
+                    }
+                    DefKind::Alias(_) | DefKind::Pending => Ty::Error,
+                },
+                Resolution::Builtin(b) => self.check_builtin_call(ctx, node, b, args, expected, span),
+                Resolution::Local(lid) => {
+                    let lty = self.local_info(lid).ty.clone();
+                    if matches!(lty, Ty::Fn { .. }) {
+                        self.not_impl_pub("M10", "indirect function calls", span);
+                    } else {
+                        self.err_pub(
+                            "E1004",
+                            format!("value of type `{}` is not callable", self.ty_str(&lty)),
+                            span,
+                        );
+                    }
+                    Ty::Error
+                }
+                Resolution::EnumVariant { .. } => Ty::Error,
+                Resolution::Module(_) | Resolution::None => {
+                    self.err_pub(
+                        "E1004",
+                        format!(
+                            "cannot call `{}`",
+                            qual.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("::")
+                        ),
+                        span,
+                    );
+                    Ty::Error
+                }
+            }
+        }
+        Some(ExprKind::Field { base, name }) => {
+            // Enum tuple-variant constructor `Enum.Variant(args...)`.
+            let mut enum_variant: Option<(DefId, u32, VariantInfo, String)> = None;
+            if let ExprKind::Path { qual, .. } =
+                self.loaded.modules[module].ast.expr(base).clone()
+            {
+                if qual.len() == 1 {
+                    if let Some(def) = self.module_scope_simple(module, &qual[0].text) {
+                        if let DefKind::Enum(info) = self.def_clone(def).kind {
+                            if let Some(vi) = info.variants.iter().position(|v| v.name == name.text) {
+                                enum_variant = Some((
+                                    def,
+                                    vi as u32,
+                                    info.variants[vi].clone(),
+                                    info.name.clone(),
+                                ));
+                            } else {
+                                self.err_pub(
+                                    "E1004",
+                                    format!("enum `{}` has no variant `{}`", info.name, name.text),
+                                    span,
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((def, vi, variant, ename)) = enum_variant {
+                match &variant.kind {
+                    VariantKindInfo::Tuple(tys) => {
+                        if args.len() != tys.len() {
+                            self.err_pub(
+                                "E1006",
+                                format!(
+                                    "enum variant `{}.{}` expects {} argument(s), found {}",
+                                    ename,
+                                    variant.name,
+                                    tys.len(),
+                                    args.len()
+                                ),
+                                span,
+                            );
+                        }
+                        for (i, &a) in args.iter().enumerate() {
+                            if let Some(pt) = tys.get(i) {
+                                let at = self.check_expr(ctx, a, Some(pt.clone()));
+                                let at = self.finalize_pub(module, a, &at);
+                                if !self.coerce_pub(ctx, a, &at, pt) {
+                                    let sp = self.span_of(module, a);
+                                    self.mismatch(sp, pt, &at);
+                                }
+                            } else {
+                                let _ = self.check_expr(ctx, a, None);
+                            }
+                        }
+                        self.set_expr_res(module, base, Resolution::Def(def));
+                        self.set_expr_res(
+                            module,
+                            callee,
+                            Resolution::EnumVariant { def, variant: vi },
+                        );
+                        let ty = Ty::Enum { def, var_mode: false };
+                        self.set_expr_ty(module, callee, ty.clone());
+                        ty
+                    }
+                    VariantKindInfo::Unit => {
+                        self.err_pub(
+                            "E1004",
+                            format!("unit variant `{}.{}` takes no arguments", ename, variant.name),
+                            span,
+                        );
+                        Ty::Error
+                    }
+                    VariantKindInfo::Struct(_) => {
+                        self.err_pub(
+                            "E1004",
+                            format!(
+                                "struct variant `{}.{}` must be constructed with braces",
+                                ename, variant.name
+                            ),
+                            span,
+                        );
+                        Ty::Error
+                    }
+                }
+            } else {
+                // Method call.
+                self.check_method_call(ctx, node, base, &name, args, span)
+            }
+        }
+        Some(ExprKind::TypeApply { base, args: targs }) => {
+            // Generic method or pool/queue constructor.
+            let _ = (base, targs, args);
+            let bty = self.infer_type_apply_receiver(ctx, base);
+            let _ = bty;
+            self.not_impl_pub("M10", "generic method calls / type-applied constructors", span);
+            Ty::Error
+        }
+        _ => {
+            let ct = self.check_expr(ctx, callee, None);
+            let ct = self.finalize_pub(module, callee, &ct);
+            let _ = ct;
+            self.not_impl_pub("M10", "indirect function calls and closures", span);
+            Ty::Error
+        }
+    };
+    self.set_expr_ty(module, node, ty.clone());
+    ty
+}
+
+fn infer_type_apply_receiver(&mut self, ctx: &mut FnCtx, base: NodeId) -> Ty {
+    let module = ctx.module;
+    if let ExprKind::Field { base: inner, name } =
+        self.loaded.modules[module].ast.expr(base).clone()
+    {
+        let _ = name;
+        let _ = inner;
+    }
+    Ty::Error
+}
+
+fn check_builtin_call(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    b: BuiltinKind,
+    args: &[NodeId],
+    expected: &Option<Ty>,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    let u8_slice = Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) };
+    match b {
+        BuiltinKind::Print | BuiltinKind::Println | BuiltinKind::Eprintln => {
+            if args.len() != 1 {
+                self.err_pub(
+                    "E1006",
+                    format!("`{}` expects 1 argument, found {}", b.name(), args.len()),
+                    span,
+                );
+            }
+            if let Some(&a) = args.first() {
+                let at = self.check_expr(ctx, a, Some(u8_slice.clone()));
+                let at = self.finalize_pub(module, a, &at);
+                if !self.coerce_pub(ctx, a, &at, &u8_slice) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &u8_slice, &at);
+                }
+            }
+            for &a in args.iter().skip(1) {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Unit
+        }
+        BuiltinKind::Str => {
+            if args.is_empty() {
+                self.err_pub("E1006", "`str` expects at least 1 argument", span);
+            }
+            for &a in args {
+                let t = self.check_expr(ctx, a, None);
+                let t = self.finalize_pub(module, a, &t);
+                if !self.is_printable(&t) {
+                    self.err_pub(
+                        "E1004",
+                        format!(
+                            "`str` cannot format value of type `{}` (supported: integers, floats, bool, char, strings)",
+                            self.ty_str(&t)
+                        ),
+                        self.span_of(module, a),
+                    );
+                }
+            }
+            u8_slice
+        }
+        BuiltinKind::Abort => {
+            for &a in args {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Never
+        }
+        BuiltinKind::Exit => {
+            if args.len() != 1 {
+                self.err_pub("E1006", "`exit` expects 1 argument", span);
+            }
+            for &a in args {
+                let t = self.check_expr(ctx, a, None);
+                let t = self.finalize_pub(module, a, &t);
+                if !t.is_int() && !t.is_error() {
+                    self.err_pub(
+                        "E1004",
+                        format!("`exit` code must be an integer, found `{}`", self.ty_str(&t)),
+                        span,
+                    );
+                }
+            }
+            Ty::Never
+        }
+        BuiltinKind::Some => {
+            if args.len() != 1 {
+                self.err_pub("E1006", "`Some` expects 1 argument", span);
+            }
+            let exp_inner = match expected.as_ref().map(|t| t.strip_refined()) {
+                Some(Ty::Optional(inner)) => Some((**inner).clone()),
+                _ => None,
+            };
+            let inner = if let Some(&a) = args.first() {
+                let t = self.check_expr(ctx, a, exp_inner.clone());
+                let t = self.finalize_pub(module, a, &t);
+                if let Some(ei) = &exp_inner {
+                    if !self.coerce_pub(ctx, a, &t, ei) {
+                        let sp = self.span_of(module, a);
+                        self.mismatch(sp, ei, &t);
+                    }
+                }
+                t
+            } else {
+                Ty::Error
+            };
+            let ty = exp_inner
+                .map(|i| Ty::Optional(Box::new(i)))
+                .unwrap_or(Ty::Optional(Box::new(inner)));
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        BuiltinKind::Ok | BuiltinKind::Err => {
+            if args.len() != 1 {
+                self.err_pub(
+                    "E1006",
+                    format!("`{}` expects 1 argument", b.name()),
+                    span,
+                );
+            }
+            let expected_union = match expected.as_ref().map(|t| t.strip_refined()) {
+                Some(Ty::ErrorUnion(ok, err)) => Some(((**ok).clone(), (**err).clone())),
+                _ => None,
+            };
+            let Some((ok_ty, err_ty)) = expected_union else {
+                // Infer a union only if both sides are known; otherwise report
+                // the missing context (the v1 rule is contextual error unions).
+                for &a in args {
+                    let _ = self.check_expr(ctx, a, None);
+                }
+                self.err_pub(
+                    "E1004",
+                    format!(
+                        "cannot infer the error union for `{}`; add an explicit result type",
+                        b.name()
+                    ),
+                    span,
+                );
+                return Ty::Error;
+            };
+            let want = if b == BuiltinKind::Ok { ok_ty.clone() } else { err_ty.clone() };
+            if let Some(&a) = args.first() {
+                let t = self.check_expr(ctx, a, Some(want.clone()));
+                let t = self.finalize_pub(module, a, &t);
+                if !self.coerce_pub(ctx, a, &t, &want) {
+                    let sp = self.span_of(module, a);
+                    self.mismatch(sp, &want, &t);
+                }
+            }
+            let ty = Ty::ErrorUnion(Box::new(ok_ty), Box::new(err_ty));
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+    }
+}
+
+fn is_printable(&self, t: &Ty) -> bool {
+    match t.strip_refined() {
+        Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Bool | Ty::Never | Ty::Error => true,
+        Ty::Slice { inner, .. } => matches!(inner.as_ref(), Ty::Int(IntTy::U8)),
+        Ty::Refined(_) => true,
+        _ => false,
+    }
+}
+
+fn check_method_call(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    base: NodeId,
+    name: &Name,
+    args: &[NodeId],
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    let recv = self.check_expr(ctx, base, None);
+    let recv = self.finalize_pub(module, base, &recv);
+    let rbase = recv.deref_for_access().clone();
+    let m = name.text.as_str();
+    match &rbase {
+        Ty::Array { elem, .. }
+        | Ty::ArraySeq { elem, .. }
+        | Ty::Slice { inner: elem, .. } => {
+            let elem = (**elem).clone();
+            match m {
+                "len" => {
+                    if !args.is_empty() {
+                        self.err_pub("E1006", "`len` expects no arguments", span);
+                    }
+                    Ty::Int(IntTy::I64)
+                }
+                "push" | "append" => {
+                    if args.len() != 1 {
+                        self.err_pub("E1006", format!("`{}` expects 1 argument", m), span);
+                    }
+                    if let Some(&a) = args.first() {
+                        let at = self.check_expr(ctx, a, Some(elem.clone()));
+                        let at = self.finalize_pub(module, a, &at);
+                        if !self.coerce_pub(ctx, a, &at, &elem) {
+                            let sp = self.span_of(module, a);
+                            self.mismatch(sp, &elem, &at);
+                        }
+                    }
+                    Ty::Unit
+                }
+                "clear" | "truncate" | "reserve" => {
+                    if m == "truncate" {
+                        if args.len() != 1 {
+                            self.err_pub("E1006", "`truncate` expects 1 argument", span);
+                        }
+                        for &a in args {
+                            let _ = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
+                        }
+                    } else if m == "reserve" {
+                        for &a in args {
+                            let _ = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
+                        }
+                    }
+                    Ty::Unit
+                }
+                "pop" => {
+                    if !args.is_empty() {
+                        self.err_pub("E1006", "`pop` expects no arguments", span);
+                    }
+                    Ty::Optional(Box::new(elem))
+                }
+                "capacity" | "is_empty" => Ty::Int(IntTy::I64),
+                _ => {
+                    if matches!(rbase, Ty::ArraySeq { .. }) {
+                        self.err_pub(
+                            "E1004",
+                            format!("no method `{}` on array type `{}`", m, self.ty_str(&rbase)),
+                            span,
+                        );
+                    } else {
+                        self.err_pub(
+                            "E1004",
+                            format!("no method `{}` on array/slice type `{}`", m, self.ty_str(&rbase)),
+                            span,
+                        );
+                    }
+                    Ty::Error
+                }
+            }
+        }
+        Ty::Struct(info_def) | Ty::Enum { def: info_def, .. } => {
+            let _ = info_def;
+            self.not_impl_pub("M6", &format!("method calls (`.{}`)", m), span);
+            for &a in args {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Error
+        }
+        Ty::Pool(_) => {
+            self.not_impl_pub("M13", &format!("pool methods (`.{}`)", m), span);
+            for &a in args {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Error
+        }
+        Ty::Queue(_) => {
+            self.not_impl_pub("M14", &format!("queue methods (`.{}`)", m), span);
+            for &a in args {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Error
+        }
+        Ty::Error => Ty::Error,
+        other => {
+            self.err_pub(
+                "E1005",
+                format!("no method `{}` on type `{}`", m, self.ty_str(other)),
+                span,
+            );
+            for &a in args {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Error
+        }
+    }
+}
+
+fn check_builtin_expr(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    b: Builtin,
+    _expected: &Option<Ty>,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    let ty = match b {
+        Builtin::Copy(e) => {
+            self.not_impl_pub("M8", "`copy(...)` for non-fixed values", span);
+            let _ = self.check_expr(ctx, e, None);
+            Ty::Error
+        }
+        Builtin::Default { type_args } => {
+            self.not_impl_pub("M6", "`default.[T]()`", span);
+            for a in type_args {
+                let _ = self.resolve_type_arg_type(module, a);
+            }
+            Ty::Error
+        }
+        Builtin::Sizeof(t) => {
+            let _ = self.resolve_type_pub(module, t);
+            Ty::Int(IntTy::Usize)
+        }
+        Builtin::Spawn { func, args, .. } => {
+            self.not_impl_pub("M14", "`spawn` thread creation", span);
+            let _ = func;
+            for a in args {
+                let _ = self.check_expr(ctx, a, None);
+            }
+            Ty::Error
+        }
+    };
+    self.set_expr_ty(module, node, ty.clone());
+    ty
+}
+
+fn check_if(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    let_pat: Option<NodeId>,
+    cond: NodeId,
+    then_block: NodeId,
+    else_branch: Option<NodeId>,
+    expected: &Option<Ty>,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    let cond_ty = self.check_expr(ctx, cond, None);
+    let cond_ty = self.finalize_pub(module, cond, &cond_ty);
+    let then_ty;
+    if let Some(pat) = let_pat {
+        let mut cov = Coverage::default();
+        let mut binds = Vec::new();
+        ctx.scopes.push(HashMap::new());
+        self.check_match_pattern(ctx, pat, &cond_ty, &mut binds, &mut cov);
+        for b in binds {
+            self.insert_local(ctx, &b.name, b.ty, false, false, b.span, b.node);
+        }
+        then_ty = self.check_block(ctx, then_block, expected.clone());
+        ctx.scopes.pop();
+    } else {
+        self.require_bool(ctx, cond, &cond_ty, "`if` condition");
+        then_ty = self.check_block(ctx, then_block, expected.clone());
+    }
+    let else_ty = match else_branch {
+        Some(eb) => {
+            if matches!(self.loaded.modules[module].ast.expr(eb), ExprKind::If { .. }) {
+                self.check_expr(ctx, eb, expected.clone())
+            } else {
+                self.check_block(ctx, eb, expected.clone())
+            }
+        }
+        None => Ty::Unit,
+    };
+    let result = if let Some(exp) = expected {
+        let _ = (then_ty, else_ty, span);
+        exp.clone()
+    } else if matches!(then_ty, Ty::Unit | Ty::Never) {
+        else_ty
+    } else if matches!(else_ty, Ty::Unit | Ty::Never) {
+        if else_branch.is_some() { then_ty } else { Ty::Unit }
+    } else if self.can_coerce_pub(&else_ty, &then_ty) {
+        then_ty
+    } else if self.can_coerce_pub(&then_ty, &else_ty) {
+        else_ty
+    } else {
+        self.mismatch(
+            span,
+            &then_ty,
+            &else_ty,
+        );
+        Ty::Error
+    };
+    self.set_expr_ty(module, node, result.clone());
+    result
+}
+
+fn check_match(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    scrut: NodeId,
+    arms: &[NodeId],
+    expected: &Option<Ty>,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    let st = self.check_expr(ctx, scrut, None);
+    let st = self.finalize_pub(module, scrut, &st);
+    let arm_data: Vec<MatchArm> = arms
+        .iter()
+        .filter_map(|&a| match Some(self.loaded.modules[module].ast.kind(a).clone()) {
+            Some(NodeKind::MatchArm(arm)) => Some(arm),
+            _ => None,
+        })
+        .collect();
+    let mut cov = if let Ty::Enum { def, .. } = st.strip_refined() {
+        if let DefKind::Enum(info) = self.def_clone(*def).kind {
+            Coverage { variants: vec![false; info.variants.len()], ..Coverage::default() }
+        } else {
+            Coverage::default()
+        }
+    } else {
+        Coverage::default()
+    };
+    let mut result_ty: Option<Ty> = expected.clone();
+    for (arm_idx, &arm_id) in arms.iter().enumerate() {
+        let arm = &arm_data[arm_idx];
+        let mut arm_binds = Vec::new();
+        let mut arm_cov = if let Ty::Enum { def, .. } = st.strip_refined() {
+            if let DefKind::Enum(info) = self.def_clone(*def).kind {
+                Coverage { variants: vec![false; info.variants.len()], ..Coverage::default() }
+            } else {
+                Coverage::default()
+            }
+        } else {
+            Coverage::default()
+        };
+        ctx.scopes.push(HashMap::new());
+        self.check_match_pattern(ctx, arm.pat, &st, &mut arm_binds, &mut arm_cov);
+        for b in arm_binds {
+            self.insert_local(ctx, &b.name, b.ty, false, false, b.span, b.node);
+        }
+        if let Some(g) = arm.guard {
+            let gt = self.check_expr(ctx, g, Some(Ty::Bool));
+            self.require_bool(ctx, g, &gt, "match guard");
+        }
+        let body_exp = result_ty.clone();
+        let bt = self.check_expr(ctx, arm.body, body_exp.clone());
+        let bt = self.finalize_pub(module, arm.body, &bt);
+        if let Some(rt) = &result_ty {
+            if !self.coerce_pub(ctx, arm.body, &bt, rt) {
+                let sp = self.span_of(module, arm.body);
+                self.mismatch(sp, rt, &bt);
+            }
+        } else if !matches!(bt, Ty::Unit | Ty::Never) {
+            result_ty = Some(bt.clone());
+        } else if result_ty.is_none() {
+            result_ty = Some(bt.clone());
+        }
+        ctx.scopes.pop();
+        if arm.guard.is_none() {
+            // Unreachable arm check against previously merged coverage.
+            if self.arm_subsumed(&cov, &arm_cov, &st) {
+                self.err_pub("E0402", "unreachable `match` arm", arm.span);
+            }
+            self.merge_coverage(&mut cov, &arm_cov);
+        }
+        let _ = arm_id;
+    }
+    // Exhaustiveness.
+    self.check_exhaustive(&cov, &st, span);
+    let result = result_ty.unwrap_or(Ty::Unit);
+    self.set_expr_ty(module, node, result.clone());
+    result
+}
+
+fn arm_subsumed(&self, cov: &Coverage, arm: &Coverage, st: &Ty) -> bool {
+    if cov.wildcard {
+        return true;
+    }
+    if arm.wildcard {
+        return false;
+    }
+    match st.strip_refined() {
+        Ty::Enum { .. } => {
+            let any = arm.variants.iter().zip(cov.variants.iter()).any(|(a, c)| *a && *c);
+            any
+        }
+        Ty::Bool => {
+            (arm.bools[0] && cov.bools[0]) || (arm.bools[1] && cov.bools[1])
+        }
+        Ty::Optional(_) => (arm.null && cov.null) || (arm.some && cov.some),
+        Ty::ErrorUnion(_, _) => (arm.ok && cov.ok) || (arm.err && cov.err),
+        _ => false,
+    }
+}
+
+fn merge_coverage(&self, cov: &mut Coverage, arm: &Coverage) {
+    cov.wildcard |= arm.wildcard;
+    for (c, a) in cov.variants.iter_mut().zip(arm.variants.iter()) {
+        *c |= *a;
+    }
+    cov.bools[0] |= arm.bools[0];
+    cov.bools[1] |= arm.bools[1];
+    cov.null |= arm.null;
+    cov.some |= arm.some;
+    cov.ok |= arm.ok;
+    cov.err |= arm.err;
+    cov.other |= arm.other;
+}
+
+fn check_exhaustive(&mut self, cov: &Coverage, st: &Ty, span: Span) {
+    if cov.wildcard || st.is_error() {
+        return;
+    }
+    match st.strip_refined() {
+        Ty::Enum { def, .. } => {
+            let info = match self.def_clone(*def).kind {
+                DefKind::Enum(e) => e,
+                _ => return,
+            };
+            for (i, v) in info.variants.iter().enumerate() {
+                if !cov.variants.get(i).copied().unwrap_or(false) {
+                    let display = match &v.kind {
+                        VariantKindInfo::Unit => format!("{}.{}", info.name, v.name),
+                        VariantKindInfo::Tuple(_) => format!("{}.{}(..)", info.name, v.name),
+                        VariantKindInfo::Struct(_) => format!("{}.{} {{ .. }}", info.name, v.name),
+                    };
+                    let arm_hint = match &v.kind {
+                        VariantKindInfo::Unit => format!("{}.{}", info.name, v.name),
+                        VariantKindInfo::Tuple(ts) => format!(
+                            "{}.{}({})",
+                            info.name,
+                            v.name,
+                            vec!["_"; ts.len()].join(", ")
+                        ),
+                        VariantKindInfo::Struct(fs) => format!(
+                            "{}.{} {{ {} }}",
+                            info.name,
+                            v.name,
+                            fs.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
+                        ),
+                    };
+                    let d = levy_diag::Diagnostic::error(
+                        "E0401",
+                        format!(
+                            "non-exhaustive `match`: variant `{}` not covered",
+                            display
+                        ),
+                        span,
+                    )
+                    .help(format!(
+                        "add an arm for `{}` or a catch-all `_ => ...`",
+                        arm_hint
+                    ));
+                    self.diagnostics.push(d);
+                    return;
+                }
+            }
+        }
+        Ty::Bool => {
+            for b in [false, true] {
+                let idx = b as usize;
+                if !cov.bools[idx] {
+                    let d = levy_diag::Diagnostic::error(
+                        "E0401",
+                        format!("non-exhaustive `match`: `{}` not covered", b),
+                        span,
+                    )
+                    .help(format!("add an arm for `{}` or a catch-all `_ => ...`", b));
+                    self.diagnostics.push(d);
+                    return;
+                }
+            }
+        }
+        Ty::Optional(_) => {
+            if !cov.null || !cov.some {
+                let missing = if !cov.null { "null" } else { "Some(..)" };
+                let d = levy_diag::Diagnostic::error(
+                    "E0401",
+                    format!("non-exhaustive `match`: `{}` not covered", missing),
+                    span,
+                )
+                .help("add an arm for the missing case or a catch-all `_ => ...`");
+                self.diagnostics.push(d);
+            }
+        }
+        Ty::ErrorUnion(_, _) => {
+            if !cov.ok || !cov.err {
+                let missing = if !cov.ok { "Ok(..)" } else { "Err(..)" };
+                let d = levy_diag::Diagnostic::error(
+                    "E0401",
+                    format!("non-exhaustive `match`: `{}` not covered", missing),
+                    span,
+                )
+                .help("add an arm for the missing case or a catch-all `_ => ...`");
+                self.diagnostics.push(d);
+            }
+        }
+        _ => {
+            let d = levy_diag::Diagnostic::error(
+                "E0401",
+                "non-exhaustive `match`: a catch-all `_` arm is required",
+                span,
+            )
+            .help("add an unguarded `_ => ...` arm");
+            self.diagnostics.push(d);
+        }
+    }
+}
+
+fn check_match_pattern(
+    &mut self,
+    ctx: &mut FnCtx,
+    pat: NodeId,
+    ty: &Ty,
+    binds: &mut Vec<PatBind>,
+    cov: &mut Coverage,
+) {
+    let module = ctx.module;
+    let pk = match self.loaded.modules[module].ast.pattern(pat).cloned() {
+        Some(p) => p,
+        None => return,
+    };
+    let pspan = self.span_of(module, pat);
+    match pk {
+        PatternKind::Wildcard => {
+            cov.wildcard = true;
+        }
+        PatternKind::Error => {}
+        PatternKind::Null => {
+            match ty.strip_refined() {
+                Ty::Optional(_) | Ty::Error => {}
+                other => {
+                    self.err_pub(
+                        "E1004",
+                        format!("`null` pattern cannot match value of type `{}`", self.ty_str(other)),
+                        pspan,
+                    );
+                }
+            }
+            cov.null = true;
+        }
+        PatternKind::Bool(b) => {
+            if !matches!(ty.strip_refined(), Ty::Bool | Ty::Error) {
+                self.err_pub(
+                    "E1004",
+                    format!(
+                        "boolean pattern `{}` cannot match value of type `{}`",
+                        b,
+                        self.ty_str(ty)
+                    ),
+                    pspan,
+                );
+            }
+            cov.bools[b as usize] = true;
+        }
+        PatternKind::IntRange { start, end, inclusive } => {
+            let int_ty = ty.strip_refined().as_int();
+            if int_ty.is_none() && !ty.is_error() {
+                self.err_pub(
+                    "E1004",
+                    format!("integer pattern cannot match value of type `{}`", self.ty_str(ty)),
+                    pspan,
+                );
+            } else if let Some(it) = int_ty {
+                let v = if start.neg { -(start.value as i128) } else { start.value as i128 };
+                if !it.fits(v) {
+                    self.err_pub(
+                        "E1004",
+                        format!("integer pattern `{}` does not fit in type `{}`", v, it.name()),
+                        pspan,
+                    );
+                }
+                if let Some(e) = end {
+                    let ev = if e.neg { -(e.value as i128) } else { e.value as i128 };
+                    if (!inclusive && ev <= v) || (inclusive && ev < v) {
+                        self.err_pub("E1004", "empty integer range pattern", pspan);
+                    }
+                }
+            }
+            cov.other = true;
+        }
+        PatternKind::CharRange { .. } => {
+            cov.other = true;
+        }
+        PatternKind::Str(_) => {
+            let ok = matches!(
+                ty.strip_refined(),
+                Ty::Slice { inner, .. } if matches!(inner.as_ref(), Ty::Int(IntTy::U8))
+            );
+            if !ok && !ty.is_error() {
+                self.err_pub(
+                    "E1004",
+                    format!("string pattern cannot match value of type `{}`", self.ty_str(ty)),
+                    pspan,
+                );
+            }
+            cov.other = true;
+        }
+        PatternKind::Tuple(elems) => {
+            match ty.strip_refined() {
+                Ty::Tuple(ts) => {
+                    if ts.len() != elems.len() {
+                        self.err_pub(
+                            "E1004",
+                            format!(
+                                "tuple pattern has {} elements but value has {}",
+                                elems.len(),
+                                ts.len()
+                            ),
+                            pspan,
+                        );
+                    }
+                    for (i, e) in elems.iter().enumerate() {
+                        let et = ts.get(i).cloned().unwrap_or(Ty::Error);
+                        self.check_match_pattern(ctx, *e, &et, binds, cov);
+                    }
+                }
+                Ty::Unit if elems.is_empty() => {}
+                Ty::Error => {}
+                other => {
+                    self.err_pub(
+                        "E1004",
+                        format!("tuple pattern cannot match value of type `{}`", self.ty_str(other)),
+                        pspan,
+                    );
+                }
+            }
+        }
+        PatternKind::Or(alts) => {
+            for (i, alt) in alts.iter().enumerate() {
+                let mut alt_cov = Coverage {
+                    variants: cov.variants.clone(),
+                    ..Coverage::default()
+                };
+                // Clear inherited variant marks for per-arm coverage.
+                for v in &mut alt_cov.variants {
+                    *v = false;
+                }
+                if i == 0 {
+                    self.check_match_pattern(ctx, *alt, ty, binds, &mut alt_cov);
+                } else {
+                    let mut ignored_binds = Vec::new();
+                    self.check_match_pattern(ctx, *alt, ty, &mut ignored_binds, &mut alt_cov);
+                    if !ignored_binds.is_empty() && !binds.is_empty() {
+                        // Bindings in alternatives must agree; basic arity check.
+                        for (j, ib) in ignored_binds.iter().enumerate() {
+                            if let Some(b) = binds.get(j) {
+                                if b.name != ib.name || b.ty != ib.ty {
+                                    self.err_pub(
+                                        "E1004",
+                                        "all alternatives in an or-pattern must bind the same names with the same types",
+                                        self.span_of(module, *alt),
+                                    );
+                                }
+                            } else {
+                                self.err_pub(
+                                    "E1004",
+                                    "all alternatives in an or-pattern must bind the same names",
+                                    self.span_of(module, *alt),
+                                );
+                            }
+                        }
+                    }
+                }
+                cov.wildcard |= alt_cov.wildcard;
+                for (c, a) in cov.variants.iter_mut().zip(alt_cov.variants.iter()) {
+                    *c |= *a;
+                }
+                cov.bools[0] |= alt_cov.bools[0];
+                cov.bools[1] |= alt_cov.bools[1];
+                cov.null |= alt_cov.null;
+                cov.some |= alt_cov.some;
+                cov.ok |= alt_cov.ok;
+                cov.err |= alt_cov.err;
+                cov.other |= alt_cov.other;
+            }
+        }
+        PatternKind::Path { qual, variant, sub } => {
+            if variant.is_none() && matches!(sub, PatternSub::None) && qual.len() == 1 {
+                // A bare identifier pattern binds a new local (catch-all).
+                cov.wildcard = true;
+                binds.push(PatBind {
+                    name: qual[0].text.clone(),
+                    ty: ty.clone(),
+                    span: qual[0].span,
+                    node: Some(pat),
+                });
+                return;
+            }
+            match ty.strip_refined() {
+                Ty::Enum { def, .. } => {
+                    let def = *def;
+                    let info = match self.def_clone(def).kind {
+                        DefKind::Enum(e) => e,
+                        _ => return,
+                    };
+                    let vname = variant
+                        .as_ref()
+                        .map(|n| n.text.clone())
+                        .or_else(|| qual.last().map(|n| n.text.clone()))
+                        .unwrap_or_default();
+                    // If variant is `Some`, qual may be the enum type name.
+                    let resolved_vname = if info.variants.iter().any(|v| v.name == vname) {
+                        vname
+                    } else if variant.is_none() {
+                        qual.last().map(|n| n.text.clone()).unwrap_or_default()
+                    } else {
+                        vname
+                    };
+                    let Some(vi) = info.variants.iter().position(|v| v.name == resolved_vname) else {
+                        self.err_pub(
+                            "E1004",
+                            format!("enum `{}` has no variant `{}`", info.name, resolved_vname),
+                            pspan,
+                        );
+                        return;
+                    };
+                    if cov.variants.len() < info.variants.len() {
+                        cov.variants.resize(info.variants.len(), false);
+                    }
+                    cov.variants[vi] = true;
+                    self.bind_variant_subpattern(
+                        ctx,
+                        pat,
+                        &info.variants[vi].kind,
+                        &info.name,
+                        &info.variants[vi].name,
+                        &sub,
+                        binds,
+                        cov,
+                    );
+                }
+                Ty::Optional(inner) => {
+                    let name = variant
+                        .as_ref()
+                        .map(|n| n.text.as_str())
+                        .or_else(|| qual.last().map(|n| n.text.as_str()))
+                        .unwrap_or("");
+                    if name == "Some" {
+                        cov.some = true;
+                        let inner_ty = (**inner).clone();
+                        match sub {
+                            PatternSub::Tuple(ps) => {
+                                if ps.len() != 1 {
+                                    self.err_pub("E1004", "`Some` pattern expects 1 payload", pspan);
+                                }
+                                if let Some(&p) = ps.first() {
+                                    self.check_match_pattern(ctx, p, &inner_ty, binds, cov);
+                                }
+                            }
+                            PatternSub::None => {
+                                // `Some` without payload is not valid for a payload optional
+                                // unless optional of unit; report.
+                                self.err_pub(
+                                    "E1004",
+                                    "`Some` pattern requires a payload pattern, e.g. `Some(x)`",
+                                    pspan,
+                                );
+                            }
+                            PatternSub::Struct { .. } => {
+                                self.err_pub("E1004", "invalid `Some` pattern shape", pspan);
+                            }
+                        }
+                    } else {
+                        self.err_pub(
+                            "E1004",
+                            format!("unknown optional pattern `{}`; expected `Some(..)` or `null`", name),
+                            pspan,
+                        );
+                    }
+                }
+                Ty::ErrorUnion(ok, err) => {
+                    let name = variant
+                        .as_ref()
+                        .map(|n| n.text.as_str())
+                        .or_else(|| qual.last().map(|n| n.text.as_str()))
+                        .unwrap_or("");
+                    let (is_ok, inner_ty) = if name == "Ok" {
+                        (true, (**ok).clone())
+                    } else if name == "Err" {
+                        (false, (**err).clone())
+                    } else {
+                        self.err_pub(
+                            "E1004",
+                            format!("unknown error-union pattern `{}`; expected `Ok(..)` or `Err(..)`", name),
+                            pspan,
+                        );
+                        return;
+                    };
+                    if is_ok { cov.ok = true; } else { cov.err = true; }
+                    match sub {
+                        PatternSub::Tuple(ps) => {
+                            if ps.len() != 1 {
+                                self.err_pub("E1004", format!("`{}` pattern expects 1 payload", name), pspan);
+                            }
+                            if let Some(&p) = ps.first() {
+                                self.check_match_pattern(ctx, p, &inner_ty, binds, cov);
+                            }
+                        }
+                        PatternSub::None => {
+                            self.err_pub(
+                                "E1004",
+                                format!("`{}` pattern requires a payload pattern", name),
+                                pspan,
+                            );
+                        }
+                        PatternSub::Struct { .. } => {
+                            self.err_pub("E1004", "invalid error-union pattern shape", pspan);
+                        }
+                    }
+                }
+                Ty::Error => {}
+                other => {
+                    self.err_pub(
+                        "E1004",
+                        format!(
+                            "pattern `{}` cannot match value of type `{}`",
+                            qual.last().map(|n| n.text.as_str()).unwrap_or("?"),
+                            self.ty_str(other)
+                        ),
+                        pspan,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn bind_variant_subpattern(
+    &mut self,
+    ctx: &mut FnCtx,
+    pat_node: NodeId,
+    kind: &VariantKindInfo,
+    ename: &str,
+    vname: &str,
+    sub: &PatternSub,
+    binds: &mut Vec<PatBind>,
+    cov: &mut Coverage,
+) {
+    let module = ctx.module;
+    let pspan = self.span_of(module, pat_node);
+    match (kind, sub) {
+        (VariantKindInfo::Unit, PatternSub::None) => {}
+        (VariantKindInfo::Unit, _) => {
+            self.err_pub(
+                "E1004",
+                format!("unit variant `{}.{}` has no payload pattern", ename, vname),
+                pspan,
+            );
+        }
+        (VariantKindInfo::Tuple(tys), PatternSub::Tuple(ps)) => {
+            if ps.len() != tys.len() {
+                self.err_pub(
+                    "E1004",
+                    format!(
+                        "variant `{}.{}` has {} field(s) but pattern has {}",
+                        ename,
+                        vname,
+                        tys.len(),
+                        ps.len()
+                    ),
+                    pspan,
+                );
+            }
+            for (i, &p) in ps.iter().enumerate() {
+                let pt = tys.get(i).cloned().unwrap_or(Ty::Error);
+                let mut tmp_cov = cov.clone();
+                for v in &mut tmp_cov.variants { *v = false; }
+                self.check_match_pattern(ctx, p, &pt, binds, &mut tmp_cov);
+            }
+        }
+        (VariantKindInfo::Tuple(_), PatternSub::None) => {
+            self.err_pub(
+                "E1004",
+                format!("variant `{}.{}` requires a payload pattern", ename, vname),
+                pspan,
+            );
+        }
+        (VariantKindInfo::Struct(fields), PatternSub::Struct { fields: pats, rest }) => {
+            let mut seen = Vec::new();
+            for &fp in pats {
+                let fpv = match Some(self.loaded.modules[module].ast.kind(fp).clone()) {
+                    Some(NodeKind::FieldPat(f)) => f,
+                    _ => continue,
+                };
+                let Some(finfo) = fields.iter().find(|f| f.name == fpv.name.text) else {
+                    self.err_pub(
+                        "E1004",
+                        format!(
+                            "variant `{}.{}` has no field `{}`",
+                            ename, vname, fpv.name.text
+                        ),
+                        fpv.name.span,
+                    );
+                    continue;
+                };
+                seen.push(fpv.name.text.clone());
+                if let Some(p) = fpv.pat {
+                    let mut tmp_cov = cov.clone();
+                    for v in &mut tmp_cov.variants { *v = false; }
+                    self.check_match_pattern(ctx, p, &finfo.ty, binds, &mut tmp_cov);
+                } else {
+                    binds.push(PatBind {
+                        name: fpv.name.text.clone(),
+                        ty: finfo.ty.clone(),
+                        span: fpv.name.span,
+                        node: None,
+                    });
+                }
+            }
+            if !*rest {
+                for f in fields {
+                    if !seen.contains(&f.name) {
+                        self.err_pub(
+                            "E1004",
+                            format!(
+                                "pattern for `{}.{}` is missing field `{}`; add `{}` or `..`",
+                                ename, vname, f.name, f.name
+                            ),
+                            pspan,
+                        );
+                    }
+                }
+            }
+        }
+        (VariantKindInfo::Struct(_), PatternSub::None) => {
+            if vname == "Rect" {
+                // no special-case; any struct variant without braces is an error
+            }
+            self.err_pub(
+                "E1004",
+                format!(
+                    "struct variant `{}.{}` requires a field pattern, e.g. `{}.{} {{ .. }}`",
+                    ename, vname, ename, vname
+                ),
+                pspan,
+            );
+        }
+        _ => {
+            self.err_pub(
+                "E1004",
+                format!("payload pattern does not match variant `{}.{}`", ename, vname),
+                pspan,
+            );
+        }
+    }
+}
+
+fn check_for(
+    &mut self,
+    ctx: &mut FnCtx,
+    node: NodeId,
+    binding: &ForBinding,
+    iter: NodeId,
+    range_end: Option<(NodeId, bool)>,
+    body: NodeId,
+    span: Span,
+) -> Ty {
+    let module = ctx.module;
+    ctx.scopes.push(HashMap::new());
+    if let Some((end_node, _incl)) = range_end {
+        let lo = self.check_expr(ctx, iter, None);
+        let lo = self.finalize_pub(module, iter, &lo);
+        let lo_ty = if matches!(lo, Ty::IntLit) {
+            self.adapt_literal(module, iter, &Ty::Int(IntTy::I64));
+            let t = self.expr_ty(module, iter);
+            if t.is_error() { Ty::Int(IntTy::I64) } else { t }
+        } else {
+            lo
+        };
+        let hi = self.check_expr(ctx, end_node, Some(lo_ty.clone()));
+        let hi = self.finalize_pub(module, end_node, &hi);
+        if !lo_ty.is_int() && !lo_ty.is_error() {
+            self.err_pub(
+                "E0303",
+                format!("range bounds must be integers, found `{}`", self.ty_str(&lo_ty)),
+                span,
+            );
+        }
+        if !self.coerce_pub(ctx, end_node, &hi, &lo_ty) {
+            self.mismatch(span, &lo_ty, &hi);
+        }
+        let bty = if binding.first_ty.is_some() {
+            self.resolve_type_pub(module, binding.first_ty.unwrap())
+        } else {
+            lo_ty
+        };
+        if !binding.first_wildcard {
+            self.insert_local(
+                ctx,
+                &binding.first.text,
+                bty,
+                false,
+                false,
+                binding.first.span,
+                None,
+            );
+        }
+        if let Some(second) = &binding.second {
+            if !binding.second_wildcard {
+                let sty = binding
+                    .second_ty
+                    .map(|t| self.resolve_type_pub(module, t))
+                    .unwrap_or(Ty::Int(IntTy::I64));
+                self.insert_local(ctx, &second.text, sty, false, false, second.span, None);
+            }
+        }
+    } else {
+        let it = self.check_expr(ctx, iter, None);
+        let it = self.finalize_pub(module, iter, &it);
+        let elem_ty = match it.strip_refined() {
+            Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } | Ty::Slice { inner: elem, .. } => {
+                (**elem).clone()
+            }
+            Ty::Error => Ty::Error,
+            other => {
+                self.err_pub(
+                    "E1004",
+                    format!("cannot iterate over value of type `{}`", self.ty_str(other)),
+                    span,
+                );
+                Ty::Error
+            }
+        };
+        let bty = if binding.by_ref {
+            Ty::Ref { is_const: false, inner: Box::new(elem_ty) }
+        } else {
+            match it.strip_refined() {
+                Ty::ArraySeq { .. } | Ty::Slice { .. } => {
+                    Ty::Ref { is_const: true, inner: Box::new(elem_ty) }
+                }
+                _ => elem_ty,
+            }
+        };
+        if !binding.first_wildcard {
+            self.insert_local(
+                ctx,
+                &binding.first.text,
+                bty,
+                false,
+                false,
+                binding.first.span,
+                None,
+            );
+        }
+        if let Some(second) = &binding.second {
+            if !binding.second_wildcard {
+                self.insert_local(
+                    ctx,
+                    &second.text,
+                    Ty::Int(IntTy::I64),
+                    false,
+                    false,
+                    second.span,
+                    None,
+                );
+            }
+        }
+    }
+    ctx.loop_depth += 1;
+    let _ = self.check_block(ctx, body, Some(Ty::Unit));
+    ctx.loop_depth -= 1;
+    ctx.scopes.pop();
+    self.set_expr_ty(module, node, Ty::Unit);
+    Ty::Unit
+}
+
+fn place_info(&mut self, ctx: &FnCtx, node: NodeId) -> Option<PlaceInfo> {
+    let module = ctx.module;
+    match self.loaded.modules[module].ast.expr(node).clone() {
+        ExprKind::Path { qual, .. } if qual.len() == 1 => {
+            let lid = ctx.lookup_local(&qual[0].text)?;
+            let info = self.local_info(lid).clone();
+            Some(PlaceInfo {
+                ty: info.ty,
+                mutable: info.mutable,
+                is_const: info.is_const,
+                root_local: Some(lid),
+                root_name: Some(info.name),
+                decl_span: info.decl_span,
+            })
+        }
+        ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
+            let info = self.place_info(ctx, base)?;
+            Some(info)
+        }
+        ExprKind::Index { base, .. } => {
+            let info = self.place_info(ctx, base)?;
+            Some(info)
+        }
+        ExprKind::Unary { op: UnaryOp::Deref, expr } => self.place_info(ctx, expr),
+        _ => None,
+    }
+}
+
+}

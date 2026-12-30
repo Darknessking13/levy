@@ -1,0 +1,5 @@
+fn inc(x: &i64) { }
+fn main() {
+    let count: i64 = 0;
+    inc(&count);
+}

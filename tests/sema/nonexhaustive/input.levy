@@ -1,0 +1,8 @@
+enum Shape { Dot, Circle(f64), Rect { w: f64, h: f64 } }
+fn area(shape: Shape) -> f64 {
+    match shape {
+        Shape.Dot => 0.0,
+        Shape.Circle(r) => 3.14159 * r * r,
+    }
+}
+fn main() { }

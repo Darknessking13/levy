@@ -1,0 +1,7 @@
+error[E0401]: non-exhaustive `match`: variant `Shape.Rect { .. }` not covered
+ --> input.levy:3:5
+  |
+3 |     match shape {
+  |     ^
+  |
+  = help: add an arm for `Shape.Rect { w, h }` or a catch-all `_ => ...`

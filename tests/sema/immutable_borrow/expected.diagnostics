@@ -1,0 +1,9 @@
+error[E0205]: cannot take mutable reference `&count` to immutable `let` binding
+ --> input.levy:4:9
+  |
+3 |     let count: i64 = 0;
+  |         ----- declared `let` (immutable) here
+4 |     inc(&count);
+  |         ------ mutable borrow `&i64` requires `var`
+  |
+  = help: change `let count` to `var count`, or accept `&const i64` if the callee only reads it
