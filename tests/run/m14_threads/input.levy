@@ -1,0 +1,42 @@
+import std::io;
+import std::thread;
+
+struct Frame {
+    y: i32,
+    pixels: []u8,
+}
+
+var g: [+]i64 = [1, 2, 3];
+var counter: i64 = 10;
+
+thread fn worker(seed: i64, f: Frame, out: Queue[i64]) {
+    var total: i64 = seed + f.y as i64;
+    for p in f.pixels {
+        total += p as i64;
+    }
+    g.push(99);
+    counter += 5;
+    let _ = out.put(total + g.len + counter);
+}
+
+fn main() {
+    let out = Queue.[i64].new();
+    let px: []u8 = [10, 20, 30];
+    let frame = Frame { y: 7, pixels: copy(px) };
+    let t1 = spawn worker(1, copy(frame), out);
+    let t2 = spawn worker(2, copy(frame), out);
+    let a = out.get();
+    let b = out.get();
+    let ok1 = t1.wait();
+    let ok2 = t2.wait();
+    assert(ok1 && ok2);
+    let hw_ok: bool = thread::hardware_threads() > 0;
+    thread::sleep_ms(1);
+    io::println(str(
+        "sum=", a + b,
+        " glen=", g.len,
+        " counter=", counter,
+        " px0=", frame.pixels[0],
+        " hw_ok=", hw_ok
+    ));
+}

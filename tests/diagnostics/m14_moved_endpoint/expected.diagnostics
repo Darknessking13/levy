@@ -1,0 +1,6 @@
+error[E1004]: use of moved value `tx` of type `Sender[i32]`
+ --> input.levy:4:13
+  |
+4 |     let _ = tx.send(1);
+  |             ^
+  |

@@ -33,6 +33,12 @@ pub enum IrType {
     Agg(u32),
     /// Pointer/reference `&T` / `&const T`, index into `IrProgram::refs`.
     Ref(u32),
+    /// Queue handle, index into `IrProgram::queue_types`.
+    Queue(u32),
+    Sender(u32),
+    Receiver(u32),
+    /// OS thread handle (monotonic i64 id).
+    Thread,
 }
 
 impl IrType {
@@ -206,6 +212,23 @@ pub struct IrRef {
 }
 
 #[derive(Clone, Debug)]
+pub struct IrQueue {
+    pub elem: IrType,
+    pub elem_size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct IrGlobal {
+    pub def_id: u32,
+    pub module: usize,
+    pub name: String,
+    pub c_field: String,
+    pub ty: IrType,
+    pub mutable: bool,
+    pub init: Option<IrExpr>,
+}
+
+#[derive(Clone, Debug)]
 pub enum IrPlace {
     Local(u32, IrType),
     Field { base: Box<IrPlace>, offset: u64, ty: IrType },
@@ -215,6 +238,7 @@ pub enum IrPlace {
     Deref { base: Box<IrExpr>, ty: IrType },
     /// `pool[handle]` as an assignable place (runtime checked lookup).
     PoolIndex { pool: Box<IrExpr>, handle: Box<IrExpr>, elem_size: u64, ty: IrType },
+    Global { def_id: u32, ty: IrType },
 }
 
 impl IrPlace {
@@ -226,6 +250,7 @@ impl IrPlace {
             IrPlace::Index { ty, .. } => *ty,
             IrPlace::Deref { ty, .. } => *ty,
             IrPlace::PoolIndex { ty, .. } => *ty,
+            IrPlace::Global { ty, .. } => *ty,
         }
     }
 }
@@ -265,6 +290,9 @@ pub struct IrLocal {
     /// Static data-stack id for non-fixed locals; `None` for ordinary locals.
     /// `Some(u32::MAX)` is the hidden NRVO destination stack parameter.
     pub stack_id: Option<u32>,
+    /// True when ownership of a `Sender`/`Receiver` local was moved out
+    /// (spawn/put/let/return), so codegen must not release it on scope exit.
+    pub moved: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -355,6 +383,7 @@ pub struct IrFunction {
     pub span: Span,
     pub signature_span: Span,
     pub is_entry: bool,
+    pub is_thread: bool,
     pub fn_node: u32,
     pub stack_base: u32,
     pub stack_count: u32,
@@ -362,6 +391,9 @@ pub struct IrFunction {
     pub ret_stack_param: bool,
     pub nrvo_local: Option<u32>,
     pub contracts: IrFunctionContracts,
+    /// Mutable globals transitively referenced by this `thread fn` (for
+    /// per-worker snapshot/deep-copy on spawn).
+    pub used_globals: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -442,6 +474,20 @@ pub enum CastMode {
     AlwaysWrap,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueOpKind {
+    Put,
+    Get,
+    Poll,
+    GetTimeout,
+    Limit,
+    Len,
+    Sender,
+    Receiver,
+    Split,
+    Close,
+}
+
 #[derive(Clone, Debug)]
 pub struct IrExpr {
     pub kind: IrExprKind,
@@ -458,6 +504,11 @@ pub enum IrExprKind {
     Char(u32),
     Str(usize),
     Local(u32),
+    /// Move-out wrapper for `Sender`/`Receiver` endpoint locals. Evaluates the
+    /// inner expression into a temporary, invalidates the source local, and
+    /// (inside a `thread fn` parameter) retains the runtime handle before
+    /// transferring ownership so worker cleanup cannot double-release it.
+    Move(Box<IrExpr>),
     Unary { op: UnaryOp, expr: Box<IrExpr> },
     Binary { op: BinOp, lhs: Box<IrExpr>, rhs: Box<IrExpr> },
     Cast { expr: Box<IrExpr>, from: IrType, to: IrType, mode: CastMode },
@@ -533,6 +584,11 @@ pub enum IrExprKind {
         hi_inclusive: bool,
         body: Box<IrExpr>,
     },
+    Global { def_id: u32 },
+    QueueNew { q: u32, bounded: Option<Box<IrExpr>>, split: bool },
+    QueueOp { base: Box<IrExpr>, op: QueueOpKind, arg: Option<Box<IrExpr>>, elem: IrType, stack: u32 },
+    Spawn { def_id: u32, contained: bool, args: Vec<IrExpr> },
+    ThreadWait { base: Box<IrExpr>, msg: Option<Box<IrExpr>> },
 }
 
 #[derive(Clone, Debug)]
@@ -542,6 +598,8 @@ pub struct IrProgram {
     pub locals: Vec<IrLocal>,
     pub aggregates: Vec<IrAgg>,
     pub refs: Vec<IrRef>,
+    pub queue_types: Vec<IrQueue>,
+    pub globals: Vec<IrGlobal>,
     pub n_stacks: usize,
     pub contracts: Vec<IrContract>,
 }
@@ -714,6 +772,7 @@ fn dump_expr_inline(e: &IrExpr) -> String {
         IrExprKind::Char(c) => format!("'{}'", char::from_u32(*c).unwrap_or('?')),
         IrExprKind::Str(id) => format!("str#{}", id),
         IrExprKind::Local(l) => format!("l{}", l),
+        IrExprKind::Move(inner) => format!("move({})", dump_expr_inline(inner)),
         IrExprKind::Unary { op, expr } => format!("({:?} {})", op, dump_expr_inline(expr)),
         IrExprKind::Binary { op, lhs, rhs } => format!(
             "({} {} {})",
@@ -841,6 +900,30 @@ fn dump_expr_inline(e: &IrExpr) -> String {
             if *hi_inclusive { "=" } else { "" },
             dump_expr_inline(body)
         ),
+        IrExprKind::Global { def_id } => format!("global#{}", def_id),
+        IrExprKind::QueueNew { q, bounded, split } => format!(
+            "qnew#{} {}split{}",
+            q,
+            if bounded.is_some() { "bounded " } else { "" },
+            if *split { " true" } else { " false" }
+        ),
+        IrExprKind::QueueOp { base, op, arg, .. } => format!(
+            "qop.{:?}({}{})",
+            op,
+            dump_expr_inline(base),
+            arg.as_ref().map(|a| format!(", {}", dump_expr_inline(a))).unwrap_or_default()
+        ),
+        IrExprKind::Spawn { def_id, contained, args } => format!(
+            "{}#{}[{}]",
+            if *contained { "spawn_contained" } else { "spawn" },
+            def_id,
+            args.iter().map(dump_expr_inline).collect::<Vec<_>>().join(", ")
+        ),
+        IrExprKind::ThreadWait { base, msg } => format!(
+            "thread_wait({}{})",
+            dump_expr_inline(base),
+            msg.as_ref().map(|m| format!(", {}", dump_expr_inline(m))).unwrap_or_default()
+        ),
     }
 }
 
@@ -865,6 +948,10 @@ fn ty_tag(t: IrType) -> &'static str {
         IrType::Never => "never",
         IrType::Agg(n) => return Box::leak(format!("agg{}", n).into_boxed_str()),
         IrType::Ref(n) => return Box::leak(format!("ref{}", n).into_boxed_str()),
+        IrType::Queue(n) => return Box::leak(format!("queue{}", n).into_boxed_str()),
+        IrType::Sender(n) => return Box::leak(format!("sender{}", n).into_boxed_str()),
+        IrType::Receiver(n) => return Box::leak(format!("receiver{}", n).into_boxed_str()),
+        IrType::Thread => "thread",
     }
 }
 
@@ -877,6 +964,9 @@ struct Lower<'a> {
     agg_keys: HashMap<AggKey, u32>,
     refs: Vec<IrRef>,
     ref_keys: HashMap<(IrType, bool), u32>,
+    queue_types: Vec<IrQueue>,
+    queue_keys: HashMap<IrType, u32>,
+    globals: Vec<IrGlobal>,
     building: HashSet<AggKey>,
     failed: bool,
     current_fn_node: u32,
@@ -943,6 +1033,9 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         agg_keys: HashMap::new(),
         refs: Vec::new(),
         ref_keys: HashMap::new(),
+        queue_types: Vec::new(),
+        queue_keys: HashMap::new(),
+        globals: Vec::new(),
         building: HashSet::new(),
         failed: false,
         current_fn_node: u32::MAX,
@@ -974,14 +1067,47 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
                 locals: Vec::new(),
                 aggregates: Vec::new(),
                 refs: Vec::new(),
+                queue_types: Vec::new(),
+                globals: Vec::new(),
                 n_stacks: 1,
                 contracts: Vec::new(),
             },
             l.diags,
         );
     }
+    // Lower globals (initializers run once in the main context).
     let mut functions = Vec::new();
     let defs = checked.defs.len();
+    for i in 0..defs {
+        let def = checked.def(levy_sema::types::DefId(i as u32)).clone();
+        let DefKind::Global(info) = def.kind else { continue };
+        let Some(ty) = info.ty.clone() else { continue };
+        l.current_fn_node = def.node.0;
+        l.current_temp_stack = 0;
+        l.current_ret_ty = None;
+        l.dest_stack = None;
+        l.failed = false;
+        let span = info.span;
+        let Some(ity) = l.ir_type(&ty, span) else { l.failed = false; continue; };
+        let init = match info.init {
+            Some(n) => {
+                let r = l.lower_expr_as(def.module, n, &ty);
+                l.failed = false;
+                r
+            }
+            None => None,
+        };
+        let c_field = format!("f_{}_{}", i, sanitize(&info.name));
+        l.globals.push(IrGlobal {
+            def_id: i as u32,
+            module: def.module,
+            name: info.name.clone(),
+            c_field,
+            ty: ity,
+            mutable: info.kind == levy_ast::BindingKind::Var,
+            init,
+        });
+    }
     for i in 0..defs {
         let def = checked.def(levy_sema::types::DefId(i as u32)).clone();
         let DefKind::Fn(fn_info) = def.kind else { continue };
@@ -1008,6 +1134,8 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
             locals: l.locals,
             aggregates: l.aggregates,
             refs: l.refs,
+            queue_types: l.queue_types,
+            globals: l.globals,
             n_stacks: l.plan.n_stacks as usize,
             contracts: l.contracts,
         },
@@ -1161,7 +1289,7 @@ impl<'a> Lower<'a> {
             IrType::I64 | IrType::U64 | IrType::Isize | IrType::Usize | IrType::F64 => (8, 8),
             IrType::CPtr => (8, 8),
             IrType::SliceU8 => (16, 8),
-            IrType::Ref(_) => (8, 8),
+            IrType::Ref(_) | IrType::Queue(_) | IrType::Sender(_) | IrType::Receiver(_) | IrType::Thread => (8, 8),
             IrType::Agg(_) => (0, 1),
         }
     }
@@ -1289,6 +1417,25 @@ impl<'a> Lower<'a> {
                 let it = self.ir_type(inner, span)?;
                 Some(self.intern_ref(it, *is_const))
             }
+            Ty::Queue(inner) => {
+                let et = self.ir_type(inner, span)?;
+                let (sz, _) = self.ir_size_align(et);
+                let qid = self.intern_queue(et, sz);
+                Some(IrType::Queue(qid))
+            }
+            Ty::Sender(inner) => {
+                let et = self.ir_type(inner, span)?;
+                let (sz, _) = self.ir_size_align(et);
+                let qid = self.intern_queue(et, sz);
+                Some(IrType::Sender(qid))
+            }
+            Ty::Receiver(inner) => {
+                let et = self.ir_type(inner, span)?;
+                let (sz, _) = self.ir_size_align(et);
+                let qid = self.intern_queue(et, sz);
+                Some(IrType::Receiver(qid))
+            }
+            Ty::Thread => Some(IrType::Thread),
             Ty::Error => None,
             other => {
                 self.unsupported_type(other, span);
@@ -1703,6 +1850,19 @@ impl<'a> Lower<'a> {
         IrType::Agg(idx)
     }
 
+    fn intern_queue(&mut self, elem: IrType, elem_size: u64) -> u32 {
+        if let Some(&id) = self.queue_keys.get(&elem) {
+            // Recompute size in case the aggregate layout was finalised after
+            // the first interning attempt.
+            self.queue_types[id as usize].elem_size = elem_size;
+            return id;
+        }
+        let id = self.queue_types.len() as u32;
+        self.queue_types.push(IrQueue { elem, elem_size });
+        self.queue_keys.insert(elem, id);
+        id
+    }
+
     fn intern_ref(&mut self, inner: IrType, is_const: bool) -> IrType {
         let key = (inner, is_const);
         if let Some(&id) = self.ref_keys.get(&key) {
@@ -2056,6 +2216,7 @@ impl<'a> Lower<'a> {
             span,
             signature_span: info.signature_span,
             is_entry,
+            is_thread: info.is_thread,
             fn_node: fn_node.0,
             stack_base,
             stack_count,
@@ -2063,6 +2224,12 @@ impl<'a> Lower<'a> {
             ret_stack_param,
             nrvo_local,
             contracts: self.current_contracts.clone(),
+            used_globals: self
+                .checked
+                .thread_globals
+                .get(&def_id)
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 
@@ -2441,6 +2608,7 @@ impl<'a> Lower<'a> {
             is_param,
             fn_node,
             stack_id,
+            moved: false,
         });
     }
 
@@ -2874,6 +3042,35 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn mark_moved_expr(&mut self, expr: IrExpr) -> IrExpr {
+        let is_endpoint_local = match &expr.kind {
+            IrExprKind::Local(id) => {
+                if let Some(l) = self.locals.iter_mut().find(|l| l.id == *id) {
+                    if matches!(l.ty, IrType::Sender(_) | IrType::Receiver(_)) {
+                        l.moved = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if is_endpoint_local {
+            let ty = expr.ty;
+            let span = expr.span;
+            IrExpr {
+                kind: IrExprKind::Move(Box::new(expr)),
+                ty,
+                span,
+            }
+        } else {
+            expr
+        }
+    }
+
     fn find_local_by_span(&self, module: usize, name: &str, span: Span) -> Option<LocalId> {
         self.checked
             .locals
@@ -2929,6 +3126,7 @@ impl<'a> Lower<'a> {
                         None => None,
                     };
                     self.dest_stack = saved_dest;
+                    let init_ir = init_ir.map(|e| self.mark_moved_expr(e));
                     let _ = (kind, ity);
                     out.push(IrStmt::Let { local: local.0, init: init_ir, span });
                     if let Ty::Refined(_, rid) = &lty {
@@ -2990,6 +3188,7 @@ impl<'a> Lower<'a> {
                         let r = self.lower_expr_as(module, rhs, &lty);
                         self.dest_stack = saved_dest;
                         let Some(r) = r else { return };
+                        let r = self.mark_moved_expr(r);
                         out.push(IrStmt::Assign { local: local.0, op, rhs: r, span });
                         if let Ty::Refined(_, rid) = &lty {
                             let rid = *rid;
@@ -3016,6 +3215,7 @@ impl<'a> Lower<'a> {
                 let lhs_ty = self.checked.node_ty(module, lhs).clone();
                 let Some(place) = self.lower_place(module, lhs) else { return };
                 let Some(r) = self.lower_expr_as(module, rhs, &lhs_ty) else { return };
+                let r = self.mark_moved_expr(r);
                 out.push(IrStmt::AssignPlace { place, op, rhs: r, span });
                 if let Ty::Refined(_, rid) = &lhs_ty {
                     let rid = *rid;
@@ -3246,6 +3446,7 @@ impl<'a> Lower<'a> {
                     None => None,
                 };
                 self.dest_stack = saved_dest;
+                let x = x.map(|e| self.mark_moved_expr(e));
                 out.push(IrStmt::Return { expr: x, span });
             }
             levy_ast::ExprKind::Break(e) => {
@@ -3425,6 +3626,13 @@ impl<'a> Lower<'a> {
         let span = ast.span(node);
         match ek {
             levy_ast::ExprKind::Path { .. } => {
+                if let Resolution::Def(defid) = self.checked.resolution(module, node) {
+                    if matches!(self.checked.def(defid).kind, DefKind::Global(_)) {
+                        let gty = self.checked.node_ty(module, node).clone();
+                        let ity = self.ir_type(&gty, span)?;
+                        return Some(IrPlace::Global { def_id: defid.0, ty: ity });
+                    }
+                }
                 let Resolution::Local(l) = self.checked.resolution(module, node) else {
                     self.not_impl("M6", "assignment to non-local places", span);
                     return None;
@@ -3595,9 +3803,13 @@ impl<'a> Lower<'a> {
                     };
                     IrExprKind::EnumLit { agg, variant, fields: Vec::new() }
                 }
-                Resolution::Def(_) => {
-                    self.not_impl("M5", "global/constant values in generated code", span);
-                    return None;
+                Resolution::Def(defid) => {
+                    if matches!(self.checked.def(defid).kind, DefKind::Global(_)) {
+                        IrExprKind::Global { def_id: defid.0 }
+                    } else {
+                        self.not_impl("M5", "constant values in generated code", span);
+                        return None;
+                    }
                 }
                 _ => {
                     self.not_impl("M10", "function values in generated code", span);
@@ -3922,6 +4134,114 @@ impl<'a> Lower<'a> {
                         return Some(IrExpr { kind, ty, span });
                     }
                 }
+                // Queue/Sender/Receiver/Thread methods and type-applied queue
+                // constructors.
+                if let levy_ast::ExprKind::Field { base, name } = &callee_ast {
+                    let bty = self.checked.node_ty(module, *base).clone();
+                    let acc_ty = bty.deref_for_access().clone();
+                    let name_str = name.text.as_str();
+                    // Constructors: Queue.[T].new()/bounded(cap), Sender.[T].new()/bounded(cap)
+                    if let levy_ast::ExprKind::TypeApply { base: tbase, args: targs } = &self.checked.loaded.modules[module].ast.expr(*base).clone() {
+                        if let levy_ast::ExprKind::Path { qual, .. } = self.checked.loaded.modules[module].ast.expr(*tbase).clone() {
+                            if qual.len() == 1 && matches!(qual[0].text.as_str(), "Queue" | "Sender" | "Receiver") {
+                                let ctor = qual[0].text.clone();
+                                let inner_ty = match node_ty.strip_refined() {
+                                    Ty::Queue(i) | Ty::Sender(i) | Ty::Receiver(i) => (**i).clone(),
+                                    Ty::Tuple(ts) => match ts.first().map(|t| t.strip_refined()) {
+                                        Some(Ty::Sender(i)) | Some(Ty::Receiver(i)) => (**i).clone(),
+                                        _ => Ty::Error,
+                                    },
+                                    _ => Ty::Error,
+                                };
+                                let qty = Ty::Queue(Box::new(inner_ty));
+                                let qir = self.ir_type(&qty, span)?;
+                                let qid = match qir {
+                                    IrType::Queue(id) => id,
+                                    _ => 0,
+                                };
+                                let bounded = if name_str == "bounded" {
+                                    match args.first() {
+                                        Some(&a) => Some(Box::new(self.lower_expr_as(module, a, &Ty::Int(IntTy::I64))?)),
+                                        None => None,
+                                    }
+                                } else { None };
+                                let split = matches!(node_ty.strip_refined(), Ty::Tuple(_));
+                                let _ = (ctor, targs, bty, acc_ty);
+                                return Some(IrExpr {
+                                    kind: IrExprKind::QueueNew { q: qid, bounded, split },
+                                    ty,
+                                    span,
+                                });
+                            }
+                        }
+                    }
+                    match acc_ty.strip_refined() {
+                        Ty::Queue(inner) | Ty::Sender(inner) | Ty::Receiver(inner) => {
+                            let inner = (**inner).clone();
+                            let elem = self.ir_type(&inner, span)?;
+                            let op = match name_str {
+                                "put" | "send" => QueueOpKind::Put,
+                                "get" | "recv" => QueueOpKind::Get,
+                                "poll" | "try_get" => QueueOpKind::Poll,
+                                "get_timeout" | "recv_timeout" => QueueOpKind::GetTimeout,
+                                "limit" => QueueOpKind::Limit,
+                                "len" => QueueOpKind::Len,
+                                "sender" => QueueOpKind::Sender,
+                                "receiver" => QueueOpKind::Receiver,
+                                "split" => QueueOpKind::Split,
+                                "close" => QueueOpKind::Close,
+                                _ => {
+                                    self.not_impl("M14", &format!("queue method `.{}()`", name_str), span);
+                                    return None;
+                                }
+                            };
+                            let base_e = self.lower_expr(module, *base)?;
+                            let arg = match op {
+                                QueueOpKind::Put => {
+                                    match args.first() {
+                                        Some(&a) => {
+                                            let e = self.lower_expr_as(module, a, &inner)?;
+                                            let e = self.mark_moved_expr(e);
+                                            Some(Box::new(e))
+                                        }
+                                        None => None,
+                                    }
+                                }
+                                QueueOpKind::GetTimeout | QueueOpKind::Limit => {
+                                    match args.first() {
+                                        Some(&a) => Some(Box::new(self.lower_expr_as(module, a, &Ty::Int(IntTy::I64))?)),
+                                        None => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                            let stack = self.dest_stack.unwrap_or(self.current_temp_stack);
+                            return Some(IrExpr {
+                                kind: IrExprKind::QueueOp { base: Box::new(base_e), op, arg, elem, stack },
+                                ty,
+                                span,
+                            });
+                        }
+                        Ty::Thread => {
+                            let base_e = self.lower_expr(module, *base)?;
+                            let msg = if name_str == "wait_msg" {
+                                match args.first() {
+                                    Some(&a) => Some(Box::new(self.lower_expr(module, a)?)),
+                                    None => None,
+                                }
+                            } else if name_str != "wait" {
+                                self.not_impl("M14", &format!("thread method `.{}()`", name_str), span);
+                                return None;
+                            } else { None };
+                            return Some(IrExpr {
+                                kind: IrExprKind::ThreadWait { base: Box::new(base_e), msg },
+                                ty,
+                                span,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
                 if let levy_ast::ExprKind::TypeApply { base, args: targs } = &callee_ast {
                     let ast = &self.checked.loaded.modules[module].ast;
                     if let levy_ast::ExprKind::Path { qual, .. } = ast.expr(*base) {
@@ -3971,11 +4291,13 @@ impl<'a> Lower<'a> {
                         };
                         let mut iargs = Vec::new();
                         for (i, a) in args.iter().enumerate() {
-                            if let Some(pt) = payload_tys.get(i) {
-                                iargs.push(self.lower_expr_as(module, *a, pt)?);
+                            let e = if let Some(pt) = payload_tys.get(i) {
+                                self.lower_expr_as(module, *a, pt)?
                             } else {
-                                iargs.push(self.lower_expr(module, *a)?);
-                            }
+                                self.lower_expr(module, *a)?
+                            };
+                            let e = self.mark_moved_expr(e);
+                            iargs.push(e);
                         }
                         IrExprKind::EnumLit { agg, variant, fields: iargs }
                     }
@@ -4002,7 +4324,9 @@ impl<'a> Lower<'a> {
                                         }
                                         let arg = self.lower_expr_as(module, *a, &p.ty);
                                         self.dest_stack = saved;
-                                        iargs.push(arg?);
+                                        let arg = arg?;
+                                        let arg = self.mark_moved_expr(arg);
+                                        iargs.push(arg);
                                     } else {
                                         iargs.push(self.lower_expr(module, *a)?);
                                     }
@@ -4065,7 +4389,9 @@ impl<'a> Lower<'a> {
                         }
                         BuiltinKind::Str
                         | BuiltinKind::Abort
-                        | BuiltinKind::Exit => {
+                        | BuiltinKind::Exit
+                        | BuiltinKind::HardwareThreads
+                        | BuiltinKind::SleepMs => {
                             let mut iargs = Vec::new();
                             for a in args {
                                 iargs.push(self.lower_expr(module, a)?);
@@ -4350,6 +4676,7 @@ impl<'a> Lower<'a> {
                     None => None,
                 };
                 self.dest_stack = saved_dest;
+                let x = x.map(|e| Box::new(self.mark_moved_expr(*e)));
                 IrExprKind::JumpReturn { expr: x }
             }
             levy_ast::ExprKind::Bail { expr, target, target_span } => {
@@ -4430,9 +4757,33 @@ impl<'a> Lower<'a> {
                         };
                         IrExprKind::Sizeof(sz)
                     }
-                    levy_ast::Builtin::Spawn { .. } => {
-                        self.not_impl("M14", "`spawn`", span);
-                        return None;
+                    levy_ast::Builtin::Spawn { contained, func, type_args, args } => {
+                        let _ = (func, type_args);
+                        let def_id = match self.checked.resolution(module, node) {
+                            Resolution::Def(d) => d.0,
+                            _ => {
+                                self.not_impl("M14", "`spawn` target resolution", span);
+                                return None;
+                            }
+                        };
+                        let params = match self.checked.def(levy_sema::types::DefId(def_id)).kind.clone() {
+                            DefKind::Fn(f) => f.params,
+                            _ => {
+                                self.not_impl("M14", "`spawn` target function", span);
+                                return None;
+                            }
+                        };
+                        let mut iargs = Vec::new();
+                        for (i, a) in args.iter().enumerate() {
+                            let e = if let Some(p) = params.get(i) {
+                                self.lower_expr_as(module, *a, &p.ty)?
+                            } else {
+                                self.lower_expr(module, *a)?
+                            };
+                            let e = self.mark_moved_expr(e);
+                            iargs.push(e);
+                        }
+                        IrExprKind::Spawn { def_id, contained, args: iargs }
                     }
                 }
             }
@@ -4770,7 +5121,9 @@ impl<'a> Lower<'a> {
                 };
                 let mut fields = Vec::new();
                 for &it in items {
-                    fields.push(self.lower_expr_as(module, it, &elem_sema)?);
+                    let v = self.lower_expr_as(module, it, &elem_sema)?;
+                    let v = self.mark_moved_expr(v);
+                    fields.push(v);
                 }
                 let base = IrExpr {
                     kind: IrExprKind::ArrayLit { agg: arr_agg, elems: fields },
@@ -4803,7 +5156,9 @@ impl<'a> Lower<'a> {
             levy_ast::ArrayElems::List(items) => {
                 let mut vals = Vec::new();
                 for &it in items {
-                    vals.push(self.lower_expr_as(module, it, &elem_sema)?);
+                    let v = self.lower_expr_as(module, it, &elem_sema)?;
+                    let v = self.mark_moved_expr(v);
+                    vals.push(v);
                 }
                 if is_dyn {
                     Some(IrExprKind::DynArrayLit { agg, elems: vals, stack })
@@ -4865,14 +5220,14 @@ impl<'a> Lower<'a> {
                 let mut vals = Vec::new();
                 for f in &flds {
                     let field_ir_ty = self.ir_type(&f.ty, f.span)?;
-                    if let Some(&vnode) = explicit.get(&f.name) {
+                    let v = if let Some(&vnode) = explicit.get(&f.name) {
                         let mut v = self.lower_expr_as(module, vnode, &f.ty)?;
                         if let Ty::Refined(_, rid) = &f.ty {
                             let rid = *rid;
                             let fspan = self.checked.loaded.modules[module].ast.span(vnode);
                             v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
                         }
-                        vals.push(v);
+                        v
                     } else if let Some(default) = f.default {
                         let mut v = self.lower_expr(module_def, default)?;
                         if let Ty::Refined(_, rid) = &f.ty {
@@ -4880,12 +5235,14 @@ impl<'a> Lower<'a> {
                             let fspan = self.checked.loaded.modules[module_def].ast.span(default);
                             v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
                         }
-                        vals.push(v);
+                        v
                     } else if rest {
-                        vals.push(self.zero_expr(field_ir_ty, span));
+                        self.zero_expr(field_ir_ty, span)
                     } else {
-                        vals.push(self.zero_expr(field_ir_ty, span));
-                    }
+                        self.zero_expr(field_ir_ty, span)
+                    };
+                    let v = self.mark_moved_expr(v);
+                    vals.push(v);
                 }
                 Some(IrExprKind::AggregateLit { agg, fields: vals })
             }

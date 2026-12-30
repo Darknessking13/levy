@@ -1,0 +1,6 @@
+error[E1004]: cyclic queue type `Queue[Node]`: `Queue[T]` cannot transitively contain `Queue[T]`
+ --> input.levy:2:5
+  |
+2 |     next: Queue[Node],
+  |     ^
+  |

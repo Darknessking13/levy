@@ -1,6 +1,25 @@
 impl Sema {
 // Included inside `impl Sema` from check.rs.
 
+fn is_endpoint_ty(ty: &Ty) -> bool {
+    matches!(ty.strip_refined(), Ty::Sender(_) | Ty::Receiver(_))
+}
+
+fn mark_moved_node(&mut self, ctx: &mut FnCtx, node: NodeId) {
+    let module = ctx.module;
+    let res = self.module_infos[module]
+        .resolutions
+        .get(node.0 as usize)
+        .cloned()
+        .unwrap_or(Resolution::None);
+    if let Resolution::Local(lid) = res {
+        let ty = self.local_info(lid).ty.clone();
+        if Self::is_endpoint_ty(&ty) {
+            ctx.moved.insert(lid);
+        }
+    }
+}
+
 fn check_block(&mut self, ctx: &mut FnCtx, block: NodeId, expected: Option<Ty>) -> Ty {
     let b = match self.loaded.modules[ctx.module].ast.block(block).cloned() {
         Some(b) => b,
@@ -79,6 +98,9 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
             }
             if let Some(init_node) = init {
                 self.check_implicit_copy(ctx.module, init_node, &bind_ty);
+                if Self::is_endpoint_ty(&bind_ty) {
+                    self.mark_moved_node(ctx, init_node);
+                }
             }
             let mutable = bkind == BindingKind::Var;
             let is_const = bkind == BindingKind::Const;
@@ -156,6 +178,9 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
                 if !self.coerce_pub(ctx, rhs, &rt, &lhs_ty) {
                     let sp = self.span_of(ctx.module, rhs);
                     self.mismatch(sp, &lhs_ty, &rt);
+                }
+                if Self::is_endpoint_ty(&lhs_ty) {
+                    self.mark_moved_node(ctx, rhs);
                 }
             } else {
                 self.check_assignable(ctx, lhs, span);
@@ -849,6 +874,9 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
                     if !self.coerce_pub(ctx, e, &t, &ret) {
                         let sp = self.span_of(module, e);
                         self.mismatch(sp, &ret, &t);
+                    }
+                    if Self::is_endpoint_ty(&ret) {
+                        self.mark_moved_node(ctx, e);
                     }
                 }
                 None => {
@@ -1568,6 +1596,17 @@ fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], spa
             self.note_capture(ctx, local);
             self.set_expr_res(module, node, Resolution::Local(local));
             let ty = self.local_info(local).ty.clone();
+            if Self::is_endpoint_ty(&ty) && ctx.moved.contains(&local) {
+                self.err_pub(
+                    "E1004",
+                    format!(
+                        "use of moved value `{}` of type `{}`",
+                        name,
+                        self.ty_str(&ty)
+                    ),
+                    span,
+                );
+            }
             self.set_expr_ty(module, node, ty.clone());
             return ty;
         }
@@ -2370,6 +2409,9 @@ fn check_call(
                                     let sp = self.span_of(module, a);
                                     self.mismatch(sp, &p.ty, &at);
                                 }
+                                if Self::is_endpoint_ty(&p.ty) {
+                                    self.mark_moved_node(ctx, a);
+                                }
                             } else {
                                 let _ = self.check_expr(ctx, a, None);
                             }
@@ -2499,6 +2541,81 @@ fn check_call(
             }
         }
         Some(ExprKind::Field { base, name }) => {
+            // Queue/Sender/Receiver type-applied constructors:
+            // `Queue.[T].new()`, `Queue.[T].bounded(cap)`, etc.
+            let ctor_base = self.loaded.modules[module].ast.expr(base).clone();
+            if let ExprKind::TypeApply { base: inner, args: targs } = ctor_base {
+                let inner_kind = self.loaded.modules[module].ast.expr(inner).clone();
+                if let ExprKind::Path { qual, .. } = inner_kind {
+                    if qual.len() == 1 && matches!(qual[0].text.as_str(), "Queue" | "Sender" | "Receiver") {
+                        let ctor = qual[0].text.clone();
+                        let inner_ty = if let Some(&targ) = targs.first() {
+                            match self.loaded.modules[module].ast.kind(targ).clone() {
+                                NodeKind::TypeArg(levy_ast::TypeArgKind::Type(t)) => self.resolve_type_pub(module, t),
+                                _ => {
+                                    self.err_pub("E1006", format!("`{}` expects a type argument", ctor), span);
+                                    Ty::Error
+                                }
+                            }
+                        } else {
+                            self.err_pub("E1004", format!("`{}` requires a type argument", ctor), span);
+                            Ty::Error
+                        };
+                        let qty = match ctor.as_str() {
+                            "Queue" => Ty::Queue(Box::new(inner_ty.clone())),
+                            "Sender" => Ty::Sender(Box::new(inner_ty.clone())),
+                            _ => Ty::Receiver(Box::new(inner_ty.clone())),
+                        };
+                        self.validate_queue_cycles(&qty, span);
+                        let m = name.text.as_str();
+                        match (ctor.as_str(), m) {
+                            ("Queue", "new") | ("Sender", "new") => {
+                                if !args.is_empty() {
+                                    self.err_pub("E1006", format!("`{}` expects no arguments", m), span);
+                                }
+                                let ty = if ctor == "Queue" {
+                                    qty
+                                } else {
+                                    Ty::Tuple(vec![
+                                        Ty::Sender(Box::new(inner_ty.clone())),
+                                        Ty::Receiver(Box::new(inner_ty.clone())),
+                                    ])
+                                };
+                                self.set_expr_ty(module, node, ty.clone());
+                                return ty;
+                            }
+                            ("Queue", "bounded") | ("Sender", "bounded") => {
+                                if args.len() != 1 {
+                                    self.err_pub("E1006", format!("`{}` expects 1 argument", m), span);
+                                }
+                                if let Some(&a) = args.first() {
+                                    let t = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
+                                    let _ = t;
+                                }
+                                let ty = if ctor == "Queue" {
+                                    qty
+                                } else {
+                                    Ty::Tuple(vec![
+                                        Ty::Sender(Box::new(inner_ty.clone())),
+                                        Ty::Receiver(Box::new(inner_ty.clone())),
+                                    ])
+                                };
+                                self.set_expr_ty(module, node, ty.clone());
+                                return ty;
+                            }
+                            _ => {
+                                self.err_pub(
+                                    "E1004",
+                                    format!("no constructor method `{}` on `{}`", m, ctor),
+                                    span,
+                                );
+                                self.set_expr_ty(module, node, Ty::Error);
+                                return Ty::Error;
+                            }
+                        }
+                    }
+                }
+            }
             // Enum tuple-variant constructor `Enum.Variant(args...)` or
             // `Enum.[T].Variant(args...)`.
             let ast = &self.loaded.modules[module].ast;
@@ -2823,6 +2940,29 @@ fn check_builtin_call(
                 }
             }
             Ty::Never
+        }
+        BuiltinKind::HardwareThreads => {
+            if !args.is_empty() {
+                self.err_pub("E1006", "`hardware_threads` expects no arguments", span);
+            }
+            Ty::Int(IntTy::I64)
+        }
+        BuiltinKind::SleepMs => {
+            if args.len() != 1 {
+                self.err_pub("E1006", "`sleep_ms` expects 1 argument", span);
+            }
+            for &a in args {
+                let t = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
+                let t = self.finalize_pub(module, a, &t);
+                if !t.is_int() && !t.is_error() {
+                    self.err_pub(
+                        "E1004",
+                        format!("`sleep_ms` duration must be an integer, found `{}`", self.ty_str(&t)),
+                        self.span_of(module, a),
+                    );
+                }
+            }
+            Ty::Unit
         }
         BuiltinKind::Some => {
             if args.len() != 1 {
@@ -3256,12 +3396,156 @@ fn check_method_call(
                 }
             }
         }
-        Ty::Queue(_) => {
-            self.not_impl_pub("M14", &format!("queue methods (`.{}`)", m), span);
-            for &a in args {
-                let _ = self.check_expr(ctx, a, None);
+        Ty::Thread => {
+            match m {
+                "wait" => {
+                    if !args.is_empty() {
+                        self.err_pub("E1006", "`wait` expects no arguments", span);
+                    }
+                    Ty::Bool
+                }
+                "wait_msg" => {
+                    if args.len() != 1 {
+                        self.err_pub("E1006", "`wait_msg` expects 1 argument", span);
+                    }
+                    if let Some(&a) = args.first() {
+                        let arg_ty = self.check_expr(ctx, a, None);
+                        let arg_ty = self.finalize_pub(module, a, &arg_ty);
+                        let ok = match arg_ty.strip_refined() {
+                            Ty::Ref { inner, .. } => matches!(
+                                inner.strip_refined(),
+                                Ty::ArraySeq { .. } | Ty::Slice { .. }
+                            ),
+                            _ => false,
+                        };
+                        if !ok && !arg_ty.is_error() {
+                            self.err_pub(
+                                "E1004",
+                                format!("`wait_msg` expects `&[+]u8`, found `{}`", self.ty_str(&arg_ty)),
+                                self.span_of(module, a),
+                            );
+                        }
+                    }
+                    Ty::Bool
+                }
+                _ => {
+                    self.err_pub(
+                        "E1004",
+                        format!("no method `{}` on type `Thread`", m),
+                        span,
+                    );
+                    for &a in args {
+                        let _ = self.check_expr(ctx, a, None);
+                    }
+                    Ty::Error
+                }
             }
-            Ty::Error
+        }
+        Ty::Queue(inner) | Ty::Sender(inner) | Ty::Receiver(inner) => {
+            let inner = (**inner).clone();
+            let is_queue = matches!(rbase, Ty::Queue(_));
+            let is_sender = matches!(rbase, Ty::Sender(_));
+            let is_receiver = matches!(rbase, Ty::Receiver(_));
+            let put_arg = |s: &mut Self, ctx: &mut FnCtx, a: NodeId, span: Span| {
+                let at = s.check_expr(ctx, a, Some(inner.clone()));
+                let at = s.finalize_pub(module, a, &at);
+                s.check_implicit_copy(module, a, &inner);
+                if !s.coerce_pub(ctx, a, &at, &inner) {
+                    let sp = s.span_of(module, a);
+                    s.mismatch(sp, &inner, &at);
+                }
+                if Self::is_endpoint_ty(&inner) {
+                    s.mark_moved_node(ctx, a);
+                }
+                let _ = span;
+            };
+            let unit_compile = |s: &mut Self, n: usize, span: Span| {
+                if n != 1 {
+                    s.err_pub("E1006", "`limit` expects 1 argument", span);
+                }
+            };
+            match m {
+                "put" | "send" => {
+                    if is_receiver {
+                        self.err_pub("E1004", "`Receiver` has no `put` method; use a `Sender`", span);
+                    }
+                    if args.len() != 1 {
+                        self.err_pub("E1006", format!("`{}` expects 1 argument", m), span);
+                    }
+                    if let Some(&a) = args.first() { put_arg(self, ctx, a, span); }
+                    Ty::Bool
+                }
+                "get" | "recv" => {
+                    if is_sender {
+                        self.err_pub("E1004", "`Sender` has no `get` method; use a `Receiver`", span);
+                    }
+                    if !args.is_empty() {
+                        self.err_pub("E1006", format!("`{}` expects no arguments", m), span);
+                    }
+                    inner
+                }
+                "poll" | "try_get" => {
+                    if is_sender {
+                        self.err_pub("E1004", "`Sender` has no `poll` method; use a `Receiver`", span);
+                    }
+                    if !args.is_empty() {
+                        self.err_pub("E1006", format!("`{}` expects no arguments", m), span);
+                    }
+                    Ty::Optional(Box::new(inner))
+                }
+                "get_timeout" | "recv_timeout" => {
+                    if is_sender {
+                        self.err_pub("E1004", "`Sender` has no `get_timeout` method; use a `Receiver`", span);
+                    }
+                    if args.len() != 1 {
+                        self.err_pub("E1006", format!("`{}` expects 1 argument", m), span);
+                    }
+                    if let Some(&a) = args.first() {
+                        let _ = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
+                    }
+                    Ty::Optional(Box::new(inner))
+                }
+                "limit" => {
+                    unit_compile(self, args.len(), span);
+                    if let Some(&a) = args.first() {
+                        let _ = self.check_expr(ctx, a, Some(Ty::Int(IntTy::I64)));
+                    }
+                    Ty::Unit
+                }
+                "len" => {
+                    if !args.is_empty() {
+                        self.err_pub("E1006", "`len` expects no arguments", span);
+                    }
+                    Ty::Int(IntTy::I64)
+                }
+                "sender" if is_queue => {
+                    if !args.is_empty() { self.err_pub("E1006", "`sender` expects no arguments", span); }
+                    Ty::Sender(Box::new(inner))
+                }
+                "receiver" if is_queue => {
+                    if !args.is_empty() { self.err_pub("E1006", "`receiver` expects no arguments", span); }
+                    Ty::Receiver(Box::new(inner))
+                }
+                "split" if is_queue => {
+                    if !args.is_empty() { self.err_pub("E1006", "`split` expects no arguments", span); }
+                    Ty::Tuple(vec![Ty::Sender(Box::new(inner.clone())), Ty::Receiver(Box::new(inner))])
+                }
+                "close" if is_sender || is_queue => {
+                    if !args.is_empty() { self.err_pub("E1006", "`close` expects no arguments", span); }
+                    Ty::Unit
+                }
+                _ => {
+                    self.err_pub(
+                        "E1004",
+                        format!("no method `{}` on type `{}`", m, self.ty_str(&rbase)),
+                        span,
+                    );
+                    for &a in args {
+                        let _ = self.check_expr(ctx, a, None);
+                    }
+                    Ty::Error
+                }
+            }
         }
         Ty::Error => Ty::Error,
         other => {
@@ -3294,6 +3578,16 @@ fn check_builtin_expr(
             }
             let t = self.check_expr(ctx, e, None);
             let t = self.finalize_pub(module, e, &t);
+            if Self::is_endpoint_ty(&t) {
+                self.err_pub(
+                    "E1004",
+                    format!(
+                        "cannot `copy()` queue endpoint of type `{}`; endpoints are moved",
+                        self.ty_str(&t)
+                    ),
+                    span,
+                );
+            }
             self.set_expr_ty(module, node, t.clone());
             t
         }
@@ -3310,7 +3604,7 @@ fn check_builtin_expr(
             let _ = self.resolve_type_pub(module, t);
             Ty::Int(IntTy::Usize)
         }
-        Builtin::Spawn { func, args, .. } => {
+        Builtin::Spawn { func, type_args, args, .. } => {
             if ctx.contract.is_some() || ctx.purity == Purity::Pure || ctx.in_assert {
                 let d = levy_diag::Diagnostic::error(
                     "E0808",
@@ -3320,12 +3614,71 @@ fn check_builtin_expr(
                 .primary_label(span, "`spawn` is not allowed here");
                 self.diagnostics.push(d);
             }
-            self.not_impl_pub("M14", "`spawn` thread creation", span);
-            let _ = func;
-            for a in args {
-                let _ = self.check_expr(ctx, a, None);
+            if !type_args.is_empty() {
+                self.err_pub("E1006", "`spawn` target cannot be generic", span);
             }
-            Ty::Error
+            let res = self.resolve_path_expr(Some(ctx), module, &func, span, Some(node));
+            match res {
+                Resolution::Def(def) => {
+                    let d = self.def_clone(def);
+                    if let DefKind::Fn(f) = d.kind {
+                        if !f.is_thread {
+                            self.err_pub(
+                                "E1004",
+                                format!("`spawn` target `{}` must be declared `thread fn`", f.name),
+                                span,
+                            );
+                        }
+                        if args.len() != f.params.len() {
+                            self.err_pub(
+                                "E1006",
+                                format!(
+                                    "thread function `{}` expects {} argument{}, found {}",
+                                    f.name,
+                                    f.params.len(),
+                                    if f.params.len() == 1 { "" } else { "s" },
+                                    args.len()
+                                ),
+                                span,
+                            );
+                        }
+                        for (i, &a) in args.iter().enumerate() {
+                            if let Some(p) = f.params.get(i) {
+                                let at = self.check_expr(ctx, a, Some(p.ty.clone()));
+                                let at = self.finalize_pub(module, a, &at);
+                                self.reject_escaping_callable(
+                                    module,
+                                    a,
+                                    &at,
+                                    &format!("argument to thread `{}`", f.name),
+                                );
+                                if let Ty::Queue(_) | Ty::Sender(_) | Ty::Receiver(_) = p.ty.strip_refined() {
+                                    // Handle arguments are transferred/retained by the worker.
+                                } else {
+                                    self.check_implicit_copy(module, a, &p.ty);
+                                }
+                                if !self.coerce_pub(ctx, a, &at, &p.ty) {
+                                    let sp = self.span_of(module, a);
+                                    self.mismatch(sp, &p.ty, &at);
+                                }
+                                if Self::is_endpoint_ty(&p.ty) {
+                                    self.mark_moved_node(ctx, a);
+                                }
+                            } else {
+                                let _ = self.check_expr(ctx, a, None);
+                            }
+                        }
+                        Ty::Thread
+                    } else {
+                        self.err_pub("E1004", "`spawn` target is not a function", span);
+                        Ty::Error
+                    }
+                }
+                _ => {
+                    self.err_pub("E1004", "`spawn` target must name a `thread fn`", span);
+                    Ty::Error
+                }
+            }
         }
     };
     self.set_expr_ty(module, node, ty.clone());
@@ -4432,49 +4785,50 @@ fn m9_walk_node(
     calls: &mut Vec<u32>,
     bails: &mut Vec<(u32, Span)>,
     defer_calls: &mut Vec<(u32, Span)>,
+    refs: &mut Vec<(u32, Span)>,
 ) {
-    if let Some(res) = resolutions.get(node.0 as usize) {
-        let _ = res;
+    if let Some(Resolution::Def(def)) = resolutions.get(node.0 as usize) {
+        refs.push((def.0, ast.span(node)));
     }
     match ast.kind(node) {
         NodeKind::Block(b) => {
             for s in &b.stmts {
-                m9_walk_node(ast, module, *s, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *s, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             if let Some(t) = b.tail {
-                m9_walk_node(ast, module, t, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, t, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
         }
         NodeKind::Stmt(st) => match st {
             StmtKind::Let { init, .. } => {
                 if let Some(i) = init {
-                    m9_walk_node(ast, module, *i, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *i, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
             }
             StmtKind::Defer { body, .. } => {
-                m9_walk_node(ast, module, *body, true, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, true, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             StmtKind::Guard { kind, .. } => match kind {
                 GuardKind::Let { expr, else_block, .. } => {
-                    m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
-                    m9_walk_node(ast, module, *else_block, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
+                    m9_walk_node(ast, module, *else_block, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
                 GuardKind::Expr { cond, else_block, .. } => {
-                    m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                     if let Some(e) = else_block {
-                        m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                        m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                     }
                 }
             },
             StmtKind::Assert { cond, .. } => {
-                m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             StmtKind::Assign { lhs, rhs, .. } => {
-                m9_walk_node(ast, module, *lhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *rhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *lhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
+                m9_walk_node(ast, module, *rhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             StmtKind::Expr { expr, .. } => {
-                m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
         },
         NodeKind::Expr(ex) => match ex {
@@ -4491,119 +4845,119 @@ fn m9_walk_node(
                         defer_calls.push((target, ast.span(node)));
                     }
                 }
-                m9_walk_node(ast, module, *callee, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *callee, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 for a in args {
-                    m9_walk_node(ast, module, *a, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *a, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
             }
             ExprKind::Bail { expr, .. } => {
                 if let Some(Resolution::Def(def)) = resolutions.get(node.0 as usize) {
                     bails.push((def.0, ast.span(node)));
                 }
-                m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Try(expr)
             | ExprKind::Bang(expr) => {
-                m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *expr, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                m9_walk_node(ast, module, *lhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *rhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *lhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
+                m9_walk_node(ast, module, *rhs, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
-                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::Index { base, index } => {
-                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *index, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
+                m9_walk_node(ast, module, *index, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::Slice { base, lo, hi, .. } => {
-                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 if let Some(l) = lo {
-                    m9_walk_node(ast, module, *l, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *l, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
                 if let Some(h) = hi {
-                    m9_walk_node(ast, module, *h, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *h, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
             }
             ExprKind::If { cond, then_block, else_branch, .. } => {
-                m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *then_block, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
+                m9_walk_node(ast, module, *then_block, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 if let Some(e) = else_branch {
-                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
             }
             ExprKind::Match { scrut, arms } => {
-                m9_walk_node(ast, module, *scrut, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *scrut, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 for a in arms {
                     if let NodeKind::MatchArm(arm) = ast.kind(*a) {
                         if let Some(g) = arm.guard {
-                            m9_walk_node(ast, module, g, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                            m9_walk_node(ast, module, g, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                         }
-                        m9_walk_node(ast, module, arm.body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                        m9_walk_node(ast, module, arm.body, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                     }
                 }
             }
             ExprKind::While { cond, body, .. } => {
-                m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *cond, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::For { iter, range_end, body, .. } => {
-                m9_walk_node(ast, module, *iter, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *iter, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 if let Some((e, _)) = range_end {
-                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
-                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::Loop { body } | ExprKind::Block(body) | ExprKind::Closure { body, .. } => {
-                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::Return(e) => {
                 if let Some(i) = e {
-                    m9_walk_node(ast, module, *i, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *i, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
             }
             ExprKind::Break(e) => {
                 if let Some(i) = e {
-                    m9_walk_node(ast, module, *i, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *i, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
             }
             ExprKind::Tuple(es) => {
                 for e in es {
-                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
             }
             ExprKind::ArrayLit(ArrayElems::List(es)) => {
                 for e in es {
-                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
             }
             ExprKind::ArrayLit(ArrayElems::Repeat(v, c)) => {
-                m9_walk_node(ast, module, *v, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *c, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *v, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
+                m9_walk_node(ast, module, *c, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::StructLit { fields, .. } => {
                 for f in fields {
                     if let NodeKind::FieldInit(fi) = ast.kind(*f) {
-                        m9_walk_node(ast, module, fi.value, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                        m9_walk_node(ast, module, fi.value, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                     }
                 }
             }
             ExprKind::Builtin(Builtin::Copy(e)) => {
-                m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *e, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::Builtin(Builtin::Spawn { args, .. }) => {
                 for a in args {
-                    m9_walk_node(ast, module, *a, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *a, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
                 }
             }
             ExprKind::Quant { lo, hi, body, .. } => {
-                m9_walk_node(ast, module, *lo, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *hi, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
-                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *lo, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
+                m9_walk_node(ast, module, *hi, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             ExprKind::TypeApply { base, .. } => {
-                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *base, in_defer, resolutions, mono_infos, calls, bails, defer_calls, refs);
             }
             _ => {}
         },

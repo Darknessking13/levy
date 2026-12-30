@@ -1,0 +1,7 @@
+fn check_it(x: i64) {
+    assert(x > 0);
+}
+
+fn main() {
+    check_it(0);
+}

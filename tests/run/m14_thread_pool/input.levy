@@ -1,0 +1,57 @@
+import std::io;
+import std::thread;
+
+struct Job {
+    id: i64,
+    limit: i64,
+}
+
+struct Result {
+    id: i64,
+    sum: i64,
+}
+
+thread fn worker(jobs: Queue[Job], out: Queue[Result]) {
+    loop {
+        let job = jobs.get();
+        if job.limit < 0 {
+            break; // sentinel stop signal
+        }
+        var acc: i64 = 0;
+        for i in 1..=job.limit {
+            acc += i;
+        }
+        let _ = out.put(Result { id: job.id, sum: acc });
+    }
+}
+
+fn main() {
+    let n_workers: i64 = 2;
+    let jobs = Queue.[Job].bounded(16);
+    let results = Queue.[Result].new();
+
+    var workers: [+]Thread = [];
+    for _ in 0..n_workers {
+        workers.push(spawn worker(jobs, results));
+    }
+
+    for id in 1..=4 {
+        let jid: i64 = id as i64;
+        let _ = jobs.put(Job { id: jid, limit: jid * 10 });
+    }
+    for _ in 0..n_workers {
+        let _ = jobs.put(Job { id: -1, limit: -1 });
+    }
+
+    var grand_total: i64 = 0;
+    for _ in 0..4 {
+        let r = results.get();
+        grand_total += r.sum;
+    }
+
+    for w in workers {
+        let ok = w.wait();
+        assert(ok);
+    }
+    io::println(str("grand_total = ", grand_total));
+}

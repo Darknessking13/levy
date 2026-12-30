@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after M11 contracts and M13 pools (M12, M14–M18 pending).
+Last updated: after M11 contracts, M13 pools, and M14 threads (M12, M15–M18 pending).
 
 ## Baseline (committed M0–M5)
 
@@ -54,7 +54,7 @@ Remaining from author decisions:
 | M11 | Done | Contract/refinement/purity checker, loop invariants/decreases, `assert`, `spec fn` inlining/erasure, contract table and `LEVY_CHECK` sites, `old` snapshots, `result`/`err`, `ensures_err`, modes off/requires/full, exact violation output, E0801–E0808/E0810/E0811. Tests: `run_m11_contracts_fixture`, `m11_contract_diagnostics`, `m11_examples_12_7_programs`, `m11_contract_mode_matrix`, `m11_binary_mode_tag_inspection`, `m11_spec_fn_erasure_and_generic_contract_table`, `m11_sanitized_with_multiple_c_compilers`. |
 | M12 | Not started | No fragment evaluator/refinement checks; author decidable-fragment policy recorded. |
 | M13 | Done | `Pool[T]`/`T@` layouts, generational freelist runtime, checked methods/indexing, compile-time interior-ref checks, fixtures/abort/diagnostic tests; see M13 notes below. |
-| M14 | Not started | Thread/queue runtime safe stubs; no per-thread programs or split senders/receivers. |
+| M14 | Done | Isolated `thread fn` programs, `spawn`/`spawn_contained`/`wait`/`wait_msg`, mutex/condvar queues with refcounted split `Sender[T]`/`Receiver[T]` endpoints, Flat/cyclic checks, flat serialization of non-fixed values, per-worker mutable-global snapshots, contained abort capture, and strict gcc+clang sanitizer coverage. See M14 notes below. |
 | M15 | Not started | FFI declarations parse but no ABI codegen/header output. |
 | M16 | Not started | `std::str/arr/thread` are declaration stubs; `io` print family and `str` builtins used. |
 | M17 | Not started | Only listed E0205/E0302/E0401/E0809 exact texts verified; multi-label rendering simplified. |
@@ -509,6 +509,68 @@ lexer 7, parser 6, parser-spec 2, levyc 58). Grammar checker: 31 spec blocks,
   `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
   -fno-sanitize-recover=all`.
 
+## M14 threads and queues (landed)
+
+- `thread fn` workers are lowered as independent program instances with their
+  own `levy_ctx` and statically computed data stacks (plus one dedicated stack
+  for unpacked dynamic arguments/global snapshots). `spawn`/`spawn_contained`
+  support non-fixed Flat arguments and mutable global snapshots through
+  generated contiguous flat size/pack/unpack helpers; each worker gets a private
+  copy of all referenced mutable globals (including growable arrays), while
+  parent and sibling workers remain isolated. `wait`/`wait_msg` join workers;
+  invalid and self waits abort; default workers abort the process on failure,
+  while contained workers capture the diagnostic message and abort only that
+  worker.
+- Queues use a portable C11 mutex/condvar ring buffer with atomic reference
+  counts in `levy_queue` (`rc`, `sender_refs`, `receiver_refs`, `elem_size`,
+  `limit`, `impl`). Unified `Queue[T]` supports `new`, bounded (clamped to
+  bounded capacity with `<= 0` aborts), `put`, `get`, `poll`, `get_timeout`,
+  `limit`, `len`, `sender`, `receiver`, `split`, and `close`. Split
+  `Sender[T]`/`Receiver[T]` endpoints support `new`/`bounded`, `send`/`recv`,
+  `try_get`/`recv_timeout`, `sender`/`receiver`/`split`/`close`, are moved
+  rather than copied, retain refcounts across spawn/queue transfers, and close
+  the queue when all senders drop. Non-fixed Flat queue payloads are serialized
+  into heap entries via generated flat helpers and unpacked onto the receiver's
+  data stack.
+- Sema enforces Flat (`Send`) on thread arguments, mutable globals accessed by
+  workers, and queue element types (references, slices, pools, raw pointers,
+  function values rejected); cyclic queue types such as
+  `struct M { q: Queue[M] }` are rejected while finite reply handles like
+  `Queue[Queue[T]]` are allowed. Endpoint uses after move report E1004. Thread
+  workers still reject generics, non-unit returns, and escaping `bail` targets.
+- Contract `assert` sites are emitted as `LEVY_CONTRACT_ASSERT` entries in
+  every contract mode (including release) with exact formatted failure output;
+  contained workers route `assert` and runtime aborts through the thread-local
+  violation slot and `wait_msg` buffer. Runtime queue timeouts use a consistent
+  realtime deadline clock, and `runtime/levy_rt.c` plus generated C compile
+  warning-free under `-std=c11 -Wall -Wextra -Werror` with gcc and clang.
+- `examples/06_thread_pool.levy` runs to `grand_total = 1550` (loop id cast to
+  `i64` for the existing range default `i32`).
+- M14 fixtures added: `tests/run/m14_thread_pool`,
+  `tests/run/m14_threads`, `tests/run/m14_queues`, `tests/run/m14_split`,
+  `tests/run/m14_contained`, `tests/run/m14_reply_queue`,
+  `tests/run/m14_assert_failure`, `tests/run/m14_spawn_abort`; diagnostics
+  `tests/diagnostics/m14_non_flat`,
+  `tests/diagnostics/m14_cyclic_queue`,
+  `tests/diagnostics/m14_moved_endpoint`,
+  `tests/diagnostics/m14_non_flat_global`. Tests:
+  `run_m14_thread_pool_fixture`, `run_m14_threads_fixture`,
+  `run_m14_queues_fixture`, `run_m14_split_fixture`,
+  `run_m14_contained_fixture`, `run_m14_reply_queue_fixture`,
+  `run_m14_assert_failure_fixture`, `run_m14_spawn_abort_fixture`,
+  `m14_asserts_stay_enabled_in_release`, `m14_diagnostics`,
+  `m14_sanitized_with_multiple_c_compilers`. The sanitizer test compiles and
+  runs all six success fixtures with both gcc and clang using
+  `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
+  -fno-sanitize-recover=all -pthread -lm`.
+- Known M14 limits (honest): unified `Queue` locals remain in the runtime
+  queue registry until process exit rather than eager scope release, so
+  `.sender()`/`.receiver()`/`.split()` on an already-unified queue relies on
+  explicit `.close()` to close early; mutable non-Flat globals are rejected,
+  while immutable non-string non-Flat globals are shared by shallow copy rather
+  than snapshotted; endpoint payloads never dequeued from `Queue[Sender[T]]` /
+  `Queue[Receiver[T]]` retain references until process cleanup.
+
 ### M13 commands run
 
 ```sh
@@ -534,3 +596,22 @@ ir 2, levy-analysis 10, lexer 7, parser 6, parser-spec 2, levyc 62), including
 11 new M13 tests. Grammar checker: 31 spec blocks, 25 parsed, 6
 known-informative, 0 unexpected failures. M13 run and abort fixtures compile and
 run under both gcc and clang with strict C11 + ASan/UBSan.
+
+### M14 commands run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test -q --workspace
+./target/debug/levyc run examples/06_thread_pool.levy
+gcc -std=c11 -Wall -Wextra -Werror -O2 -I runtime -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -O2 -I runtime -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_clang.o
+gcc -std=c11 -Wall -Wextra -Werror -O2 -I runtime -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -O2 -I runtime -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_clang.o
+python3 tools/check_grammar.py
+```
+
+M14 test result: 91 tests passed, 0 failed on its M10-derived branch (diag 2,
+ir 2, levy-analysis 10, lexer 7, parser 6, parser-spec 2, levyc 62). Grammar
+checker: 31 spec blocks, 25 parsed, 6 known-informative, 0 unexpected failures.
+M14 run fixtures compile and run under both gcc and clang with strict C11 +
+ASan/UBSan.

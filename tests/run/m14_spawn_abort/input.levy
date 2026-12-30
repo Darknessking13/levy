@@ -1,0 +1,11 @@
+import std::thread;
+
+thread fn bad() {
+    assert(false);
+}
+
+fn main() {
+    let t = spawn bad();
+    let ok = t.wait();
+    let _ = ok;
+}

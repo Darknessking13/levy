@@ -1,0 +1,6 @@
+error[E1004]: mutable global `view` accessed by `thread fn worker` is not Flat (Send): contains slice `[:]const u8`
+ --> input.levy:6:13
+  |
+6 |     let n = view.len;
+  |             ^
+  |

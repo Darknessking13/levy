@@ -36,7 +36,8 @@ fn main() {
     }
 
     for id in 1..=4 {
-        let _ = jobs.put(Job { id: id, limit: id * 10 });
+        let jid: i64 = id as i64;
+        let _ = jobs.put(Job { id: jid, limit: jid * 10 });
     }
     for _ in 0..n_workers {
         let _ = jobs.put(Job { id: -1, limit: -1 });

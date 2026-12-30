@@ -255,6 +255,9 @@ pub enum Ty {
     Handle(Box<Ty>),
     Pool(Box<Ty>),
     Queue(Box<Ty>),
+    Sender(Box<Ty>),
+    Receiver(Box<Ty>),
+    Thread,
     Fn { params: Vec<Ty>, ret: Box<Ty> },
     /// Internal: untyped integer literal, replaced by a concrete type before
     /// it is stored in `node_types`.
@@ -320,7 +323,7 @@ impl Ty {
         match self.strip_refined() {
             Ty::Error | Ty::Never | Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_)
             | Ty::CPtr | Ty::Ref { .. } | Ty::Slice { .. } | Ty::Refined(_, _)
-            | Ty::Handle(_) => true,
+            | Ty::Handle(_) | Ty::Queue(_) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Thread => true,
             Ty::Array { elem, .. } => elem.is_fixed(),
             Ty::ArraySeq { elem, kind } => {
                 matches!(kind, SeqKindTy::Bounded(Some(_))) && elem.is_fixed()
@@ -331,7 +334,7 @@ impl Ty {
             Ty::Struct { .. } => false, // refined below when definitions are available
             Ty::Enum { .. } => false,
             Ty::TypeParam { .. } => true,
-            Ty::Pool(_) | Ty::Queue(_) | Ty::Fn { .. } => false,
+            Ty::Pool(_) | Ty::Fn { .. } => false,
             Ty::IntLit => true,
         }
     }
@@ -347,7 +350,7 @@ impl Ty {
             Ty::Optional(inner) => inner.requires_explicit_copy(),
             Ty::ErrorUnion(a, b) => a.requires_explicit_copy() || b.requires_explicit_copy(),
             Ty::Struct { .. } | Ty::Enum { .. } => true,
-            Ty::Pool(_) | Ty::Queue(_) | Ty::TypeParam { .. } => true,
+            Ty::Pool(_) | Ty::Sender(_) | Ty::Receiver(_) | Ty::TypeParam { .. } => true,
             _ => false,
         }
     }
@@ -409,6 +412,7 @@ pub struct FnInfo {
     /// Original source-level function name for diagnostics/contract tables
     /// when `name` is a monomorphized or synthetic symbol.
     pub contract_name: Option<String>,
+    pub is_thread: bool,
     pub params: Vec<ParamInfo>,
     pub ret: Ty,
     pub is_recursive: bool,
@@ -471,6 +475,8 @@ pub enum BuiltinKind {
     Some,
     Ok,
     Err,
+    HardwareThreads,
+    SleepMs,
 }
 
 impl BuiltinKind {
@@ -485,6 +491,8 @@ impl BuiltinKind {
             BuiltinKind::Some => "Some",
             BuiltinKind::Ok => "Ok",
             BuiltinKind::Err => "Err",
+            BuiltinKind::HardwareThreads => "thread::hardware_threads",
+            BuiltinKind::SleepMs => "thread::sleep_ms",
         }
     }
 }
@@ -551,6 +559,9 @@ pub struct CheckedProgram {
     /// generic/closure specializations were appended).
     pub source_def_count: usize,
     pub refinements: Vec<RefinementInfo>,
+    /// Mutable globals transitively referenced by each `thread fn` (keyed by
+    /// function DefId). Used by IR/codegen to snapshot each worker's copy.
+    pub thread_globals: std::collections::HashMap<u32, Vec<u32>>,
 }
 
 impl CheckedProgram {
@@ -680,6 +691,9 @@ pub fn ty_to_string(ty: &Ty, defs: &[Def]) -> String {
         Ty::Handle(inner) => format!("{}@", ty_to_string(inner, defs)),
         Ty::Pool(inner) => format!("Pool[{}]", ty_to_string(inner, defs)),
         Ty::Queue(inner) => format!("Queue[{}]", ty_to_string(inner, defs)),
+        Ty::Sender(inner) => format!("Sender[{}]", ty_to_string(inner, defs)),
+        Ty::Receiver(inner) => format!("Receiver[{}]", ty_to_string(inner, defs)),
+        Ty::Thread => "Thread".to_string(),
         Ty::Fn { params, ret } => format!(
             "fn({}) -> {}",
             params.iter().map(|t| ty_to_string(t, defs)).collect::<Vec<_>>().join(", "),
@@ -749,6 +763,9 @@ pub fn subst_ty(ty: &Ty, owner: DefId, args: &[GenericArg]) -> Ty {
         Ty::Handle(inner) => Ty::Handle(Box::new(subst_ty(inner, owner, args))),
         Ty::Pool(inner) => Ty::Pool(Box::new(subst_ty(inner, owner, args))),
         Ty::Queue(inner) => Ty::Queue(Box::new(subst_ty(inner, owner, args))),
+        Ty::Sender(inner) => Ty::Sender(Box::new(subst_ty(inner, owner, args))),
+        Ty::Receiver(inner) => Ty::Receiver(Box::new(subst_ty(inner, owner, args))),
+        Ty::Thread => Ty::Thread,
         Ty::Fn { params, ret } => Ty::Fn {
             params: params.iter().map(|t| subst_ty(t, owner, args)).collect(),
             ret: Box::new(subst_ty(ret, owner, args)),

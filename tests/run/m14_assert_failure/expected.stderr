@@ -1,0 +1,6 @@
+levy: contract violation (mode=full)
+  blame: assert
+  check: assert
+  function: check_it
+  expr: x > 0
+  location: input.levy:2

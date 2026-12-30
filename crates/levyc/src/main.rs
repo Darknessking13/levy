@@ -350,6 +350,7 @@ fn compile_c(c_src: &str, out: &Path, release: bool) -> Result<(), i32> {
     cmd.arg(&c_path);
     cmd.arg(rt_dir.join("levy_rt.c"));
     cmd.arg(rt_dir.join("levy_contract.c"));
+    cmd.arg("-pthread");
     cmd.arg("-lm");
     cmd.arg("-o").arg(out);
     let result = cmd.output();

@@ -1,6 +1,6 @@
-error[E1009]: not yet implemented (milestone M14): `thread fn` workers
- --> input.levy:4:1
+error[E1009]: not yet implemented (milestone M15): `extern`/`export` functions
+ --> input.levy:1:1
   |
-4 | thread fn worker() {
+1 | extern fn foo() {}
   | ^
   |

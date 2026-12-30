@@ -1,0 +1,6 @@
+error[E1004]: thread argument type `Msg` is not Flat (Send): contains slice `[:]const u8`
+ --> input.levy:7:18
+  |
+7 | thread fn worker(m: Msg) {
+  |                  ^
+  |

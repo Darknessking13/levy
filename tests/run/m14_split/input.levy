@@ -1,0 +1,72 @@
+import std::io;
+import std::thread;
+
+fn send_one(tx: Sender[i32], v: i32) {
+    let ok = tx.send(v);
+    assert(ok);
+}
+
+fn recv_one(rx: Receiver[i32]) -> i32 {
+    return rx.recv();
+}
+
+thread fn producer(tx: Sender[i32]) {
+    let _ = tx.send(10);
+    let _ = tx.send(20);
+    tx.close();
+}
+
+thread fn helper_producer(tx: Sender[i32]) {
+    send_one(tx, 41);
+}
+
+fn is_some(x: i32?) -> bool {
+    return match x { Some(_) => true, null => false };
+}
+
+fn main() {
+    let (tx, rx) = Sender.[i32].new();
+    let t = spawn producer(tx);
+    let a = rx.recv();
+    let b = rx.recv();
+    let c = rx.recv_timeout(20);
+    let ok = t.wait();
+    assert(ok);
+
+    var x: i32 = 0;
+    {
+        let (tx2, rx2) = Sender.[i32].bounded(1);
+        send_one(tx2, 5);
+        x = recv_one(rx2);
+    }
+
+    let (tx3, rx3) = Sender.[i32].new();
+    {
+        let tx4 = tx3;
+        let _ = tx4.send(7);
+    }
+    let auto_v = rx3.recv();
+    let auto_closed = !is_some(rx3.recv_timeout(20));
+    let tx5 = rx3.try_get();
+
+    let (tx6, rx6) = Sender.[i32].new();
+    let ht = spawn helper_producer(tx6);
+    let hv = rx6.recv();
+    let hok = ht.wait();
+    assert(hok);
+    let worker_closed = !is_some(rx6.recv_timeout(20));
+
+    var moved_ok: i32 = 0;
+    {
+        let (tx7, rx7) = Sender.[i32].new();
+        let _ = tx7.send(9);
+        let got = rx7.try_get();
+        moved_ok = match got { Some(v) => v, null => -1 };
+    }
+    io::println(str(
+        "a=", a, " b=", b, " c=", is_some(c), " x=", x,
+        " auto=", auto_v, ",", auto_closed, " try=", is_some(tx5),
+        " hv=", hv, " wclose=", worker_closed,
+        " try2=", moved_ok
+    ));
+}

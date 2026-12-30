@@ -1,6 +1,6 @@
 /* levy_rt.c — portable C11 runtime for Levy generated programs.
- * Undefined behavior is avoided; unimplemented concurrency APIs are safe,
- * link-complete stubs that return failure rather than crashing. */
+ * Undefined behavior is avoided; queues use a mutex/condvar ring buffer and
+ * threads use a pthreads/Windows backend with per-worker levy_ctx instances. */
 #if !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
@@ -12,6 +12,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <setjmp.h>
+#include <errno.h>
+#include <ctype.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <time.h>
+#endif
+#if defined(_MSC_VER)
+#define LEVY_TLS __declspec(thread)
+#else
+#define LEVY_TLS _Thread_local
+#endif
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -75,6 +90,10 @@ bool levy_ctx_init(levy_ctx *ctx, size_t n_stacks, size_t reserve_bytes) {
     ctx->err_slot = NULL;
     ctx->bail_frames = NULL;
     ctx->globals = NULL;
+    ctx->thread_arg = NULL;
+    ctx->thread_arg_size = 0;
+    ctx->thread_globals_blob = NULL;
+    ctx->thread_globals_blob_size = 0;
     if (n_stacks == 0) {
         ctx->stacks = NULL;
         return true;
@@ -558,6 +577,14 @@ void levy_ctx_destroy(levy_ctx *ctx) {
         }
         free(ctx->stacks);
     }
+    free(ctx->globals);
+    free(ctx->thread_arg);
+    free(ctx->thread_globals_blob);
+    ctx->globals = NULL;
+    ctx->thread_arg = NULL;
+    ctx->thread_arg_size = 0;
+    ctx->thread_globals_blob = NULL;
+    ctx->thread_globals_blob_size = 0;
     ctx->stacks = NULL;
     ctx->n_stacks = 0;
 }
@@ -567,19 +594,76 @@ bool levy_stack_commit(levy_stack *s, size_t offset) {
     return offset <= s->reserved;
 }
 
+#define LEVY_ABORT_MSG_MAX 4096
+typedef struct {
+    int active;
+    jmp_buf env;
+    char msg[LEVY_ABORT_MSG_MAX];
+} levy_contained_tls;
+
+static LEVY_TLS levy_contained_tls *levy_tls_contained = NULL;
+static LEVY_TLS int64_t levy_tls_current_id = 0;
+
+bool levy_try_contained_abort(const char *msg) {
+    levy_contained_tls *tls = levy_tls_contained;
+    if (tls != NULL && tls->active) {
+        const char *src = msg ? msg : "aborted";
+        size_t n = strlen(src);
+        if (n >= sizeof(tls->msg)) n = sizeof(tls->msg) - 1u;
+        memcpy(tls->msg, src, n);
+        tls->msg[n] = '\0';
+        longjmp(tls->env, 1);
+    }
+    return false;
+}
+
 void levy_runtime_abort(levy_slice msg, const char *file, int line) {
     const char *f = file ? file : "<unknown>";
     const long long ln = (long long)line;
-    fputs("levy runtime error at ", stderr);
-    fputs(f, stderr);
-    fprintf(stderr, ":%lld: ", ln);
+    char buf[LEVY_ABORT_MSG_MAX];
+    int n = snprintf(buf, sizeof buf, "levy runtime error at %s:%lld: ", f, ln);
+    if (n < 0) n = 0;
+    size_t pos = (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1u;
     if (msg.data && msg.len > 0) {
-        size_t n = (size_t)msg.len;
-        if (n > 4096u) n = 4096u;
-        (void)fwrite(msg.data, 1, n, stderr);
+        size_t m = (size_t)msg.len;
+        size_t avail = sizeof(buf) - 1u - pos;
+        if (m > avail) m = avail;
+        memcpy(buf + pos, msg.data, m);
+        pos += m;
     } else {
-        fputs("abort", stderr);
+        const char *fallback = "abort";
+        size_t m = strlen(fallback);
+        size_t avail = sizeof(buf) - 1u - pos;
+        if (m > avail) m = avail;
+        memcpy(buf + pos, fallback, m);
+        pos += m;
     }
+    buf[pos] = '\0';
+    (void)levy_try_contained_abort(buf);
+    fputs(buf, stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+    exit(1);
+}
+
+void levy_abort_with_message(const char *msg) {
+    const char *src = msg ? msg : "aborted";
+    (void)levy_try_contained_abort(src);
+    fputs("levy runtime error: ", stderr);
+    fputs(src, stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+    exit(1);
+}
+
+void levy_runtime_abort_text(const char *msg, const char *file, int line) {
+    const char *f = file ? file : "<unknown>";
+    const long long ln = (long long)line;
+    char buf[LEVY_ABORT_MSG_MAX];
+    int n = snprintf(buf, sizeof buf, "levy runtime error at %s:%lld: %s", f, ln, msg ? msg : "aborted");
+    (void)n;
+    (void)levy_try_contained_abort(buf);
+    fputs(buf, stderr);
     fputc('\n', stderr);
     fflush(stderr);
     exit(1);
@@ -594,77 +678,740 @@ void levy_bounds_abort(const char *file, int line) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Thread / queue stubs (full semantics land in M14).                  */
+/* Threads and typed queues (M14)                                      */
 /* ------------------------------------------------------------------ */
 
-levy_thread_id levy_thread_spawn(void (*fnptr)(levy_ctx *), void *arg, size_t arg_size) {
-    (void)fnptr; (void)arg; (void)arg_size;
-    return -1;
+#if defined(_WIN32)
+typedef SRWLOCK levy_mutex_t;
+typedef CONDITION_VARIABLE levy_cond_t;
+static void levy_mu_init(levy_mutex_t *m) { InitializeSRWLock(m); }
+static void levy_mu_destroy(levy_mutex_t *m) { (void)m; }
+static void levy_mu_lock(levy_mutex_t *m) { AcquireSRWLockExclusive(m); }
+static void levy_mu_unlock(levy_mutex_t *m) { ReleaseSRWLockExclusive(m); }
+static void levy_cv_init(levy_cond_t *c) { InitializeConditionVariable(c); }
+static void levy_cv_destroy(levy_cond_t *c) { (void)c; }
+static void levy_cv_wait(levy_cond_t *c, levy_mutex_t *m) { (void)SleepConditionVariableSRW(c, m, INFINITE, 0); }
+static bool levy_cv_timedwait(levy_cond_t *c, levy_mutex_t *m, int64_t ms) {
+    DWORD w = ms > 0x7fffffffLL ? 0x7fffffffUL : (DWORD)(ms < 0 ? 0 : ms);
+    return SleepConditionVariableSRW(c, m, w, 0) != 0;
+}
+static void levy_cv_signal(levy_cond_t *c) { WakeConditionVariable(c); }
+static void levy_cv_broadcast(levy_cond_t *c) { WakeAllConditionVariable(c); }
+typedef CRITICAL_SECTION levy_qreg_mu_t;
+static void levy_qreg_init(levy_qreg_mu_t *m) { InitializeCriticalSection(m); }
+static void levy_qreg_destroy(levy_qreg_mu_t *m) { DeleteCriticalSection(m); }
+static void levy_qreg_lock(levy_qreg_mu_t *m) { EnterCriticalSection(m); }
+static void levy_qreg_unlock(levy_qreg_mu_t *m) { LeaveCriticalSection(m); }
+#else
+typedef pthread_mutex_t levy_mutex_t;
+typedef pthread_cond_t levy_cond_t;
+static void levy_mu_init(levy_mutex_t *m) { (void)pthread_mutex_init(m, NULL); }
+static void levy_mu_destroy(levy_mutex_t *m) { (void)pthread_mutex_destroy(m); }
+static void levy_mu_lock(levy_mutex_t *m) { (void)pthread_mutex_lock(m); }
+static void levy_mu_unlock(levy_mutex_t *m) { (void)pthread_mutex_unlock(m); }
+static void levy_cv_init(levy_cond_t *c) { (void)pthread_cond_init(c, NULL); }
+static void levy_cv_destroy(levy_cond_t *c) { (void)pthread_cond_destroy(c); }
+static void levy_cv_wait(levy_cond_t *c, levy_mutex_t *m) { (void)pthread_cond_wait(c, m); }
+static bool levy_cv_timedwait(levy_cond_t *c, levy_mutex_t *m, int64_t ms) {
+    if (ms <= 0) return true;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return false;
+    int64_t add_ns = ms * 1000000LL;
+    ts.tv_sec += (time_t)(add_ns / 1000000000LL);
+    ts.tv_nsec += (long)(add_ns % 1000000000LL);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    int rc = pthread_cond_timedwait(c, m, &ts);
+    return rc == 0 || rc == ETIMEDOUT;
+}
+static void levy_cv_signal(levy_cond_t *c) { (void)pthread_cond_signal(c); }
+static void levy_cv_broadcast(levy_cond_t *c) { (void)pthread_cond_broadcast(c); }
+typedef pthread_mutex_t levy_qreg_mu_t;
+static void levy_qreg_init(levy_qreg_mu_t *m) { (void)pthread_mutex_init(m, NULL); }
+static void levy_qreg_destroy(levy_qreg_mu_t *m) { (void)pthread_mutex_destroy(m); }
+static void levy_qreg_lock(levy_qreg_mu_t *m) { (void)pthread_mutex_lock(m); }
+static void levy_qreg_unlock(levy_qreg_mu_t *m) { (void)pthread_mutex_unlock(m); }
+#endif
+
+/* --- Queue control block ------------------------------------------ */
+
+typedef struct levy_qentry {
+    unsigned char *data;
+    size_t len;
+} levy_qentry;
+
+typedef struct levy_q_impl {
+    levy_mutex_t mu;
+    levy_cond_t not_empty;
+    levy_cond_t not_full;
+    levy_qentry *entries;
+    size_t head;
+    size_t count;
+    size_t cap;
+    size_t limit; /* 0 = unbounded */
+    bool closed;
+} levy_q_impl;
+
+typedef struct levy_q_reg {
+    levy_queue *q;
+    struct levy_q_reg *next;
+} levy_q_reg;
+
+static levy_qreg_mu_t levy_qreg_mu;
+static bool levy_qreg_mu_ready = false;
+static levy_q_reg *levy_qreg_head = NULL;
+static bool levy_cleanup_registered = false;
+static levy_qreg_mu_t levy_threads_mu;
+static bool levy_threads_mu_ready = false;
+static bool levy_atexit_once_flag = false;
+
+static void levy_global_cleanup(void);
+
+static void levy_ensure_atexit(void) {
+    if (!levy_atexit_once_flag) {
+        levy_atexit_once_flag = true;
+        (void)atexit(levy_global_cleanup);
+    }
 }
 
-levy_thread_id levy_thread_spawn_contained(void (*fnptr)(levy_ctx *), void *arg, size_t arg_size) {
-    (void)fnptr; (void)arg; (void)arg_size;
-    return -1;
+static void levy_ensure_qreg(void) {
+    if (!levy_qreg_mu_ready) {
+        levy_qreg_init(&levy_qreg_mu);
+        levy_qreg_mu_ready = true;
+    }
+    levy_ensure_atexit();
 }
 
-bool levy_thread_wait(levy_thread_id id) {
-    (void)id;
-    return false;
+static void levy_ensure_threads_mu(void) {
+    if (!levy_threads_mu_ready) {
+        levy_qreg_init(&levy_threads_mu);
+        levy_threads_mu_ready = true;
+    }
+    levy_ensure_atexit();
 }
 
-bool levy_thread_wait_msg(levy_thread_id id, void *msg_out) {
-    (void)id; (void)msg_out;
-    return false;
+static int64_t levy_now_ms(void) {
+#if defined(_WIN32)
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+static void levy_q_free_now(levy_queue *q) {
+    if (!q) return;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (im) {
+        levy_mu_lock(&im->mu);
+        for (size_t i = 0; i < im->count; i++) {
+            size_t slot = (im->head + i) % (im->cap == 0 ? 1u : im->cap);
+            free(im->entries[slot].data);
+        }
+        free(im->entries);
+        levy_mu_unlock(&im->mu);
+        levy_mu_destroy(&im->mu);
+        levy_cv_destroy(&im->not_empty);
+        levy_cv_destroy(&im->not_full);
+        free(im);
+    }
+    free(q);
+}
+
+static levy_queue *levy_q_alloc(size_t elem_size, int64_t cap, bool split) {
+    if (cap == 0 || cap < -1) levy_abort_with_message("queue capacity must be positive");
+    levy_ensure_qreg();
+    levy_queue *q = (levy_queue *)calloc(1, sizeof(levy_queue));
+    levy_q_impl *im = (levy_q_impl *)calloc(1, sizeof(levy_q_impl));
+    levy_q_reg *reg = (levy_q_reg *)calloc(1, sizeof(levy_q_reg));
+    if (!q || !im || !reg) {
+        free(q); free(im); free(reg);
+        levy_abort_with_message("out of memory creating queue");
+    }
+    levy_mu_init(&im->mu);
+    levy_cv_init(&im->not_empty);
+    levy_cv_init(&im->not_full);
+    im->limit = cap > 0 ? (size_t)cap : 0u;
+    atomic_init(&q->rc, split ? 2u : 1u);
+    atomic_init(&q->sender_refs, 1u);
+    atomic_init(&q->receiver_refs, 1u);
+    q->elem_size = elem_size == 0 ? 1u : elem_size;
+    q->limit = im->limit;
+    q->impl = im;
+    reg->q = q;
+    levy_qreg_lock(&levy_qreg_mu);
+    reg->next = levy_qreg_head;
+    levy_qreg_head = reg;
+    levy_qreg_unlock(&levy_qreg_mu);
+    return q;
+}
+
+levy_queue *levy_q_new(size_t elem_size, int64_t cap, const char *file, int line) {
+    (void)file; (void)line;
+    return levy_q_alloc(elem_size, cap, false);
+}
+
+levy_queue *levy_q_new_split(size_t elem_size, int64_t cap, const char *file, int line) {
+    (void)file; (void)line;
+    return levy_q_alloc(elem_size, cap, true);
+}
+
+void levy_q_retain_kind(levy_queue *q, int kind) {
+    if (!q) return;
+    atomic_fetch_add_explicit(&q->rc, 1u, memory_order_relaxed);
+    if (kind == 0) {
+        atomic_fetch_add_explicit(&q->sender_refs, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&q->receiver_refs, 1u, memory_order_relaxed);
+    } else if (kind == 1) {
+        atomic_fetch_add_explicit(&q->sender_refs, 1u, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&q->receiver_refs, 1u, memory_order_relaxed);
+    }
+}
+
+void levy_q_close(levy_queue *q) {
+    if (!q) return;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return;
+    levy_mu_lock(&im->mu);
+    im->closed = true;
+    levy_cv_broadcast(&im->not_empty);
+    levy_cv_broadcast(&im->not_full);
+    levy_mu_unlock(&im->mu);
+}
+
+void levy_q_release_kind(levy_queue *q, int kind) {
+    if (!q) return;
+    bool sender_gone = false;
+    if (kind == 0) {
+        size_t s = atomic_load_explicit(&q->sender_refs, memory_order_relaxed);
+        if (s > 0 && atomic_fetch_sub_explicit(&q->sender_refs, 1u, memory_order_acq_rel) == 1u) sender_gone = true;
+        size_t r = atomic_load_explicit(&q->receiver_refs, memory_order_relaxed);
+        if (r > 0) atomic_fetch_sub_explicit(&q->receiver_refs, 1u, memory_order_acq_rel);
+    } else if (kind == 1) {
+        size_t s = atomic_load_explicit(&q->sender_refs, memory_order_relaxed);
+        if (s > 0 && atomic_fetch_sub_explicit(&q->sender_refs, 1u, memory_order_acq_rel) == 1u) sender_gone = true;
+    } else {
+        size_t r = atomic_load_explicit(&q->receiver_refs, memory_order_relaxed);
+        if (r > 0) atomic_fetch_sub_explicit(&q->receiver_refs, 1u, memory_order_acq_rel);
+    }
+    if (sender_gone) levy_q_close(q);
+    size_t prev = atomic_fetch_sub_explicit(&q->rc, 1u, memory_order_acq_rel);
+    if (prev == 1u) {
+        levy_qreg_lock(&levy_qreg_mu);
+        levy_q_reg **pp = &levy_qreg_head;
+        while (*pp) {
+            if ((*pp)->q == q) {
+                levy_q_reg *dead = *pp;
+                *pp = dead->next;
+                free(dead);
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        levy_qreg_unlock(&levy_qreg_mu);
+        levy_q_free_now(q);
+    }
+}
+
+static bool levy_q_enqueue_locked(levy_q_impl *im, const void *data, size_t len) {
+    if (im->closed || (im->limit != 0 && im->count >= im->limit)) return false;
+    if (im->count == im->cap) {
+        size_t newcap = im->cap == 0 ? 16u : im->cap * 2u;
+        if (newcap < im->count + 1u) newcap = im->count + 1u;
+        if (im->limit != 0 && newcap > im->limit && im->limit > im->count) newcap = im->limit;
+        levy_qentry *ne = (levy_qentry *)calloc(newcap, sizeof(levy_qentry));
+        if (!ne) levy_abort_with_message("out of memory growing queue");
+        for (size_t i = 0; i < im->count; i++) {
+            ne[i] = im->entries[(im->head + i) % im->cap];
+        }
+        free(im->entries);
+        im->entries = ne;
+        im->head = 0;
+        im->cap = newcap;
+    }
+    unsigned char *copy = (unsigned char *)malloc(len == 0 ? 1u : len);
+    if (!copy) levy_abort_with_message("out of memory queueing item");
+    if (len > 0 && data != NULL) memcpy(copy, data, len);
+    size_t slot = (im->head + im->count) % im->cap;
+    im->entries[slot].data = copy;
+    im->entries[slot].len = len;
+    im->count++;
+    levy_cv_signal(&im->not_empty);
+    return true;
+}
+
+static bool levy_q_dequeue_locked(levy_q_impl *im, void *item, size_t es,
+                                  void **out_ptr, size_t *out_len) {
+    if (im->count == 0) return false;
+    levy_qentry e = im->entries[im->head];
+    im->entries[im->head].data = NULL;
+    im->entries[im->head].len = 0;
+    im->head = (im->head + 1u) % im->cap;
+    im->count--;
+    levy_cv_signal(&im->not_full);
+    if (out_ptr != NULL) {
+        *out_ptr = (void *)e.data;
+        if (out_len != NULL) *out_len = e.len;
+    } else {
+        if (item != NULL && es > 0) {
+            size_t n = e.len < es ? e.len : es;
+            memcpy(item, e.data, n);
+        }
+        free(e.data);
+    }
+    return true;
 }
 
 bool levy_qput(levy_queue *q, const void *item) {
-    if (!q || !item || q->elem_size == 0) return false;
-    if (q->cap != 0 && q->count >= q->cap) return false;
-    if (q->data == NULL || (q->cap != 0 && q->count >= q->cap)) {
-        size_t new_cap = q->cap == 0 ? (q->count == 0 ? 16u : q->count * 2u) : q->cap;
-        if (new_cap < 16u) new_cap = 16u;
-        unsigned char *nd = (unsigned char *)realloc(q->data, new_cap * q->elem_size);
-        if (!nd) return false;
-        q->data = nd;
-        q->cap = new_cap;
-    }
-    size_t idx = q->count == 0 ? 0u : (q->tail + 1u) % q->cap;
-    if (q->count == 0) idx = 0;
-    memcpy(q->data + idx * q->elem_size, item, q->elem_size);
-    q->tail = idx;
-    if (q->count == 0) q->head = idx;
-    q->count++;
-    return true;
+    if (!q || !item) return false;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return false;
+    levy_mu_lock(&im->mu);
+    bool ok = levy_q_enqueue_locked(im, item, q->elem_size);
+    levy_mu_unlock(&im->mu);
+    return ok;
+}
+
+bool levy_qput_bytes(levy_queue *q, const void *data, size_t len) {
+    if (!q) return false;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return false;
+    levy_mu_lock(&im->mu);
+    bool ok = levy_q_enqueue_locked(im, data, len);
+    levy_mu_unlock(&im->mu);
+    return ok;
 }
 
 bool levy_qpoll(levy_queue *q, void *item) {
-    if (!q || !item || !q->data || q->count == 0 || q->elem_size == 0) return false;
-    memcpy(item, q->data + q->head * q->elem_size, q->elem_size);
-    if (q->count > 0) {
-        q->count--;
-        if (q->count > 0) q->head = (q->head + 1u) % q->cap;
-    }
-    return true;
+    if (!q || !item) return false;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return false;
+    levy_mu_lock(&im->mu);
+    bool ok = levy_q_dequeue_locked(im, item, q->elem_size, NULL, NULL);
+    levy_mu_unlock(&im->mu);
+    return ok;
+}
+
+bool levy_qpoll_bytes(levy_queue *q, void **out_ptr, size_t *out_len) {
+    if (!q || !out_ptr) return false;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return false;
+    levy_mu_lock(&im->mu);
+    bool ok = levy_q_dequeue_locked(im, NULL, 0, out_ptr, out_len);
+    levy_mu_unlock(&im->mu);
+    return ok;
 }
 
 void levy_qget(levy_queue *q, void *item) {
     if (!q || !item) return;
-    while (!levy_qpoll(q, item)) {
-        /* No blocking wait in M5 stub; clear destination and return. */
-        memset(item, 0, q->elem_size);
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return;
+    levy_mu_lock(&im->mu);
+    while (im->count == 0 && !im->closed) {
+        levy_cv_wait(&im->not_empty, &im->mu);
+    }
+    if (im->count == 0) {
+        levy_mu_unlock(&im->mu);
+        levy_abort_with_message("queue closed while waiting for an item");
         return;
     }
+    (void)levy_q_dequeue_locked(im, item, q->elem_size, NULL, NULL);
+    levy_mu_unlock(&im->mu);
+}
+
+void levy_qget_bytes(levy_queue *q, void **out_ptr, size_t *out_len) {
+    if (!q || !out_ptr) return;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return;
+    levy_mu_lock(&im->mu);
+    while (im->count == 0 && !im->closed) {
+        levy_cv_wait(&im->not_empty, &im->mu);
+    }
+    if (im->count == 0) {
+        levy_mu_unlock(&im->mu);
+        levy_abort_with_message("queue closed while waiting for an item");
+        return;
+    }
+    (void)levy_q_dequeue_locked(im, NULL, 0, out_ptr, out_len);
+    levy_mu_unlock(&im->mu);
+}
+
+static bool levy_q_wait_timeout_locked(levy_q_impl *im, int64_t ms) {
+    if (im->count > 0 || im->closed) return true;
+    if (ms <= 0) return false;
+    int64_t deadline = levy_now_ms() + ms;
+    while (im->count == 0 && !im->closed) {
+        int64_t now = levy_now_ms();
+        if (now >= deadline) break;
+        int64_t remain = deadline - now;
+        (void)levy_cv_timedwait(&im->not_empty, &im->mu, remain);
+    }
+    return im->count > 0;
 }
 
 bool levy_qget_timeout(levy_queue *q, void *item, int64_t ms) {
-    (void)ms;
-    return levy_qpoll(q, item);
+    if (!q || !item) return false;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return false;
+    levy_mu_lock(&im->mu);
+    (void)levy_q_wait_timeout_locked(im, ms);
+    bool ok = levy_q_dequeue_locked(im, item, q->elem_size, NULL, NULL);
+    levy_mu_unlock(&im->mu);
+    return ok;
+}
+
+bool levy_qget_timeout_bytes(levy_queue *q, void **out_ptr, size_t *out_len, int64_t ms) {
+    if (!q || !out_ptr) return false;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return false;
+    levy_mu_lock(&im->mu);
+    (void)levy_q_wait_timeout_locked(im, ms);
+    bool ok = levy_q_dequeue_locked(im, NULL, 0, out_ptr, out_len);
+    levy_mu_unlock(&im->mu);
+    return ok;
 }
 
 void levy_qlimit(levy_queue *q, size_t n) {
     if (!q) return;
-    if (n != 0 && n < q->count) n = q->count;
-    q->cap = n;
+    if (n == 0) levy_abort_with_message("queue limit must be positive");
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return;
+    levy_mu_lock(&im->mu);
+    im->limit = n;
+    q->limit = n;
+    levy_cv_broadcast(&im->not_full);
+    levy_mu_unlock(&im->mu);
+}
+
+int64_t levy_qlen(levy_queue *q) {
+    if (!q) return 0;
+    levy_q_impl *im = (levy_q_impl *)q->impl;
+    if (!im) return 0;
+    levy_mu_lock(&im->mu);
+    int64_t n = (int64_t)im->count;
+    levy_mu_unlock(&im->mu);
+    return n;
+}
+
+/* --- Thread runtime ----------------------------------------------- */
+
+typedef struct levy_thread_record {
+    levy_thread_id id;
+    bool contained;
+    bool aborted;
+    bool done;
+    bool joined;
+    bool msg_taken;
+    char *abort_msg;
+    struct levy_thread_record *next;
+#if defined(_WIN32)
+    HANDLE thread;
+#else
+    pthread_t thread;
+#endif
+} levy_thread_record;
+
+typedef struct levy_thread_start {
+    levy_thread_record *rec;
+    void (*fnptr)(levy_ctx *);
+    size_t n_stacks;
+    void *arg;
+    size_t arg_size;
+    void *globals;
+    size_t globals_size;
+    void *globals_blob;
+    size_t globals_blob_size;
+    levy_qhandle *handles;
+    size_t n_handles;
+    bool contained;
+} levy_thread_start;
+
+static levy_thread_record *levy_threads_head = NULL;
+static levy_thread_id levy_next_thread_id = 1;
+
+static void levy_thread_run_worker(levy_thread_start *st) {
+    levy_thread_record *rec = st->rec;
+    levy_tls_current_id = rec->id;
+    levy_ctx ctx;
+    bool inited = levy_ctx_init(&ctx, st->n_stacks == 0 ? 1u : st->n_stacks, 0);
+    if (!inited) {
+        rec->aborted = true;
+        {
+            static const char init_msg[] = "failed to initialize worker context";
+            rec->abort_msg = (char *)malloc(sizeof(init_msg));
+            if (rec->abort_msg) memcpy(rec->abort_msg, init_msg, sizeof(init_msg));
+        }
+    } else {
+        ctx.globals = st->globals;
+        st->globals = NULL;
+        ctx.thread_arg = st->arg;
+        ctx.thread_arg_size = st->arg_size;
+        st->arg = NULL;
+        ctx.thread_globals_blob = st->globals_blob;
+        ctx.thread_globals_blob_size = st->globals_blob_size;
+        st->globals_blob = NULL;
+        st->globals_blob_size = 0u;
+        if (st->contained) {
+            levy_contained_tls tls;
+            memset(&tls, 0, sizeof tls);
+            tls.active = 1;
+            levy_tls_contained = &tls;
+            if (setjmp(tls.env) == 0) {
+                st->fnptr(&ctx);
+            } else {
+                rec->aborted = true;
+                size_t ml = strlen(tls.msg);
+                rec->abort_msg = (char *)malloc(ml + 1u);
+                if (rec->abort_msg) memcpy(rec->abort_msg, tls.msg, ml + 1u);
+            }
+            levy_tls_contained = NULL;
+        } else {
+            st->fnptr(&ctx);
+        }
+        levy_ctx_destroy(&ctx);
+    }
+    for (size_t i = 0; i < st->n_handles; i++) {
+        levy_q_release_kind(st->handles[i].q, st->handles[i].kind);
+    }
+    free(st->handles);
+    free(st->arg);
+    free(st->globals);
+    free(st->globals_blob);
+    free(st);
+    rec->done = true;
+    levy_tls_current_id = 0;
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI levy_thread_win_entry(LPVOID p) {
+    levy_thread_run_worker((levy_thread_start *)p);
+    return 0u;
+}
+#else
+static void *levy_thread_posix_entry(void *p) {
+    levy_thread_run_worker((levy_thread_start *)p);
+    return NULL;
+}
+#endif
+
+levy_thread_id levy_thread_spawn_full_ex(void (*fnptr)(levy_ctx *), size_t n_stacks,
+                                         const void *arg, size_t arg_size,
+                                         const void *globals, size_t globals_size,
+                                         const void *globals_blob, size_t globals_blob_size,
+                                         const levy_qhandle *handles, size_t n_handles,
+                                         bool contained) {
+    if (!fnptr) return -1;
+    levy_ensure_threads_mu();
+    levy_thread_record *rec = (levy_thread_record *)calloc(1, sizeof(levy_thread_record));
+    levy_thread_start *st = (levy_thread_start *)calloc(1, sizeof(levy_thread_start));
+    if (!rec || !st) {
+        free(rec); free(st);
+        return -1;
+    }
+    if (arg_size > 0 && arg != NULL) {
+        st->arg = malloc(arg_size);
+        if (!st->arg) { free(rec); free(st); return -1; }
+        memcpy(st->arg, arg, arg_size);
+    }
+    st->arg_size = arg_size;
+    if (globals_size > 0 && globals != NULL) {
+        st->globals = malloc(globals_size);
+        if (!st->globals) { free(st->arg); free(rec); free(st); return -1; }
+        memcpy(st->globals, globals, globals_size);
+    }
+    if (globals_blob_size > 0 && globals_blob != NULL) {
+        st->globals_blob = malloc(globals_blob_size);
+        if (!st->globals_blob) { free(st->globals); free(st->arg); free(rec); free(st); return -1; }
+        memcpy(st->globals_blob, globals_blob, globals_blob_size);
+        st->globals_blob_size = globals_blob_size;
+    }
+    if (n_handles > 0 && handles != NULL) {
+        st->handles = (levy_qhandle *)calloc(n_handles, sizeof(levy_qhandle));
+        if (!st->handles) { free(st->globals_blob); free(st->globals); free(st->arg); free(rec); free(st); return -1; }
+        for (size_t i = 0; i < n_handles; i++) {
+            st->handles[i] = handles[i];
+            /* Unified Queue handles remain owned by the parent and are
+             * retained for the worker. Split Sender/Receiver endpoints are
+             * moved into spawn, so the worker takes over the caller's
+             * reference without an extra retain. */
+            if (handles[i].kind == 0) {
+                levy_q_retain_kind(handles[i].q, 0);
+            }
+        }
+        st->n_handles = n_handles;
+    }
+    st->rec = rec;
+    st->fnptr = fnptr;
+    st->n_stacks = n_stacks;
+    st->contained = contained;
+    levy_qreg_lock(&levy_threads_mu);
+    rec->id = levy_next_thread_id++;
+    rec->contained = contained;
+    rec->next = levy_threads_head;
+    levy_threads_head = rec;
+    levy_qreg_unlock(&levy_threads_mu);
+    bool ok = true;
+#if defined(_WIN32)
+    rec->thread = CreateThread(NULL, 0, levy_thread_win_entry, st, 0, NULL);
+    if (rec->thread == NULL) ok = false;
+#else
+    if (pthread_create(&rec->thread, NULL, levy_thread_posix_entry, st) != 0) ok = false;
+#endif
+    if (!ok) {
+        levy_qreg_lock(&levy_threads_mu);
+        levy_thread_record **pp = &levy_threads_head;
+        while (*pp) {
+            if (*pp == rec) { *pp = rec->next; break; }
+            pp = &(*pp)->next;
+        }
+        levy_qreg_unlock(&levy_threads_mu);
+        for (size_t i = 0; i < st->n_handles; i++) {
+            levy_q_release_kind(st->handles[i].q, st->handles[i].kind);
+        }
+        free(st->handles);
+        free(st->arg);
+        free(st->globals);
+        free(st->globals_blob);
+        free(st);
+        free(rec);
+        return -1;
+    }
+    return rec->id;
+}
+
+levy_thread_id levy_thread_spawn_full(void (*fnptr)(levy_ctx *), size_t n_stacks,
+                                      const void *arg, size_t arg_size,
+                                      const void *globals, size_t globals_size,
+                                      const levy_qhandle *handles, size_t n_handles,
+                                      bool contained) {
+    return levy_thread_spawn_full_ex(fnptr, n_stacks, arg, arg_size, globals, globals_size,
+                                     NULL, 0u, handles, n_handles, contained);
+}
+
+levy_thread_id levy_thread_spawn(void (*fnptr)(levy_ctx *), void *arg, size_t arg_size) {
+    return levy_thread_spawn_full(fnptr, 1u, arg, arg_size, NULL, 0u, NULL, 0u, false);
+}
+
+levy_thread_id levy_thread_spawn_contained(void (*fnptr)(levy_ctx *), void *arg, size_t arg_size) {
+    return levy_thread_spawn_full(fnptr, 1u, arg, arg_size, NULL, 0u, NULL, 0u, true);
+}
+
+static levy_thread_record *levy_find_thread(levy_thread_id id) {
+    levy_thread_record *found = NULL;
+    levy_ensure_threads_mu();
+    levy_qreg_lock(&levy_threads_mu);
+    for (levy_thread_record *r = levy_threads_head; r != NULL; r = r->next) {
+        if (r->id == id) { found = r; break; }
+    }
+    levy_qreg_unlock(&levy_threads_mu);
+    return found;
+}
+
+static bool levy_thread_wait_common(levy_thread_id id, levy_ctx *ctx, void *msg_out) {
+    if (levy_tls_current_id != 0 && levy_tls_current_id == id) {
+        levy_abort_with_message("cannot wait on the current thread");
+    }
+    levy_thread_record *rec = levy_find_thread(id);
+    if (!rec) levy_abort_with_message("cannot wait on invalid thread id");
+    bool do_join = false;
+    levy_qreg_lock(&levy_threads_mu);
+    if (!rec->joined) {
+        rec->joined = true;
+        do_join = true;
+    }
+    levy_qreg_unlock(&levy_threads_mu);
+    if (do_join) {
+#if defined(_WIN32)
+        (void)WaitForSingleObject(rec->thread, INFINITE);
+        (void)CloseHandle(rec->thread);
+        rec->thread = NULL;
+#else
+        (void)pthread_join(rec->thread, NULL);
+#endif
+    }
+    bool ok = !rec->aborted;
+    if (!ok && msg_out != NULL && ctx != NULL) {
+        levy_qreg_lock(&levy_threads_mu);
+        bool take = !rec->msg_taken;
+        if (take) rec->msg_taken = true;
+        levy_qreg_unlock(&levy_threads_mu);
+        if (take && rec->abort_msg != NULL) {
+            size_t n = strlen(rec->abort_msg);
+            levy_dyn_append(ctx, (unsigned char *)msg_out, rec->abort_msg, (int64_t)n,
+                            1u, 2, "<thread>", 0);
+        }
+    }
+    return ok;
+}
+
+bool levy_thread_wait(levy_thread_id id) {
+    return levy_thread_wait_common(id, NULL, NULL);
+}
+
+bool levy_thread_wait_msg(levy_thread_id id, void *msg_out) {
+    return levy_thread_wait_common(id, NULL, msg_out);
+}
+
+bool levy_thread_wait_msg_ex(levy_thread_id id, levy_ctx *ctx, void *msg_out) {
+    return levy_thread_wait_common(id, ctx, msg_out);
+}
+
+void levy_thread_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+#if defined(_WIN32)
+    DWORD w = ms > 0x7fffffffLL ? 0x7fffffffUL : (DWORD)ms;
+    Sleep(w);
+#else
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000LL);
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) {}
+#endif
+}
+
+int64_t levy_thread_hardware_threads(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int64_t)(si.dwNumberOfProcessors == 0 ? 1 : si.dwNumberOfProcessors);
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return (int64_t)(n > 0 ? n : 1);
+#endif
+}
+
+static void levy_global_cleanup(void) {
+    (void)levy_qreg_destroy;
+    if (levy_threads_mu_ready) {
+        levy_qreg_lock(&levy_threads_mu);
+        levy_thread_record *r = levy_threads_head;
+        while (r) {
+            levy_thread_record *next = r->next;
+            if (r->joined) {
+                free(r->abort_msg);
+                free(r);
+            }
+            r = next;
+        }
+        levy_threads_head = NULL;
+        levy_qreg_unlock(&levy_threads_mu);
+    }
+    if (levy_qreg_mu_ready) {
+        levy_qreg_lock(&levy_qreg_mu);
+        while (levy_qreg_head) {
+            levy_q_reg *reg = levy_qreg_head;
+            levy_qreg_head = reg->next;
+            levy_queue *q = reg->q;
+            free(reg);
+            levy_q_free_now(q);
+        }
+        levy_qreg_unlock(&levy_qreg_mu);
+    }
+    (void)levy_cleanup_registered;
 }
 
 void levy_run_global_ctors(levy_ctx *ctx) {
