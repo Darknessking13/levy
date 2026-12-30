@@ -1,0 +1,10 @@
+[package]
+name = "levy-codegen-c"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+levy-diag = { path = "../levy-diag" }
+levy-ast = { path = "../levy-ast" }
+levy-sema = { path = "../levy-sema" }
+levy-ir = { path = "../levy-ir" }

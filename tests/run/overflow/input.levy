@@ -1,0 +1,5 @@
+import std::io;
+fn main() {
+    let x: i64 = 9223372036854775807;
+    io::println(str(x + 1));
+}

@@ -1,0 +1,4 @@
+IrProgram
+  fn levy_fn_m0_main [main]() -> Unit ; entry
+    expr io::println[str[str#0]]
+

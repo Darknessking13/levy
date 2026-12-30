@@ -1,0 +1,14 @@
+[package]
+name = "levyc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+levy-diag = { path = "../levy-diag" }
+levy-lexer = { path = "../levy-lexer" }
+levy-ast = { path = "../levy-ast" }
+levy-parser = { path = "../levy-parser" }
+levy-sema = { path = "../levy-sema" }
+levy-ir = { path = "../levy-ir" }
+levy-analysis = { path = "../levy-analysis" }
+levy-codegen-c = { path = "../levy-codegen-c" }

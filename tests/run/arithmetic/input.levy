@@ -1,0 +1,9 @@
+import std::io;
+fn main() {
+    let a: i32 = 7;
+    let b: i32 = -2;
+    let q: i32 = a / b;
+    let r: i32 = a % b;
+    let max: i64 = 2147483647;
+    io::println(str(q, " ", r, " ", max + 1, " ", (true && !false)));
+}

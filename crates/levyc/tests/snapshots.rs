@@ -1,0 +1,200 @@
+//! Fixture-driven snapshot and end-to-end tests for the compiler pipeline.
+//! Each fixture is a directory containing `input.levy` plus expected stage
+//! outputs (`expected.tokens`, `expected.ast`, `expected.ir`,
+//! `expected.diagnostics`, `expected.stdout`, `expected.stderr`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn levyc() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_levyc"));
+    c.current_dir(root());
+    c
+}
+
+fn fixture(rel: &str) -> PathBuf {
+    root().join(rel)
+}
+
+fn run_emit(rel: &str, flag: &str) -> (String, String, bool) {
+    let input = format!("{}/input.levy", rel);
+    let out = levyc().arg("check").arg(&input).arg(flag).output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.success(),
+    )
+}
+
+#[test]
+fn lexer_token_snapshot() {
+    let rel = "tests/lexer/basic";
+    let (stdout, err, ok) = run_emit(rel, "--emit-tokens");
+    assert!(ok, "stderr: {}", err);
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.tokens")).unwrap();
+    assert_eq!(stdout, expected);
+}
+
+#[test]
+fn parser_ast_snapshot() {
+    let rel = "tests/parser/hello";
+    let (stdout, err, ok) = run_emit(rel, "--emit-ast");
+    assert!(ok, "stderr: {}", err);
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.ast")).unwrap();
+    assert_eq!(stdout, expected);
+}
+
+#[test]
+fn codegen_ir_snapshot() {
+    let rel = "tests/codegen/hello";
+    let (stdout, err, ok) = run_emit(rel, "--emit-ir");
+    assert!(ok, "stderr: {}", err);
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.ir")).unwrap();
+    assert_eq!(stdout, expected);
+    let out = levyc().arg("build").arg(format!("{}/input.levy", rel))
+        .arg("-o").arg("/tmp/opencode/levy-test-hello")
+        .output().unwrap();
+    assert!(out.status.success(), "build failed: {}", String::from_utf8_lossy(&out.stderr));
+    let bin = Command::new("/tmp/opencode/levy-test-hello").output().unwrap();
+    assert!(bin.status.success());
+    assert_eq!(String::from_utf8_lossy(&bin.stdout), "hello, Levy!\n");
+}
+
+fn check_diagnostic_snapshot(rel: &str) {
+    let input = format!("{}/input.levy", rel);
+    let out = levyc().arg("check").arg(&input).output().unwrap();
+    assert!(!out.status.success(), "expected failure for {}", rel);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let expected =
+        std::fs::read_to_string(fixture(rel).join("expected.diagnostics")).unwrap();
+    assert_eq!(stderr, expected);
+}
+
+#[test]
+fn sema_mixed_width_diagnostic() {
+    check_diagnostic_snapshot("tests/sema/mixed_width");
+}
+
+#[test]
+fn sema_immutable_borrow_diagnostic() {
+    check_diagnostic_snapshot("tests/sema/immutable_borrow");
+}
+
+#[test]
+fn sema_nonexhaustive_diagnostic() {
+    check_diagnostic_snapshot("tests/sema/nonexhaustive");
+}
+
+#[test]
+fn not_implemented_diagnostic() {
+    check_diagnostic_snapshot("tests/diagnostics/not_implemented");
+}
+
+fn run_fixture(rel: &str) -> std::process::Output {
+    levyc()
+        .arg("run")
+        .arg(format!("{}/input.levy", rel))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn run_control_flow_fixture() {
+    let rel = "tests/run/control_flow";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_arithmetic_fixture() {
+    let rel = "tests/run/arithmetic";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_debug_overflow_aborts() {
+    let rel = "tests/run/overflow";
+    let out = run_fixture(rel);
+    assert!(!out.status.success(), "overflow should abort in debug builds");
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stderr")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
+}
+
+#[test]
+fn release_overflow_wraps() {
+    let out_file = "/tmp/opencode/levy-test-wrap";
+    let input = "tests/run/overflow/input.levy";
+    let b = levyc().arg("build").arg(input).arg("-o").arg(out_file)
+        .arg("--release").output().unwrap();
+    assert!(b.status.success(), "release build failed: {}", String::from_utf8_lossy(&b.stderr));
+    let out = Command::new(out_file).output().unwrap();
+    assert!(out.status.success(), "release run failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "-9223372036854775808\n");
+    let _ = std::fs::remove_file(out_file);
+}
+
+#[test]
+fn generated_c_is_strict_and_readable() {
+    let out = levyc()
+        .arg("check")
+        .arg("examples/01_hello.levy")
+        .arg("--emit-c")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let c = String::from_utf8_lossy(&out.stdout);
+    assert!(c.contains("#line "), "generated C should carry #line directives");
+    assert!(c.contains("levy_fn_m0_main"), "expected levy_ mangling");
+    assert!(c.contains("int main("), "generated C provides the C main wrapper");
+    let path = "/tmp/opencode/levy-test-generated.c";
+    std::fs::write(path, c.as_bytes()).unwrap();
+    let rt = root().join("runtime");
+    let out = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(&rt)
+        .arg(path)
+        .arg(rt.join("levy_rt.c"))
+        .arg(rt.join("levy_contract.c"))
+        .arg("-o")
+        .arg("/tmp/opencode/levy-test-generated")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cc rejected generated C:\n{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new("/tmp/opencode/levy-test-generated").output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hello, Levy v1!\n");
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file("/tmp/opencode/levy-test-generated");
+}
+
+#[test]
+fn cli_help_and_errors() {
+    let h = levyc().arg("--help").output().unwrap();
+    assert!(h.status.success());
+    assert!(String::from_utf8_lossy(&h.stdout).contains("usage: levyc"));
+    let missing = levyc().arg("check").arg("does_not_exist.levy").output().unwrap();
+    assert!(!missing.status.success());
+    let bad = levyc().arg("check").arg("--bogus").arg("examples/01_hello.levy").output().unwrap();
+    assert!(!bad.status.success());
+    let prove = levyc()
+        .arg("check")
+        .arg("examples/01_hello.levy")
+        .arg("--contracts=prove")
+        .output()
+        .unwrap();
+    assert!(!prove.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&prove.stderr).trim_end(),
+        "error[E0809]: contract mode `prove` requires the v2 verifier"
+    );
+    let _ = Path::new("");
+}
