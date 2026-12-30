@@ -1,0 +1,8 @@
+error[E0804]: refinement predicate is outside the decidable fragment
+ --> input.levy:2:23
+  |
+2 | type Pos = { x: i32 | is_positive(x) };
+  |                       ^^^^^^^^^^^^^^ call is not to a `pure`/`spec` function in the fragment
+  |
+  = note: allowed: integer arithmetic, comparisons, boolean logic, `len`, `sizeof`, and non-recursive `pure`/`spec` calls (§12.5.1)
+  = help: mark the helper `spec fn` and restrict it to the fragment, or move the check into a `requires` clause

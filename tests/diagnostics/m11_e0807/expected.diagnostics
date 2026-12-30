@@ -1,0 +1,10 @@
+error[E0807]: function with `ensures` can exit with an error but has no `ensures_err`
+ --> input.levy:3:1
+  |
+3 | fn fetch(id: i64) -> Data ! FetchErr
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returns `Err` and declares `ensures`
+5 |     ensures result.len > 0
+  |             -------------- add `ensures_err _ => ...` or a specific error clause
+  |
+  = note: any `ensures` function that can return `Err`, use `?`, or `bail ... to` must state its error postcondition (§6.2 rule 3)
+  = help: add e.g. `ensures_err FetchErr.NotFound => true` or `ensures_err _ => true`

@@ -1,0 +1,12 @@
+spec fn is_pos_spec(x: i32) -> bool { return x > 0; }
+fn f(a: [i32; 2]) -> bool {
+    var i: i64 = 0;
+    while i < a.len {
+        if !is_pos_spec(a[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+fn main() { let x = f([1, 2]); }

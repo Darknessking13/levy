@@ -1,0 +1,7 @@
+pure fn fill(buf: &[+]u8, n: i64) {
+    buf.push(0);
+}
+fn main() {
+    var b: [+]u8 = [];
+    fill(&b, 1);
+}

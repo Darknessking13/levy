@@ -1,0 +1,8 @@
+error[E0801]: contract expression calls impure function `log_write`
+ --> input.levy:9:13
+  |
+9 |     ensures log_write("done") > 0
+  |             ^^^^^^^^^^^^^^^^^ not marked `pure` or `spec`
+  |
+  = note: contracts must be pure; only `pure fn` and `spec fn` calls are allowed (§12.1)
+  = help: mark the callee `pure` if it has no side effects, or move the call into the body

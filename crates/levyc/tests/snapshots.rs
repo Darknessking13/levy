@@ -872,3 +872,317 @@ fn m9_sanitized_with_multiple_c_compilers() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// M11 contracts, refinements, purity, loop contracts, and build modes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn run_m11_contracts_fixture() {
+    let rel = "tests/run/m11_contracts";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn m11_contract_diagnostics() {
+    for rel in [
+        "tests/diagnostics/m11_e0801",
+        "tests/diagnostics/m11_e0802",
+        "tests/diagnostics/m11_e0803",
+        "tests/diagnostics/m11_e0804",
+        "tests/diagnostics/m11_e0805",
+        "tests/diagnostics/m11_e0806",
+        "tests/diagnostics/m11_e0807",
+        "tests/diagnostics/m11_e0808",
+        "tests/diagnostics/m11_e0810",
+        "tests/diagnostics/m11_e0811",
+    ] {
+        check_diagnostic_snapshot(rel);
+    }
+}
+
+#[test]
+fn m11_examples_12_7_programs() {
+    let passing = [
+        ("examples/12_7_1_bank.levy", "after=125\n"),
+        ("examples/12_7_2_sum.levy", "sum=55\n"),
+        ("examples/12_7_3_allpos.levy", "true\n"),
+        ("examples/12_7_4_fixed.levy", "7,7\n"),
+        ("examples/12_7_5_div.levy", "div by zero\n"),
+    ];
+    for (rel, expected) in passing {
+        let out = levyc().arg("run").arg(rel).output().unwrap();
+        assert!(out.status.success(), "{}: {}", rel, String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{}", rel);
+    }
+
+    let out = levyc().arg("run").arg("examples/12_7_6_bank_fail.levy").output().unwrap();
+    assert!(!out.status.success(), "12_7_6 must abort");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "before\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "levy: contract violation (mode=full)\n  blame: caller\n  check: requires\n  function: deposit\n  expr: amount > 0\n  location: 12_7_6_bank_fail.levy:4\n"
+    );
+
+    let out = levyc().arg("run").arg("examples/12_7_7_proof_fail.levy").output().unwrap();
+    assert!(!out.status.success(), "12_7_7 must abort");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "levy: contract violation (mode=full)\n  blame: callee\n  check: ensures\n  function: double\n  expr: result == n + n + 1\n  location: 12_7_7_proof_fail.levy:5\n"
+    );
+}
+
+#[test]
+fn m11_contract_mode_matrix() {
+    // 12_7_6 violates `requires`: off continues, requires/full abort and
+    // record their mode names.
+    for mode in ["off", "requires", "full"] {
+        let out = levyc()
+            .arg("run")
+            .arg("examples/12_7_6_bank_fail.levy")
+            .arg(format!("--contracts={mode}"))
+            .output()
+            .unwrap();
+        if mode == "off" {
+            assert!(out.status.success(), "off should skip contract checks");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "before\nafter=95\n");
+        } else {
+            assert!(!out.status.success(), "{} must abort", mode);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.starts_with(&format!("levy: contract violation (mode={mode})\n")), "{}", err);
+            assert!(err.contains("  blame: caller\n  check: requires\n"), "{}", err);
+        }
+    }
+
+    // 12_7_7 violates `ensures`: omitted in off/requires, checked in full.
+    for mode in ["off", "requires", "full"] {
+        let out = levyc()
+            .arg("run")
+            .arg("examples/12_7_7_proof_fail.levy")
+            .arg(format!("--contracts={mode}"))
+            .output()
+            .unwrap();
+        if mode == "full" {
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("check: ensures"));
+        } else {
+            assert!(out.status.success(), "{}: {}", mode, String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "got=10\n");
+        }
+    }
+
+    // Parameter refinements are active in `requires` but not `off`.
+    let path = format!("/tmp/opencode/m11-refine-mode-{}.levy", std::process::id());
+    std::fs::write(
+        &path,
+        r#"type Pos = { x: i32 | x > 0 };
+fn f(p: Pos) -> i32
+    requires p > 0
+    ensures result == p
+{
+    return p;
+}
+fn main() {
+    let x = f(0);
+}
+"#,
+    )
+    .unwrap();
+    for (mode, expect_ok) in [("off", true), ("requires", false), ("full", false)] {
+        let out = levyc().arg("run").arg(&path).arg(format!("--contracts={mode}")).output().unwrap();
+        assert_eq!(out.status.success(), expect_ok, "{} mode: {}", mode, String::from_utf8_lossy(&out.stderr));
+        if !expect_ok {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("  blame: refinement\n  check: refinement\n"), "{}", err);
+        }
+    }
+
+    // `assert` is always active, including off mode.
+    let assert_path = format!("/tmp/opencode/m11-assert-mode-{}.levy", std::process::id());
+    std::fs::write(
+        &assert_path,
+        r#"fn main() {
+    assert 1 == 2;
+}
+"#,
+    )
+    .unwrap();
+    for mode in ["off", "requires", "full"] {
+        let out = levyc().arg("run").arg(&assert_path).arg(format!("--contracts={mode}")).output().unwrap();
+        assert!(!out.status.success(), "assert must remain active in {}", mode);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("(mode={mode})")), "{}", err);
+        assert!(err.contains("  blame: assert\n  check: assert\n"), "{}", err);
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&assert_path);
+}
+
+#[test]
+fn m11_binary_mode_tag_inspection() {
+    let path = format!("/tmp/opencode/m11-mode-{}.levy", std::process::id());
+    std::fs::write(
+        &path,
+        "import std::io;\nfn f(n: i32) -> i32 requires n > 0 ensures result == n { return n; }\nfn main() { io::println(str(f(3))); }\n",
+    )
+    .unwrap();
+    for (mode, expected_num) in [("off", 0), ("requires", 1), ("full", 2)] {
+        let exe = format!("/tmp/opencode/m11-mode-{}-{}", std::process::id(), mode);
+        let b = levyc()
+            .arg("build")
+            .arg(&path)
+            .arg("-o")
+            .arg(&exe)
+            .arg(format!("--contracts={mode}"))
+            .output()
+            .unwrap();
+        assert!(b.status.success(), "build {} failed: {}", mode, String::from_utf8_lossy(&b.stderr));
+        let strings = Command::new("strings").arg(&exe).output().unwrap();
+        let strings = String::from_utf8_lossy(&strings.stdout);
+        assert!(
+            strings.contains(&format!("levy:contracts={}", mode)),
+            "missing mode tag for {}",
+            mode
+        );
+        let nm = Command::new("nm").arg(&exe).output().unwrap();
+        let nm = String::from_utf8_lossy(&nm.stdout);
+        assert!(nm.contains("levy_contract_mode"), "missing levy_contract_mode symbol for {}", mode);
+        assert!(
+            nm.contains("levy_contract_mode_tag"),
+            "missing levy_contract_mode_tag symbol for {}",
+            mode
+        );
+        let c = levyc().arg("check").arg(&path).arg("--emit-c").arg(format!("--contracts={mode}")).output().unwrap();
+        assert!(c.status.success());
+        let c = String::from_utf8_lossy(&c.stdout);
+        assert!(c.contains(&format!("const uint32_t levy_contract_mode = {}u;", expected_num)) || c.contains(&format!("const uint32_t levy_contract_mode = LEVY_CONTRACT_MODE_{};", mode.to_uppercase())));
+        assert!(c.contains(&format!("\"levy:contracts={}\"", mode)));
+        let _ = std::fs::remove_file(&exe);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn m11_spec_fn_erasure_and_generic_contract_table() {
+    let out = levyc()
+        .arg("check")
+        .arg("examples/12_7_3_allpos.levy")
+        .arg("--emit-c")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let c = String::from_utf8_lossy(&out.stdout);
+    assert!(!c.contains("levy_fn_m0_is_pos_spec"), "spec fn must not emit a C function");
+    assert!(c.contains("\"all_pos\""));
+    assert!(c.contains("forall j in 0..i : is_pos_spec(a[j])"));
+
+    let path = format!("/tmp/opencode/m11-generic-table-{}.levy", std::process::id());
+    std::fs::write(
+        &path,
+        r#"fn first[T](a: [T; 2], x: T) -> T
+    requires a.len == 2
+    ensures result == x
+{
+    return x;
+}
+fn main() {
+    let v = first([1, 2], 3);
+}
+"#,
+    )
+    .unwrap();
+    let out = levyc().arg("check").arg(&path).arg("--emit-c").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let c = String::from_utf8_lossy(&out.stdout);
+    assert!(c.contains("\"first\", \"result == x\""), "contract table should use source-level generic name:\n{}", c);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn m11_sanitized_with_multiple_c_compilers() {
+    let rt = root().join("runtime");
+    let cases: Vec<(&str, &str, Option<&str>)> = vec![
+        ("tests/run/m11_contracts", "tests/run/m11_contracts/input.levy", Some("expected.stdout")),
+        ("examples/12_7_1_bank.levy", "examples/12_7_1_bank.levy", Some("INLINE:after=125\n")),
+        ("examples/12_7_2_sum.levy", "examples/12_7_2_sum.levy", Some("INLINE:sum=55\n")),
+        ("examples/12_7_3_allpos.levy", "examples/12_7_3_allpos.levy", Some("INLINE:true\n")),
+        ("examples/12_7_4_fixed.levy", "examples/12_7_4_fixed.levy", Some("INLINE:7,7\n")),
+        ("examples/12_7_5_div.levy", "examples/12_7_5_div.levy", Some("INLINE:div by zero\n")),
+        // Failure examples still must compile as strict C11 under sanitizers.
+        ("examples/12_7_6_bank_fail.levy", "examples/12_7_6_bank_fail.levy", None),
+        ("examples/12_7_7_proof_fail.levy", "examples/12_7_7_proof_fail.levy", None),
+    ];
+    for (tag, input, expected) in cases {
+        let out = levyc().arg("check").arg(input).arg("--emit-c").output().unwrap();
+        assert!(out.status.success(), "{}: {}", tag, String::from_utf8_lossy(&out.stderr));
+        let c_path = format!(
+            "/tmp/opencode/levy-test-m11-{}-{}.c",
+            std::process::id(),
+            tag.replace(['/', '.'], "_")
+        );
+        std::fs::write(&c_path, &out.stdout).unwrap();
+        let expected_text = expected.map(|e| {
+            if let Some(s) = e.strip_prefix("INLINE:") {
+                s.to_string()
+            } else {
+                std::fs::read_to_string(fixture(tag).join(e)).unwrap()
+            }
+        });
+        let mut ran = 0usize;
+        let mut last_err = String::new();
+        for cc in ["gcc", "clang"] {
+            if Command::new(cc).arg("--version").output().is_err() {
+                continue;
+            }
+            let exe = format!("{}-{}", c_path, cc);
+            let comp = Command::new(cc)
+                .args([
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=all",
+                    "-I",
+                ])
+                .arg(&rt)
+                .arg(&c_path)
+                .arg(rt.join("levy_rt.c"))
+                .arg(rt.join("levy_contract.c"))
+                .args(["-lm", "-o", &exe])
+                .output()
+                .unwrap();
+            if !comp.status.success() {
+                last_err = format!(
+                    "{} rejected generated C for {}:\n{}",
+                    cc,
+                    tag,
+                    String::from_utf8_lossy(&comp.stderr)
+                );
+                continue;
+            }
+            if let Some(expected_text) = &expected_text {
+                let run = Command::new(&exe).output().unwrap();
+                if !run.status.success() {
+                    last_err = format!(
+                        "{} sanitized run failed for {}:\n{}",
+                        cc,
+                        tag,
+                        String::from_utf8_lossy(&run.stderr)
+                    );
+                    let _ = std::fs::remove_file(&exe);
+                    continue;
+                }
+                assert_eq!(String::from_utf8_lossy(&run.stdout), *expected_text, "{} {}", cc, tag);
+            }
+            let _ = std::fs::remove_file(&exe);
+            ran += 1;
+        }
+        let _ = std::fs::remove_file(&c_path);
+        assert!(last_err.is_empty(), "{}", last_err);
+        assert!(ran >= 2, "expected gcc and clang sanitizer builds for {}, got {}", tag, ran);
+    }
+}

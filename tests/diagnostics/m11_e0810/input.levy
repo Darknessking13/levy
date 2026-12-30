@@ -1,0 +1,12 @@
+fn f(n: i64) -> i64 {
+    var i: i64 = 0;
+    var done: bool = false;
+    while i < n
+        invariant 0 <= i && i <= n
+        decreases done
+    {
+        i += 1;
+    }
+    return i;
+}
+fn main() { let x = f(3); }

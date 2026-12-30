@@ -261,10 +261,42 @@ impl Sema {
         }
         let ret = subst_ty(&template.ret, req.def_id, &req.args);
 
-        // Clone the template body into the same module AST.
+        // Clone the template body and contracts into the same module AST.
         let mut map = HashMap::new();
         let cloned_body = self.clone_ast_node(module, body, &mut map);
-        let synthetic_node = self.make_synthetic_fn_decl(module, &template, cloned_body);
+        let src_decl = match self.loaded.modules[module].ast.kind(def.node) {
+            NodeKind::Fn(d) => d.clone(),
+            _ => unreachable!(),
+        };
+        let mut cloned_contracts = Vec::new();
+        for c in &src_decl.contracts {
+            let new_expr = self.clone_ast_node(module, c.expr, &mut map);
+            let new_target = match &c.target {
+                Some(ErrorTarget::Any) => Some(ErrorTarget::Any),
+                Some(ErrorTarget::Named { qual, variant, span }) => Some(ErrorTarget::Named {
+                    qual: qual.clone(),
+                    variant: variant.clone(),
+                    span: *span,
+                }),
+                None => None,
+            };
+            let new_span = c.keyword_span.merge(self.loaded.modules[module].ast.span(new_expr));
+            cloned_contracts.push(ContractClause {
+                kind: c.kind,
+                target: new_target,
+                expr: new_expr,
+                expr_span: c.expr_span,
+                span: new_span,
+                keyword_span: c.keyword_span,
+            });
+        }
+        let synthetic_node = self.make_synthetic_fn_decl(
+            module,
+            &template,
+            cloned_body,
+            template.purity,
+            cloned_contracts,
+        );
 
         // Create concrete parameter locals for the specialization.
         let mut params = Vec::new();
@@ -338,6 +370,7 @@ impl Sema {
             span: def.span,
             kind: DefKind::Fn(FnInfo {
                 name: mono_name,
+                contract_name: Some(template.name.clone()),
                 params: params.clone(),
                 ret: ret.clone(),
                 is_recursive: template.is_recursive,
@@ -368,7 +401,7 @@ impl Sema {
         self.callable_subst.push(subst_map);
         let saved_target = self.current_self_target;
         self.current_self_target = Some((req.def_id, def_id));
-        self.check_specialized_body(module, synthetic_node, cloned_body, &params, &ret);
+        self.check_specialized_body(module, synthetic_node, cloned_body, &params, &ret, template.purity, Some(def_id));
         self.current_self_target = saved_target;
         self.callable_subst.pop();
         self.generic_scope = saved_scope;
@@ -381,20 +414,23 @@ impl Sema {
         body: NodeId,
         params: &[ParamInfo],
         ret: &Ty,
+        purity: Purity,
+        def_id: Option<DefId>,
     ) {
-        let mut ctx = FnCtx {
-            module,
-            fn_node,
-            ret: ret.clone(),
-            loop_depth: 0,
-            defer_depth: 0,
-            scopes: vec![HashMap::new()],
-            capture_outer: None,
-        };
+        if let Some(did) = def_id {
+            self.check_fn_contracts(did, module, fn_node, params, ret, purity);
+        }
+        let mut ctx = FnCtx::new(module, fn_node, ret.clone());
+        ctx.purity = purity;
+        ctx.self_def = def_id;
+        ctx.spec_body = purity == Purity::Spec;
         for p in params {
             ctx.scopes[0].insert(p.name.clone(), p.local);
         }
         let _ = self.check_block(&mut ctx, body, Some(ret.clone()));
+        if purity == Purity::Pure {
+            self.check_pure_fn_escapes(module, fn_node, body, params);
+        }
     }
 
     fn lookup_callable_subst(&self, name: &str) -> Option<CallableSubst> {
@@ -452,6 +488,7 @@ impl Sema {
                 self.mismatch(sp, &p.ty, &at);
             }
         }
+        self.check_function_call_purity(ctx, &finfo.name, finfo.purity, span);
         self.set_expr_res(module, callee, Resolution::Def(target_def));
         let fn_ty = Ty::Fn {
             params: finfo.params[..user_count].iter().map(|p| p.ty.clone()).collect(),
@@ -556,6 +593,7 @@ impl Sema {
         let helper_name = format!("__levy_closure_{}_{}", info.module, suffix);
         let template_fn = FnInfo {
             name: helper_name.clone(),
+            contract_name: None,
             params: Vec::new(),
             ret: info.ret.clone(),
             is_recursive: false,
@@ -564,7 +602,7 @@ impl Sema {
             span,
             signature_span: span,
         };
-        let synthetic_node = self.make_synthetic_fn_decl(cmodule, &template_fn, helper_block);
+        let synthetic_node = self.make_synthetic_fn_decl(cmodule, &template_fn, helper_block, Purity::Ordinary, Vec::new());
         let mut helper_params: Vec<ParamInfo> = Vec::new();
         for (name, ty) in &info.params {
             let local = self.new_local_pub(
@@ -616,6 +654,7 @@ impl Sema {
             span,
             kind: DefKind::Fn(FnInfo {
                 name: helper_name,
+                contract_name: None,
                 params: helper_params.clone(),
                 ret: info.ret.clone(),
                 is_recursive: false,
@@ -632,30 +671,36 @@ impl Sema {
         self.generic_scope = info.generic_scope.iter().cloned().collect();
         let saved_subst = std::mem::take(&mut self.callable_subst);
         self.grow_node_tables(cmodule);
-        self.check_specialized_body(cmodule, synthetic_node, helper_block, &helper_params, &info.ret);
+        self.check_specialized_body(cmodule, synthetic_node, helper_block, &helper_params, &info.ret, Purity::Ordinary, None);
         self.callable_subst = saved_subst;
         self.generic_scope = saved_scope;
         (helper_id, cap_count)
     }
 
-    fn make_synthetic_fn_decl(&mut self, module: usize, template: &FnInfo, body: NodeId) -> NodeId {
+    fn make_synthetic_fn_decl(
+        &mut self,
+        module: usize,
+        template: &FnInfo,
+        body: NodeId,
+        purity: Purity,
+        contracts: Vec<ContractClause>,
+    ) -> NodeId {
         let span = template.span;
-        let mut decl = FnDecl {
+        let decl = FnDecl {
             is_pub: false,
             modifier: FnModifier::None,
-            purity: Purity::Ordinary,
+            purity,
             is_recursive: template.is_recursive,
             name: Name::new(template.name.clone(), span),
             generics: Vec::new(),
             self_param: None,
             params: Vec::new(),
             ret: None,
-            contracts: Vec::new(),
+            contracts,
             body: FnBody::Block(body),
             span,
             signature_span: template.signature_span,
         };
-        let _ = &mut decl;
         let id = self.loaded.modules[module]
             .ast
             .add(NodeKind::Fn(decl), span);
@@ -811,10 +856,11 @@ impl Sema {
                         params: params.into_iter().map(|x| cl!(x)).collect(),
                         ret: clo!(ret),
                     },
-                    TypeNode::Refinement { name, ty, pred } => TypeNode::Refinement {
+                    TypeNode::Refinement { name, ty, pred, pred_span } => TypeNode::Refinement {
                         name,
                         ty: cl!(ty),
                         pred: cl!(pred),
+                        pred_span,
                     },
                     TypeNode::Handle { inner } => TypeNode::Handle { inner: cl!(inner) },
                 };
@@ -1630,15 +1676,11 @@ impl Sema {
                 outer_ids.insert(id);
             }
         }
-        let mut cctx = FnCtx {
-            module,
-            fn_node: closure_node,
-            ret: exp_ret.clone().unwrap_or(Ty::Error),
-            loop_depth: 0,
-            defer_depth: 0,
-            scopes: ctx.scopes.clone(),
-            capture_outer: Some(CaptureOuter { outer_ids, captures: Vec::new() }),
-        };
+        let mut cctx = FnCtx::new(module, closure_node, exp_ret.clone().unwrap_or(Ty::Error));
+        cctx.scopes = ctx.scopes.clone();
+        cctx.capture_outer = Some(CaptureOuter { outer_ids, captures: Vec::new() });
+        cctx.purity = ctx.purity;
+        cctx.in_assert = ctx.in_assert;
         cctx.scopes.push(HashMap::new());
         if let Some(eps) = &exp_params {
             if eps.len() != params.len() {

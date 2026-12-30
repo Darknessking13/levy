@@ -1,0 +1,8 @@
+error[E0805]: `result` is not available in a `requires` clause
+ --> input.levy:2:14
+  |
+2 |     requires result > 0
+  |              ^^^^^^ only bound in `ensures`/`ensures_err`
+  |
+  = note: `result` is the normal return value; use a parameter in preconditions
+  = help: `err` is bound only in `ensures_err`; `result` only in `ensures` (§12.1, [CS-5])

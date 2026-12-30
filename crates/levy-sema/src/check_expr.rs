@@ -129,13 +129,24 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
             }
         }
         StmtKind::Assert { cond, span } => {
-            self.not_impl_pub("M11", "`assert` statements", span);
+            if ctx.spec_body {
+                self.err_pub(
+                    "E0804",
+                    "`spec fn` body is outside the decidable fragment",
+                    span,
+                );
+            }
+            let saved_in_assert = ctx.in_assert;
+            ctx.in_assert = true;
             let t = self.check_expr(ctx, cond, Some(Ty::Bool));
+            let t = self.finalize_pub(ctx.module, cond, &t);
             self.require_bool(ctx, cond, &t, "`assert` condition");
+            ctx.in_assert = saved_in_assert;
         }
         StmtKind::Assign { lhs, op, rhs, op_span, span } => {
             let lhs_ty = self.check_expr(ctx, lhs, None);
             let lhs_ty = self.finalize_pub(ctx.module, lhs, &lhs_ty);
+            self.check_mutation_purity(ctx, lhs, span, None);
             if op == AssignOp::Eq {
                 self.check_assignable(ctx, lhs, span);
                 let rt = self.check_expr(ctx, rhs, Some(lhs_ty.clone()));
@@ -614,6 +625,9 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             ty
         }
         ExprKind::Try(inner) => {
+            if ctx.contract.is_some() || ctx.in_assert || ctx.spec_body {
+                self.err_pub("E0808", "`?` is not allowed in a pure contract/assert expression", span);
+            }
             if ctx.defer_depth > 0 {
                 self.err_pub("E0703", "`?` propagation is not allowed inside a `defer` body", span);
             }
@@ -671,6 +685,9 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             ty
         }
         ExprKind::Bang(inner) => {
+            if ctx.contract.is_some() || ctx.in_assert || ctx.spec_body {
+                self.err_pub("E0808", "`!` is not allowed in a pure contract/assert expression", span);
+            }
             let it = self.check_expr(ctx, inner, None);
             let it = self.finalize_pub(module, inner, &it);
             let ty = match it.strip_refined() {
@@ -699,30 +716,53 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             ty
         }
         ExprKind::Quant { var, lo, hi, body, .. } => {
-            self.not_impl_pub("M11", "`forall`/`exists` quantifiers", span);
-            let _ = self.check_expr(ctx, lo, None);
-            let _ = self.check_expr(ctx, hi, None);
+            let hi_ty = self.check_expr(ctx, hi, None);
+            let hi_ty = self.finalize_pub(module, hi, &hi_ty);
+            let lo_ty = self.check_expr(ctx, lo, if hi_ty.is_int() { Some(hi_ty.clone()) } else { None });
+            let lo_ty = self.finalize_pub(module, lo, &lo_ty);
+            let bound_ty = if hi_ty.is_int() { hi_ty.clone() } else { lo_ty.clone() };
+            if !lo_ty.is_int() && !lo_ty.is_error() {
+                let sp = self.span_of(module, lo);
+                self.err_pub(
+                    "E0303",
+                    format!("quantifier bound must have an integer type, found `{}`", self.ty_str(&lo_ty)),
+                    sp,
+                );
+            }
+            if !hi_ty.is_int() && !hi_ty.is_error() {
+                let sp = self.span_of(module, hi);
+                self.err_pub(
+                    "E0303",
+                    format!("quantifier bound must have an integer type, found `{}`", self.ty_str(&hi_ty)),
+                    sp,
+                );
+            }
             ctx.scopes.push(HashMap::new());
             self.insert_local(
                 ctx,
                 &var.text,
-                Ty::Int(IntTy::I64),
+                bound_ty,
                 false,
                 false,
                 var.span,
                 None,
             );
-            let _ = self.check_expr(ctx, body, Some(Ty::Bool));
+            let body_ty = self.check_expr(ctx, body, Some(Ty::Bool));
+            let body_ty = self.finalize_pub(module, body, &body_ty);
+            self.require_bool(ctx, body, &body_ty, "quantifier body");
             ctx.scopes.pop();
-            Ty::Error
+            self.set_expr_ty(module, node, Ty::Bool);
+            Ty::Bool
         }
         ExprKind::If { let_pat, cond, then_block, else_branch } => {
             self.check_if(ctx, node, let_pat, cond, then_block, else_branch, &expected, span)
         }
         ExprKind::Match { scrut, arms } => self.check_match(ctx, node, scrut, &arms, &expected, span),
         ExprKind::While { let_pat, cond, contracts, body } => {
-            if let Some(c) = contracts.first() {
-                self.not_impl_pub("M11", "loop contracts (`invariant`/`decreases`)", c.keyword_span);
+            if !contracts.is_empty() {
+                let cond_span = self.span_of(module, cond);
+                let hdr = Span { source: span.source, start: span.start, end: cond_span.end.max(span.start) };
+                self.check_loop_contracts(ctx, &contracts, hdr);
             }
             if let Some(pat) = let_pat {
                 let ct = self.check_expr(ctx, cond, None);
@@ -750,10 +790,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             Ty::Unit
         }
         ExprKind::For { binding, iter, range_end, contracts, body } => {
-            if let Some(c) = contracts.first() {
-                self.not_impl_pub("M11", "loop contracts (`invariant`/`decreases`)", c.keyword_span);
-            }
-            self.check_for(ctx, node, &binding, iter, range_end, body, span)
+            self.check_for(ctx, node, &binding, iter, range_end, contracts, body, span)
         }
         ExprKind::Loop { body } => {
             ctx.loop_depth += 1;
@@ -769,6 +806,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             t
         }
         ExprKind::Return(expr) => {
+            self.check_contract_jump_purity(ctx, "`return`", span);
             if ctx.defer_depth > 0 {
                 self.err_pub("E0703", "`return` is not allowed inside a `defer` body", span);
             }
@@ -814,6 +852,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             Ty::Never
         }
         ExprKind::Bail { expr, target, target_span } => {
+            self.check_contract_jump_purity(ctx, "`bail`", span);
             if ctx.defer_depth > 0 {
                 self.err_pub("E0703", "`bail` is not allowed inside a `defer` body", span);
             }
@@ -862,6 +901,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             Ty::Never
         }
         ExprKind::Break(expr) => {
+            self.check_contract_jump_purity(ctx, "`break`", span);
             if ctx.defer_depth > 0 {
                 self.err_pub("E0703", "`break` is not allowed inside a `defer` body", span);
             }
@@ -875,6 +915,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             Ty::Never
         }
         ExprKind::Continue => {
+            self.check_contract_jump_purity(ctx, "`continue`", span);
             if ctx.defer_depth > 0 {
                 self.err_pub("E0703", "`continue` is not allowed inside a `defer` body", span);
             }
@@ -965,6 +1006,9 @@ fn check_array_lit(
                 }
                 _ => Ty::Array { elem: Box::new(elem), len: ConstVal::Lit(items.len() as i64) },
             };
+            if matches!(ty, Ty::ArraySeq { .. }) && (ctx.contract.is_some() || ctx.in_assert) {
+                self.check_contract_alloc_purity(ctx, "array", span);
+            }
             self.set_expr_ty(module, node, ty.clone());
             ty
         }
@@ -1018,6 +1062,9 @@ fn check_array_lit(
                 }
                 _ => Ty::Array { elem: Box::new(t), len: len_val },
             };
+            if matches!(ty, Ty::ArraySeq { .. }) && (ctx.contract.is_some() || ctx.in_assert) {
+                self.check_contract_alloc_purity(ctx, "array", span);
+            }
             self.set_expr_ty(module, node, ty.clone());
             ty
         }
@@ -1063,7 +1110,21 @@ fn check_unary(
             return ty;
         }
     }
+    let saved_suppress = if op == UnaryOp::Deref {
+        if let Some(cc) = ctx.contract.as_mut() {
+            let prev = cc.suppress_deref;
+            cc.suppress_deref = true;
+            Some(prev)
+        } else {
+            None
+        }
+    } else { None };
     let t = self.check_expr(ctx, expr, expected.clone());
+    if let Some(prev) = saved_suppress {
+        if let Some(cc) = ctx.contract.as_mut() {
+            cc.suppress_deref = prev;
+        }
+    }
     let t = self.finalize_pub(module, expr, &t);
     let ty = match op {
         UnaryOp::Neg => {
@@ -1432,6 +1493,32 @@ fn is_literalish(&self, module: usize, node: NodeId) -> bool {
 
 fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], span: Span) -> Ty {
     let module = ctx.module;
+    if ctx.contract.is_some() {
+        if let Some(ty) = self.maybe_contract_special_path(ctx, node, qual, span) {
+            return ty;
+        }
+    }
+    // Contract reference parameters denote their pointee in value position
+    // unless an explicit `*p` is being checked.
+    if ctx.contract.is_some() && qual.len() == 1 {
+        if let Some(local) = self.lookup_local_ctx(ctx, &qual[0].text) {
+            let lty = self.local_info(local).ty.clone();
+            if let Ty::Ref { inner, .. } = lty.strip_refined() {
+                let suppress = ctx.contract.as_ref().map(|c| c.suppress_deref).unwrap_or(false);
+                let is_ref_param = ctx
+                    .contract
+                    .as_ref()
+                    .map(|c| c.ref_params.contains(&local))
+                    .unwrap_or(false);
+                if is_ref_param && !suppress {
+                    let out_ty = (**inner).clone();
+                    self.set_expr_res(module, node, Resolution::ContractRefDeref(local));
+                    self.set_expr_ty(module, node, out_ty.clone());
+                    return out_ty;
+                }
+            }
+        }
+    }
     // Const generic parameter used as a value (e.g. array repeat count).
     if qual.len() == 1 {
         if let Some(binding) = self.generic_scope.get(&qual[0].text).cloned() {
@@ -1561,6 +1648,16 @@ fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], spa
             ty
         }
         Resolution::Module(_) | Resolution::None => Ty::Error,
+        Resolution::ContractRefDeref(local) => {
+            let ty = match self.local_info(local).ty.clone().strip_refined() {
+                Ty::Ref { inner, .. } => (**inner).clone(),
+                _ => Ty::Error,
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
+        }
+        Resolution::ResultValue | Resolution::ErrValue => self.expr_ty(module, node),
+        Resolution::Old => Ty::Error,
     }
 }
 
@@ -2014,6 +2111,40 @@ fn check_call(
 ) -> Ty {
     let module = ctx.module;
     let callee_kind = Some(self.loaded.modules[module].ast.expr(callee).clone());
+    // Contract `old(...)` snapshot operator.
+    if let Some(ExprKind::Path { qual, args: targs }) = callee_kind.clone() {
+        if targs.is_empty() && qual.len() == 1 && qual[0].text == "old" && ctx.contract.is_some() {
+            let ty = self.check_old_call(ctx, node, callee, args, span);
+            self.set_expr_ty(module, node, ty.clone());
+            return ty;
+        }
+        // `len(a)` length operator (§12.5.1).
+        if targs.is_empty()
+            && qual.len() == 1
+            && qual[0].text == "len"
+            && args.len() == 1
+            && self.lookup_local_ctx(ctx, "len").is_none()
+            && self.module_scope_own(module, "len").is_none()
+        {
+            let at = self.check_expr(ctx, args[0], None);
+            let at = self.finalize_pub(module, args[0], &at);
+            let is_arr = matches!(
+                at.deref_for_access().strip_refined(),
+                Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. }
+            );
+            if !is_arr && !at.is_error() {
+                self.err_pub(
+                    "E1004",
+                    format!("`len` expects an array or slice, found `{}`", self.ty_str(&at)),
+                    span,
+                );
+            }
+            self.set_expr_res(module, callee, Resolution::None);
+            let ty = Ty::Int(IntTy::I64);
+            self.set_expr_ty(module, node, ty.clone());
+            return ty;
+        }
+    }
     // Directly-called closure literal `(|x| ...)(args)`: synthesize a
     // one-off helper and call it directly with capture references.
     if let Some(ExprKind::Closure { params: cp, body: cb }) = callee_kind.clone() {
@@ -2126,8 +2257,9 @@ fn check_call(
         _ => None,
     };
     if let Some((def_id, explicit)) = generic_call {
-        if let DefKind::Fn(_finfo) = self.def_clone(def_id).kind {
+        if let DefKind::Fn(finfo) = self.def_clone(def_id).kind {
             if !self.defs[def_id.0 as usize].generics.is_empty() {
+                self.check_function_call_purity(ctx, &finfo.name, finfo.purity, span);
                 self.set_expr_res(module, callee, Resolution::Def(def_id));
                 if let ExprKind::TypeApply { base, .. } = self.loaded.modules[module].ast.expr(callee).clone() {
                     self.set_expr_res(module, base, Resolution::Def(def_id));
@@ -2176,6 +2308,7 @@ fn check_call(
             match res.unwrap_or(Resolution::None) {
                 Resolution::Def(def) => match self.def_clone(def).kind {
                     DefKind::Fn(f) => {
+                        self.check_function_call_purity(ctx, &f.name, f.purity, span);
                         if !self.defs[def.0 as usize].generics.is_empty() {
                             let ty = self.check_generic_function_call(
                                 ctx, node, callee, def, &[], args, expected, span,
@@ -2248,6 +2381,9 @@ fn check_call(
                         Ty::Fn { params, ret } => {
                             let params = params.clone();
                             let ret = (**ret).clone();
+                            if ctx.contract.is_some() || ctx.in_assert || ctx.purity == Purity::Pure {
+                                self.check_function_call_purity(ctx, "callable", Purity::Ordinary, span);
+                            }
                             if args.len() != params.len() {
                                 self.err_pub(
                                     "E1006",
@@ -2276,6 +2412,9 @@ fn check_call(
                         }
                         Ty::TypeParam { .. } => {
                             if let Some(Ty::Fn { params, ret }) = fn_bound_of_ty(&self.defs, &lty) {
+                                if ctx.contract.is_some() || ctx.in_assert {
+                                    self.check_function_call_purity(ctx, "callable", Purity::Ordinary, span);
+                                }
                                 if args.len() != params.len() {
                                     self.err_pub(
                                         "E1006",
@@ -2321,6 +2460,7 @@ fn check_call(
                     }
                 }
                 Resolution::EnumVariant { .. } => Ty::Error,
+                Resolution::ResultValue | Resolution::ErrValue | Resolution::Old | Resolution::ContractRefDeref(_) => Ty::Error,
                 Resolution::Module(_) | Resolution::None => {
                     self.err_pub(
                         "E1004",
@@ -2592,6 +2732,9 @@ fn check_builtin_call(
 ) -> Ty {
     let module = ctx.module;
     let u8_slice = Ty::Slice { is_const: true, inner: Box::new(Ty::Int(IntTy::U8)) };
+    if matches!(b, BuiltinKind::Print | BuiltinKind::Println | BuiltinKind::Eprintln | BuiltinKind::Abort | BuiltinKind::Exit | BuiltinKind::Str) {
+        self.check_contract_builtin_purity(ctx, b.name(), span);
+    }
     match b {
         BuiltinKind::Print | BuiltinKind::Println | BuiltinKind::Eprintln => {
             if args.len() != 1 {
@@ -2735,7 +2878,7 @@ fn is_printable(&self, t: &Ty) -> bool {
             matches!(inner.as_ref(), Ty::Int(IntTy::U8)) || self.is_printable(inner)
         }
         Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } => self.is_printable(elem),
-        Ty::Refined(_) => true,
+        Ty::Refined(..) => true,
         Ty::Tuple(ts) => ts.iter().all(|x| self.is_printable(x)),
         Ty::Struct { def, args } => match self.defs.get(def.0 as usize).map(|d| &d.kind) {
             Some(DefKind::Struct(s)) => fields_with_args(&s.fields, *def, args).iter().all(|f| self.is_printable(&f.ty)),
@@ -2767,6 +2910,9 @@ fn check_method_call(
     let recv = self.finalize_pub(module, base, &recv);
     let rbase = recv.deref_for_access().clone();
     let m = name.text.as_str();
+    if matches!(m, "push" | "append" | "clear" | "truncate" | "pop_n" | "reserve" | "pop") {
+        self.check_mutation_purity(ctx, base, span, Some(m));
+    }
     match &rbase {
         Ty::Array { elem, .. }
         | Ty::ArraySeq { elem, .. }
@@ -2994,6 +3140,9 @@ fn check_builtin_expr(
     let module = ctx.module;
     let ty = match b {
         Builtin::Copy(e) => {
+            if ctx.contract.is_some() || ctx.in_assert {
+                self.check_contract_alloc_purity(ctx, "copy", span);
+            }
             let t = self.check_expr(ctx, e, None);
             let t = self.finalize_pub(module, e, &t);
             self.set_expr_ty(module, node, t.clone());
@@ -3013,6 +3162,15 @@ fn check_builtin_expr(
             Ty::Int(IntTy::Usize)
         }
         Builtin::Spawn { func, args, .. } => {
+            if ctx.contract.is_some() || ctx.purity == Purity::Pure || ctx.in_assert {
+                let d = levy_diag::Diagnostic::error(
+                    "E0808",
+                    "`spawn` is not allowed in `pure`/contract code",
+                    span,
+                )
+                .primary_label(span, "`spawn` is not allowed here");
+                self.diagnostics.push(d);
+            }
             self.not_impl_pub("M14", "`spawn` thread creation", span);
             let _ = func;
             for a in args {
@@ -3919,6 +4077,7 @@ fn check_for(
     binding: &ForBinding,
     iter: NodeId,
     range_end: Option<(NodeId, bool)>,
+    contracts: Vec<LoopContract>,
     body: NodeId,
     span: Span,
 ) -> Ty {
@@ -4036,6 +4195,14 @@ fn check_for(
                 );
             }
         }
+    }
+    if !contracts.is_empty() {
+        let hdr_end = match range_end {
+            Some((end_node, _)) => self.span_of(module, end_node).end,
+            None => self.span_of(module, iter).end,
+        };
+        let hdr = Span { source: span.source, start: span.start, end: hdr_end.max(span.start) };
+        self.check_loop_contracts(ctx, &contracts, hdr);
     }
     ctx.loop_depth += 1;
     let _ = self.check_block(ctx, body, Some(Ty::Unit));

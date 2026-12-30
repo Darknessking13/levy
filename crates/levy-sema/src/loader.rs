@@ -18,6 +18,7 @@ pub struct LoadedModule {
     pub ast: Ast,
     pub is_builtin_std: bool,
     pub import_targets: Vec<ImportTarget>,
+    pub source_text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +101,7 @@ pub fn load_program_with_root(
                 ast: Ast::new(),
                 is_builtin_std: false,
                 import_targets: Vec::new(),
+                source_text: String::new(),
             });
             0
         }
@@ -145,6 +147,7 @@ impl<'a> Loader<'a> {
             .unwrap_or_else(|| path.display().to_string());
         let source = self.sm.add_file_with_path(display_name.clone(), path.to_path_buf(), &raw);
         let norm = self.sm.file(source).map(|f| f.src.clone()).unwrap_or_default();
+        let source_text = norm.clone();
         let lexed = levy_lexer::lex(source, &norm);
         self.diagnostics.extend(lexed.diagnostics.clone());
         let parsed = levy_parser::parse(source, &norm, &lexed.tokens);
@@ -177,6 +180,7 @@ impl<'a> Loader<'a> {
             ast,
             is_builtin_std: false,
             import_targets: vec![ImportTarget::Missing; import_count],
+            source_text,
         });
         self.by_key.insert(key.to_string(), idx);
         self.loading.push(key.to_string());
@@ -204,6 +208,7 @@ impl<'a> Loader<'a> {
             ast: Ast::new(),
             is_builtin_std: true,
             import_targets: Vec::new(),
+            source_text: String::new(),
         });
         self.by_key.insert(key, idx);
         idx

@@ -251,7 +251,7 @@ pub enum Ty {
     /// A type generic parameter inside its declaring template. Substituted
     /// away at monomorphization.
     TypeParam { owner: DefId, index: u32, name: String },
-    Refined(Box<Ty>),
+    Refined(Box<Ty>, u32),
     Handle(Box<Ty>),
     Pool(Box<Ty>),
     Queue(Box<Ty>),
@@ -265,7 +265,7 @@ impl Ty {
     pub fn unref(&self) -> &Ty {
         match self {
             Ty::Ref { inner, .. } => inner.unref(),
-            Ty::Refined(base) => base.unref(),
+            Ty::Refined(base, _) => base.unref(),
             other => other,
         }
     }
@@ -275,17 +275,25 @@ impl Ty {
     }
 
     pub fn is_int(&self) -> bool {
-        matches!(self, Ty::Int(_) | Ty::IntLit)
+        match self {
+            Ty::Refined(base, _) => base.is_int(),
+            Ty::Int(_) | Ty::IntLit => true,
+            _ => false,
+        }
     }
 
     pub fn is_numeric(&self) -> bool {
-        matches!(self, Ty::Int(_) | Ty::IntLit | Ty::Float(_))
+        match self {
+            Ty::Refined(base, _) => base.is_numeric(),
+            Ty::Int(_) | Ty::IntLit | Ty::Float(_) => true,
+            _ => false,
+        }
     }
 
     pub fn as_int(&self) -> Option<IntTy> {
         match self {
             Ty::Int(i) => Some(*i),
-            Ty::Refined(base) => base.as_int(),
+            Ty::Refined(base, _) => base.as_int(),
             _ => None,
         }
     }
@@ -294,14 +302,14 @@ impl Ty {
     pub fn deref_for_access(&self) -> &Ty {
         match self {
             Ty::Ref { inner, .. } => inner.deref_for_access(),
-            Ty::Refined(base) => base.deref_for_access(),
+            Ty::Refined(base, _) => base.deref_for_access(),
             other => other,
         }
     }
 
     pub fn strip_refined(&self) -> &Ty {
         match self {
-            Ty::Refined(base) => base.strip_refined(),
+            Ty::Refined(base, _) => base.strip_refined(),
             other => other,
         }
     }
@@ -311,7 +319,7 @@ impl Ty {
     pub fn is_fixed(&self) -> bool {
         match self.strip_refined() {
             Ty::Error | Ty::Never | Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_)
-            | Ty::CPtr | Ty::Ref { .. } | Ty::Slice { .. } | Ty::Refined(_)
+            | Ty::CPtr | Ty::Ref { .. } | Ty::Slice { .. } | Ty::Refined(_, _)
             | Ty::Handle(_) => true,
             Ty::Array { elem, .. } => elem.is_fixed(),
             Ty::ArraySeq { elem, kind } => {
@@ -398,6 +406,9 @@ pub struct ParamInfo {
 #[derive(Clone, Debug)]
 pub struct FnInfo {
     pub name: String,
+    /// Original source-level function name for diagnostics/contract tables
+    /// when `name` is a monomorphized or synthetic symbol.
+    pub contract_name: Option<String>,
     pub params: Vec<ParamInfo>,
     pub ret: Ty,
     pub is_recursive: bool,
@@ -486,6 +497,24 @@ pub enum Resolution {
     Builtin(BuiltinKind),
     EnumVariant { def: DefId, variant: u32 },
     Module(usize),
+    ResultValue,
+    ErrValue,
+    Old,
+    ContractRefDeref(LocalId),
+}
+
+#[derive(Clone, Debug)]
+pub struct RefinementInfo {
+    pub base: Ty,
+    pub pred: NodeId,
+    pub module: usize,
+    pub bound_local: LocalId,
+    pub var_name: String,
+    pub var_span: Span,
+    pub span: Span,
+    pub pred_span: Span,
+    /// Value-parameter locals visible at the type's declaration point.
+    pub extra_locals: Vec<(String, LocalId)>,
 }
 
 #[derive(Clone, Debug)]
@@ -509,6 +538,7 @@ pub struct CheckedModule {
     pub node_generic_args: Vec<Option<Vec<GenericArg>>>,
     pub node_consts: Vec<Option<ConstVal>>,
     pub node_mono_info: Vec<Option<MonoCallInfo>>,
+    pub source_text: String,
 }
 
 pub struct CheckedProgram {
@@ -520,6 +550,7 @@ pub struct CheckedProgram {
     /// Number of definitions that came from source (before synthetic
     /// generic/closure specializations were appended).
     pub source_def_count: usize,
+    pub refinements: Vec<RefinementInfo>,
 }
 
 impl CheckedProgram {
@@ -645,7 +676,7 @@ pub fn ty_to_string(ty: &Ty, defs: &[Def]) -> String {
             }
         }
         Ty::TypeParam { name, .. } => name.clone(),
-        Ty::Refined(base) => ty_to_string(base, defs),
+        Ty::Refined(base, _) => ty_to_string(base, defs),
         Ty::Handle(inner) => format!("{}@", ty_to_string(inner, defs)),
         Ty::Pool(inner) => format!("Pool[{}]", ty_to_string(inner, defs)),
         Ty::Queue(inner) => format!("Queue[{}]", ty_to_string(inner, defs)),
@@ -714,7 +745,7 @@ pub fn subst_ty(ty: &Ty, owner: DefId, args: &[GenericArg]) -> Ty {
             var_mode: *var_mode,
             args: gargs.iter().map(|a| subst_generic_arg(a, owner, args)).collect(),
         },
-        Ty::Refined(inner) => Ty::Refined(Box::new(subst_ty(inner, owner, args))),
+        Ty::Refined(inner, id) => Ty::Refined(Box::new(subst_ty(inner, owner, args)), *id),
         Ty::Handle(inner) => Ty::Handle(Box::new(subst_ty(inner, owner, args))),
         Ty::Pool(inner) => Ty::Pool(Box::new(subst_ty(inner, owner, args))),
         Ty::Queue(inner) => Ty::Queue(Box::new(subst_ty(inner, owner, args))),

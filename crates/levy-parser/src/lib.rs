@@ -724,6 +724,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let signature_span = start.merge(self.prev_span());
         let mut contracts = Vec::new();
         loop {
             match self.peek_kind() {
@@ -733,7 +734,6 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
-        let signature_span = start.merge(self.prev_span());
         let body = if self.check(TokenKind::LCurly) {
             let b = self.parse_block();
             FnBody::Block(b)
@@ -828,12 +828,15 @@ impl<'a> Parser<'a> {
         if kind == ContractKind::EnsuresErr {
             self.expect(TokenKind::FatArrow);
         }
+        let expr_start = self.span_here();
         let expr = self.parse_no_struct_expr();
+        let expr_span = expr_start.merge(self.prev_span());
         let end = self.ast.span(expr);
         ContractClause {
             kind,
             target,
             expr,
+            expr_span,
             span: kw.span.merge(end),
             keyword_span: kw.span,
         }
@@ -1133,11 +1136,13 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Colon);
                 let ty = self.parse_type();
                 self.expect(TokenKind::Pipe);
+                let pred_start = self.span_here();
                 let pred = self.parse_no_struct_expr();
+                let pred_span = pred_start.merge(self.prev_span());
                 self.expect(TokenKind::RCurly);
                 let span = start.merge(self.prev_span());
                 self.ast.add(
-                    NodeKind::Type(TypeNode::Refinement { name, ty, pred }),
+                    NodeKind::Type(TypeNode::Refinement { name, ty, pred, pred_span }),
                     span,
                 )
             }
@@ -1899,11 +1904,13 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Colon);
             let ty = self.parse_type();
             self.expect(TokenKind::Pipe);
+            let pred_start = self.span_here();
             let pred = self.parse_no_struct_expr();
+            let pred_span = pred_start.merge(self.prev_span());
             self.expect(TokenKind::RCurly);
             let span = start.merge(self.prev_span());
             return self.ast.add(
-                NodeKind::Type(TypeNode::Refinement { name, ty, pred }),
+                NodeKind::Type(TypeNode::Refinement { name, ty, pred, pred_span }),
                 span,
             );
         }
@@ -2602,11 +2609,14 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             let kw = self.advance();
+            let expr_start = self.span_here();
             let expr = self.parse_no_struct_expr();
+            let expr_span = expr_start.merge(self.prev_span());
             let span = kw.span.merge(self.ast.span(expr));
             out.push(LoopContract {
                 kind,
                 expr,
+                expr_span,
                 span,
                 keyword_span: kw.span,
             });

@@ -9,8 +9,9 @@
 use levy_ast::{AssignOp, BinOp, UnaryOp};
 use levy_diag::{Diagnostic, SourceMap, Span};
 use levy_ir::{
-    array_like_info, dump_ir, ArrayLikeInfo, ArrayLikeKind, IrAggKind, IrBlock, IrExpr, IrExprKind,
-    IrFunction, IrPattern, IrPlace, IrProgram, IrStmt, IrType,
+    array_like_info, dump_ir, ArrayLikeInfo, ArrayLikeKind, IrAggKind, IrBlock, IrContractKind,
+    IrExpr, IrExprKind, IrFunction, IrFunctionContracts, IrPattern, IrPlace, IrProgram, IrStmt,
+    IrType,
 };
 use levy_sema::types::BuiltinKind;
 use std::collections::HashMap;
@@ -77,6 +78,8 @@ pub fn generate(
         defer_scopes: Vec::new(),
         loop_defer_depths: Vec::new(),
         in_cleanup: 0,
+        pure_expr_depth: 0,
+        cur_contracts: IrFunctionContracts::default(),
         diags,
     };
     gen.run();
@@ -104,6 +107,8 @@ struct Gen<'a> {
     defer_scopes: Vec<Vec<(u32, IrBlock)>>,
     loop_defer_depths: Vec<usize>,
     in_cleanup: usize,
+    pure_expr_depth: usize,
+    cur_contracts: IrFunctionContracts,
     diags: Vec<Diagnostic>,
 }
 
@@ -244,8 +249,8 @@ impl<'a> Gen<'a> {
             "const char levy_contract_mode_tag[] = \"levy:contracts={}\";\n",
             self.opts.contract_mode.as_str()
         ));
-        s.push_str("const LevyContract levy_contracts[1] = { {\"\", \"\", \"\", 0, LEVY_CONTRACT_REQUIRES} };\n");
-        s.push_str("const size_t levy_contracts_len = 0;\n\n");
+        s.push_str(&self.contract_table_source());
+        s.push_str("\n");
         s.push_str(&self.common_helpers());
         s.push_str(&self.packed_helpers());
         s.push_str(&self.arith_helpers());
@@ -261,6 +266,60 @@ impl<'a> Gen<'a> {
         }
         s.push_str("\n");
         self.out.push_str(&s);
+    }
+
+    fn contract_table_source(&self) -> String {
+        let mut s = String::new();
+        if self.prog.contracts.is_empty() {
+            s.push_str("const LevyContract levy_contracts[1] = { {\"\", \"\", \"\", 0, LEVY_CONTRACT_REQUIRES} };\n");
+            s.push_str("const size_t levy_contracts_len = 0;\n");
+            return s;
+        }
+        s.push_str("const LevyContract levy_contracts[] = {\n");
+        for c in &self.prog.contracts {
+            let (line, file) = self.contract_location(c.span);
+            let kind = match c.kind {
+                IrContractKind::Requires => "LEVY_CONTRACT_REQUIRES",
+                IrContractKind::Ensures => "LEVY_CONTRACT_ENSURES",
+                IrContractKind::EnsuresErr => "LEVY_CONTRACT_ENSURES_ERR",
+                IrContractKind::Invariant => "LEVY_CONTRACT_INVARIANT",
+                IrContractKind::Decreases => "LEVY_CONTRACT_DECREASES",
+                IrContractKind::Refinement => "LEVY_CONTRACT_REFINEMENT",
+                IrContractKind::Assert => "LEVY_CONTRACT_ASSERT",
+            };
+            s.push_str(&format!(
+                "    {{ \"{}\", \"{}\", \"{}\", {}u, {} }},\n",
+                escape_c_string(&c.fn_name),
+                escape_c_string(&c.expr),
+                escape_c_string(&file),
+                line,
+                kind
+            ));
+        }
+        s.push_str("};\n");
+        s.push_str("const size_t levy_contracts_len = sizeof(levy_contracts) / sizeof(levy_contracts[0]);\n");
+        s
+    }
+
+    fn contract_location(&self, span: Span) -> (u32, String) {
+        if span.is_dummy() {
+            return (1, "<generated>".to_string());
+        }
+        let (line, _) = self.sm.line_col(span);
+        let file = self
+            .sm
+            .file(span.source)
+            .and_then(|f| f.path.as_ref())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                let n = self.sm.file_name(span.source);
+                std::path::Path::new(n)
+                    .file_name()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| n.to_string())
+            });
+        (line, file)
     }
 
     fn common_helpers(&self) -> String {
@@ -2713,21 +2772,138 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         }
     }
 
+    fn loop_contracts_active(&self) -> bool {
+        self.opts.contract_mode == ContractMode::Full
+    }
+
+    fn emit_pure_contract_expr(&mut self, e: &IrExpr, depth: usize) -> Emit {
+        self.pure_expr_depth += 1;
+        let out = self.emit_expr(e, depth);
+        self.pure_expr_depth -= 1;
+        out
+    }
+
+    fn emit_loop_invariant_checks(
+        &mut self,
+        invariants: &[levy_ir::IrLoopCheck],
+        depth: usize,
+        lines: &mut Vec<String>,
+    ) {
+        if self.opts.contract_mode != ContractMode::Full {
+            return;
+        }
+        for inv in invariants {
+            let gate = self.prog.contracts.get(inv.id as usize).map(|c| c.gate);
+            if !self.contract_check_active(gate) {
+                continue;
+            }
+            let cv = self.emit_pure_contract_expr(&inv.cond, depth);
+            lines.extend(cv.pre);
+            lines.push(Self::line(
+                depth,
+                &format!("LEVY_CHECK({}u, ({}));", inv.id, cv.code),
+            ));
+        }
+    }
+
+    fn emit_decreases_decl(&mut self, dec: &levy_ir::IrDecreases, depth: usize, lines: &mut Vec<String>) -> String {
+        let first = self.tmp_name("dec_first");
+        let ty = self.local_type(dec.prev_local);
+        let name = self.local_c_name(dec.prev_local);
+        if ty != IrType::Unit && ty != IrType::Never {
+            lines.push(Self::line(
+                depth,
+                &format!("{} {} = {};", self.c_type(ty), name, self.zero_value(ty)),
+            ));
+            lines.push(Self::line(depth, &format!("(void){};", name)));
+        }
+        lines.push(Self::line(depth, &format!("bool {} = true;", first)));
+        lines.push(Self::line(depth, &format!("(void){};", first)));
+        first
+    }
+
+    fn emit_decreases_entry(
+        &mut self,
+        dec: &levy_ir::IrDecreases,
+        first_tmp: &str,
+        depth: usize,
+        lines: &mut Vec<String>,
+    ) {
+        if self.opts.contract_mode != ContractMode::Full {
+            return;
+        }
+        let ty = self.local_type(dec.prev_local);
+        if ty == IrType::Unit || ty == IrType::Never {
+            return;
+        }
+        let name = self.local_c_name(dec.prev_local);
+        let cty = self.c_type(ty);
+        lines.push(Self::line(depth, &format!("if ({}) {{", first_tmp)));
+        let mv = self.emit_pure_contract_expr(&dec.measure, depth + 1);
+        lines.extend(mv.pre);
+        let val = self.convert_code(ty, dec.measure.ty, &mv.code);
+        lines.push(Self::line(depth + 1, &format!("{} = {};", name, val)));
+        let cond = if ty.is_unsigned() {
+            "true".to_string()
+        } else {
+            format!("({} >= ({})0)", name, cty)
+        };
+        lines.push(Self::line(
+            depth + 1,
+            &format!("LEVY_CHECK({}u, ({}));", dec.id_ge, cond),
+        ));
+        lines.push(Self::line(depth + 1, &format!("{} = false;", first_tmp)));
+        lines.push(Self::line(depth, "}"));
+    }
+
+    fn emit_decreases_next(
+        &mut self,
+        dec: &levy_ir::IrDecreases,
+        depth: usize,
+        lines: &mut Vec<String>,
+    ) {
+        if self.opts.contract_mode != ContractMode::Full {
+            return;
+        }
+        let ty = self.local_type(dec.prev_local);
+        if ty == IrType::Unit || ty == IrType::Never {
+            return;
+        }
+        let prev = self.local_c_name(dec.prev_local);
+        let cty = self.c_type(ty);
+        let mv = self.emit_pure_contract_expr(&dec.measure, depth);
+        lines.extend(mv.pre);
+        let val = self.convert_code(ty, dec.measure.ty, &mv.code);
+        let next = self.tmp_name("dec_next");
+        lines.push(Self::line(depth, &format!("{} {} = {};", cty, next, val)));
+        lines.push(Self::line(depth, &format!("(void){};", next)));
+        let cond = if ty.is_unsigned() {
+            format!("({} < {})", next, prev)
+        } else {
+            format!("(({} >= ({})0) && ({} < {}))", next, cty, next, prev)
+        };
+        lines.push(Self::line(
+            depth,
+            &format!("LEVY_CHECK({}u, ({}));", dec.id_lt, cond),
+        ));
+        lines.push(Self::line(depth, &format!("{} = {};", prev, next)));
+    }
+
     fn emit_cleanup_and_return(
         &mut self,
         depth: usize,
         lines: &mut Vec<String>,
         ret_code: Option<String>,
+        propagating: bool,
     ) {
-        // M11 contract hook: normal/error postconditions (`ensures` /
-        // `ensures_err`) must be emitted here, before active defers and stack
-        // restores, while locals and mutable parameters are still alive.
-        // Mask any in-flight `bail` target while defer bodies run so a defer
-        // calling an ordinary helper cannot mistake the outer unwind for its
-        // own call failure.  The saved target is restored for propagation.
+        // Postconditions run at the exit label while result/params are live,
+        // before any defer block or stack restore (LEVY_SPEC §12.6.3). Mask an
+        // in-flight bail target while contract checks and defers run so pure
+        // call sites cannot mistake the outer unwind for their own failure.
         let saved_target = self.tmp_name("saved_err_target");
         lines.push(Self::line(depth, &format!("int {} = ctx->err_target;", saved_target)));
         lines.push(Self::line(depth, "ctx->err_target = LEVY_ERR_NONE;"));
+        self.emit_exit_contract_checks(depth, lines, ret_code.as_deref(), propagating);
         self.emit_active_defers(depth, lines);
         lines.push(Self::line(depth, &format!("ctx->err_target = {};", saved_target)));
         self.emit_func_cleanup(lines, depth);
@@ -2737,8 +2913,260 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         }
     }
 
+    fn cur_agg_kind(&self, t: IrType) -> Option<IrAggKind> {
+        match t {
+            IrType::Agg(i) => self.prog.aggregates.get(i as usize).map(|a| a.kind.clone()),
+            _ => None,
+        }
+    }
+
+    fn emit_post_checks(&mut self, list: &[levy_ir::IrPostCheck], depth: usize, lines: &mut Vec<String>) {
+        for pc in list {
+            let gate = self.prog.contracts.get(pc.id as usize).map(|c| c.gate);
+            if !self.contract_check_active(gate) {
+                continue;
+            }
+            lines.push(Self::line(depth, "{"));
+            let cv = self.emit_pure_contract_expr(&pc.cond, depth + 1);
+            lines.extend(cv.pre);
+            lines.push(Self::line(
+                depth + 1,
+                &format!("LEVY_CHECK({}u, ({}));", pc.id, cv.code),
+            ));
+            lines.push(Self::line(depth, "}"));
+        }
+    }
+
+    fn emit_exit_contract_checks(
+        &mut self,
+        depth: usize,
+        lines: &mut Vec<String>,
+        ret_code: Option<&str>,
+        propagating: bool,
+    ) {
+        if self.opts.contract_mode != ContractMode::Full {
+            return;
+        }
+        let contracts = self.cur_contracts.clone();
+        let has_any = !contracts.ensures.is_empty()
+            || !contracts.ensures_err.is_empty()
+            || !contracts.return_refinements.is_empty();
+        if !has_any {
+            return;
+        }
+        let ret_ty = self.cur_ret;
+        let unit_ret = ret_ty == IrType::Unit || ret_ty == IrType::Never;
+        let rv_name = if !unit_ret {
+            if let Some(code) = ret_code {
+                let tmp = self.tmp_name("exitv");
+                lines.push(Self::line(
+                    depth,
+                    &format!("{} {} = {};", self.c_type(ret_ty), tmp, code),
+                ));
+                lines.push(Self::line(depth, &format!("(void){};", tmp)));
+                Some(tmp)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let result_local = contracts.result_local;
+        let err_local = contracts.err_local;
+        match self.cur_agg_kind(ret_ty) {
+            Some(IrAggKind::ErrorUnion { ok_size, err, err_size, payload_offset, .. }) => {
+                let rv = rv_name.as_deref().unwrap_or("levy_dummy");
+                lines.push(Self::line(
+                    depth,
+                    &format!(
+                        "if (levy_read_u8((const unsigned char *)&{rv}) == 1) {{"
+                    ),
+                ));
+                let _ = ok_size;
+                if let Some(rl) = result_local {
+                    let lty = self.local_type(rl);
+                    if lty != IrType::Unit && lty != IrType::Never {
+                        let rname = self.local_c_name(rl);
+                        lines.push(Self::line(
+                            depth + 1,
+                            &format!(
+                                "memcpy(&{}, (const unsigned char *)&{rv} + {}, sizeof {});",
+                                rname, payload_offset, rname
+                            ),
+                        ));
+                    }
+                }
+                if !propagating {
+                    self.emit_post_checks(&contracts.ensures, depth + 1, lines);
+                    self.emit_post_checks(&contracts.return_refinements, depth + 1, lines);
+                }
+                lines.push(Self::line(depth, "} else {"));
+                if let Some(el) = err_local {
+                    let lty = self.local_type(el);
+                    if lty != IrType::Unit && lty != IrType::Never {
+                        let ename = self.local_c_name(el);
+                        lines.push(Self::line(
+                            depth + 1,
+                            &format!(
+                                "memcpy(&{}, (const unsigned char *)&{rv} + {}, (size_t){}u);",
+                                ename, payload_offset, err_size
+                            ),
+                        ));
+                    }
+                }
+                // Match ensures_err clauses against the error value.
+                let tag_info = match err {
+                    IrType::Agg(ei) => match self.prog.aggregates.get(ei as usize).map(|a| &a.kind) {
+                        Some(IrAggKind::Enum { tag_size, .. }) => Some(*tag_size),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let err_ptr = if let Some(el) = err_local {
+                    let lname = self.local_c_name(el);
+                    format!("(const unsigned char *)&{lname}")
+                } else {
+                    format!("((const unsigned char *)&{rv} + {payload_offset})")
+                };
+                for pc in &contracts.ensures_err {
+                    let gate = self.prog.contracts.get(pc.id as usize).map(|c| c.gate);
+                    if !self.contract_check_active(gate) {
+                        continue;
+                    }
+                    let emit_pc = |this: &mut Self, lns: &mut Vec<String>, d: usize| {
+                        lns.push(Self::line(d, "{"));
+                        let cv = this.emit_pure_contract_expr(&pc.cond, d + 1);
+                        lns.extend(cv.pre);
+                        lns.push(Self::line(
+                            d + 1,
+                            &format!("LEVY_CHECK({}u, ({}));", pc.id, cv.code),
+                        ));
+                        lns.push(Self::line(d, "}"));
+                    };
+                    if let Some(v) = pc.target_variant {
+                        let tag_ok = match tag_info {
+                            Some(1) => format!("levy_read_u8({err_ptr}) == {}u", v),
+                            Some(_) => format!("levy_read_u16({err_ptr}) == {}u", v),
+                            None => "true".to_string(),
+                        };
+                        lines.push(Self::line(depth + 1, &format!("if ({}) {{", tag_ok)));
+                        emit_pc(self, lines, depth + 2);
+                        lines.push(Self::line(depth + 1, "}"));
+                    } else {
+                        emit_pc(self, lines, depth + 1);
+                    }
+                }
+                lines.push(Self::line(depth, "}"));
+            }
+            Some(IrAggKind::Optional { payload_offset, .. }) => {
+                let rv = rv_name.as_deref().unwrap_or("levy_dummy");
+                lines.push(Self::line(
+                    depth,
+                    &format!("if (levy_read_u8((const unsigned char *)&{rv}) == 1) {{"),
+                ));
+                if let Some(rl) = result_local {
+                    let lty = self.local_type(rl);
+                    if lty != IrType::Unit && lty != IrType::Never {
+                        let rname = self.local_c_name(rl);
+                        lines.push(Self::line(
+                            depth + 1,
+                            &format!(
+                                "memcpy(&{}, (const unsigned char *)&{rv} + {}, sizeof {});",
+                                rname, payload_offset, rname
+                            ),
+                        ));
+                    }
+                }
+                if !propagating {
+                    self.emit_post_checks(&contracts.ensures, depth + 1, lines);
+                    self.emit_post_checks(&contracts.return_refinements, depth + 1, lines);
+                }
+                lines.push(Self::line(depth, "} else {"));
+                // Null exit: evaluate matching ensures_err clauses (no payload).
+                if !contracts.ensures_err.is_empty() {
+                    let filtered: Vec<levy_ir::IrPostCheck> = contracts
+                        .ensures_err
+                        .iter()
+                        .filter(|pc| pc.target_variant.is_none())
+                        .cloned()
+                        .collect();
+                    self.emit_post_checks(&filtered, depth + 1, lines);
+                }
+                lines.push(Self::line(depth, "}"));
+            }
+            _ => {
+                if !propagating {
+                    if let Some(rl) = result_local {
+                        let lty = self.local_type(rl);
+                        if lty != IrType::Unit && lty != IrType::Never {
+                            let rname = self.local_c_name(rl);
+                            if let Some(rv) = rv_name.as_deref() {
+                                lines.push(Self::line(
+                                    depth,
+                                    &format!("{} = {};", rname, rv),
+                                ));
+                            }
+                        }
+                    }
+                    self.emit_post_checks(&contracts.ensures, depth, lines);
+                    self.emit_post_checks(&contracts.return_refinements, depth, lines);
+                } else {
+                    let mut err_ptr: Option<(String, u64)> = None;
+                    if let Some(el) = err_local {
+                        let lty = self.local_type(el);
+                        if lty != IrType::Unit && lty != IrType::Never {
+                            let ename = self.local_c_name(el);
+                            lines.push(Self::line(
+                                depth,
+                                &format!(
+                                    "if (ctx->err_slot != NULL) memcpy(&{}, ctx->err_slot, sizeof {});",
+                                    ename, ename
+                                ),
+                            ));
+                            if let Some(IrAggKind::Enum { tag_size, .. }) = self.cur_agg_kind(lty) {
+                                err_ptr = Some((ename, tag_size));
+                            }
+                        }
+                    }
+                    for pc in &contracts.ensures_err {
+                        let gate = self.prog.contracts.get(pc.id as usize).map(|c| c.gate);
+                        if !self.contract_check_active(gate) {
+                            continue;
+                        }
+                        let emit_pc = |this: &mut Self, lns: &mut Vec<String>, d: usize| {
+                            lns.push(Self::line(d, "{"));
+                            let cv = this.emit_pure_contract_expr(&pc.cond, d + 1);
+                            lns.extend(cv.pre);
+                            lns.push(Self::line(
+                                d + 1,
+                                &format!("LEVY_CHECK({}u, ({}));", pc.id, cv.code),
+                            ));
+                            lns.push(Self::line(d, "}"));
+                        };
+                        if let Some(v) = pc.target_variant {
+                            let tag_ok = match &err_ptr {
+                                Some((ename, 1)) => format!(
+                                    "levy_read_u8((const unsigned char *)&{ename}) == {v}u"
+                                ),
+                                Some((ename, _)) => format!(
+                                    "levy_read_u16((const unsigned char *)&{ename}) == {v}u"
+                                ),
+                                None => "false".to_string(),
+                            };
+                            lines.push(Self::line(depth, &format!("if ({}) {{", tag_ok)));
+                            emit_pc(self, lines, depth + 1);
+                            lines.push(Self::line(depth, "}"));
+                        } else {
+                            emit_pc(self, lines, depth);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn emit_bail_check(&mut self, depth: usize, lines: &mut Vec<String>) {
-        if self.in_cleanup > 0 {
+        if self.in_cleanup > 0 || self.pure_expr_depth > 0 {
             return;
         }
         let tid = self.cur_target_id;
@@ -2755,19 +3183,35 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 depth + 2,
                 &format!("memcpy(&{}, levy_bail_store, sizeof {});", tmp, tmp),
             ));
-            self.emit_cleanup_and_return(depth + 2, lines, Some(tmp));
+            self.emit_cleanup_and_return(depth + 2, lines, Some(tmp), false);
         } else {
-            self.emit_cleanup_and_return(depth + 2, lines, None);
+            self.emit_cleanup_and_return(depth + 2, lines, None, false);
         }
         lines.push(Self::line(depth + 1, "} else {"));
         if !unit {
-            let z = self.zero_value(ret);
             let cty = self.c_type(ret);
             let tmp = self.tmp_name("propzero");
-            lines.push(Self::line(depth + 2, &format!("{} {} = {};", cty, tmp, z)));
-            self.emit_cleanup_and_return(depth + 2, lines, Some(tmp));
+            if let Some(IrAggKind::ErrorUnion { err_size, payload_offset, .. }) =
+                self.cur_agg_kind(ret)
+            {
+                lines.push(Self::line(depth + 2, &format!("{} {} = {{0}};", cty, tmp)));
+                if let Some(tid_target) = Some(self.cur_target_id) {
+                    let _ = tid_target;
+                }
+                lines.push(Self::line(
+                    depth + 2,
+                    &format!(
+                        "if (ctx->err_slot != NULL) memcpy((unsigned char *)&{} + {}, (const unsigned char *)ctx->err_slot + {}, (size_t){}u);",
+                        tmp, payload_offset, payload_offset, err_size
+                    ),
+                ));
+            } else {
+                let z = self.zero_value(ret);
+                lines.push(Self::line(depth + 2, &format!("{} {} = {};", cty, tmp, z)));
+            }
+            self.emit_cleanup_and_return(depth + 2, lines, Some(tmp), true);
         } else {
-            self.emit_cleanup_and_return(depth + 2, lines, None);
+            self.emit_cleanup_and_return(depth + 2, lines, None, true);
         }
         lines.push(Self::line(depth + 1, "}"));
         lines.push(Self::line(depth, "}"));
@@ -2777,6 +3221,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         self.tmp = 0;
         self.cur_ret = f.ret;
         self.cur_target_id = f.def_id as i32 + 1;
+        self.cur_contracts = f.contracts.clone();
         self.in_cleanup = 0;
         let ret = self.c_type(f.ret);
         let params = self.param_list(f);
@@ -2829,28 +3274,28 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     if !t.code.is_empty() {
                         lines.push(Self::line(1, &format!("(void)({});", t.code)));
                     }
-                    self.emit_cleanup_and_return(1, &mut lines, None);
+                    self.emit_cleanup_and_return(1, &mut lines, None, false);
                 } else {
                     let val = self.convert_code(f.ret, t.ty, &t.code);
                     let rtmp = self.tmp_name("retv");
                     lines.push(Self::line(1, &format!("{} {} = {};", ret, rtmp, val)));
-                    self.emit_cleanup_and_return(1, &mut lines, Some(rtmp));
+                    self.emit_cleanup_and_return(1, &mut lines, Some(rtmp), false);
                 }
             } else if unit_ret {
-                self.emit_cleanup_and_return(1, &mut lines, None);
+                self.emit_cleanup_and_return(1, &mut lines, None, false);
             } else {
                 let z = self.zero_value(f.ret);
                 let rtmp = self.tmp_name("retv");
                 lines.push(Self::line(1, &format!("{} {} = {};", ret, rtmp, z)));
-                self.emit_cleanup_and_return(1, &mut lines, Some(rtmp));
+                self.emit_cleanup_and_return(1, &mut lines, Some(rtmp), false);
             }
         } else if unit_ret {
-            self.emit_cleanup_and_return(1, &mut lines, None);
+            self.emit_cleanup_and_return(1, &mut lines, None, false);
         } else {
             let z = self.zero_value(f.ret);
             let rtmp = self.tmp_name("retv");
             lines.push(Self::line(1, &format!("{} {} = {};", ret, rtmp, z)));
-            self.emit_cleanup_and_return(1, &mut lines, Some(rtmp));
+            self.emit_cleanup_and_return(1, &mut lines, Some(rtmp), false);
         }
         self.defer_scopes.clear();
         for l in lines {
@@ -3272,54 +3717,80 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                             lines.push(Self::line(depth, &format!("(void)({});", e.code)));
                         }
                         if unit_ret {
-                            self.emit_cleanup_and_return(depth, lines, None);
+                            self.emit_cleanup_and_return(depth, lines, None, false);
                         } else {
                             let z = self.zero_value(ret_ty);
                             let rtmp = self.tmp_name("retv");
                             lines.push(Self::line(depth, &format!("{} {} = {};", self.c_type(ret_ty), rtmp, z)));
-                            self.emit_cleanup_and_return(depth, lines, Some(rtmp));
+                            self.emit_cleanup_and_return(depth, lines, Some(rtmp), false);
                         }
                     } else {
                         let val = self.convert_code(ret_ty, e.ty, &e.code);
                         let rtmp = self.tmp_name("retv");
                         lines.push(Self::line(depth, &format!("{} {} = {};", self.c_type(ret_ty), rtmp, val)));
-                        self.emit_cleanup_and_return(depth, lines, Some(rtmp));
+                        self.emit_cleanup_and_return(depth, lines, Some(rtmp), false);
                     }
                 } else if unit_ret {
-                    self.emit_cleanup_and_return(depth, lines, None);
+                    self.emit_cleanup_and_return(depth, lines, None, false);
                 } else {
                     let z = self.zero_value(ret_ty);
                     let rtmp = self.tmp_name("retv");
                     lines.push(Self::line(depth, &format!("{} {} = {};", self.c_type(ret_ty), rtmp, z)));
-                    self.emit_cleanup_and_return(depth, lines, Some(rtmp));
+                    self.emit_cleanup_and_return(depth, lines, Some(rtmp), false);
                 }
             }
-            IrStmt::While { cond, body, span } => {
+            IrStmt::While { cond, body, contracts, span } => {
                 let _ = span;
-                let c = self.emit_expr(cond, depth);
-                if c.pre.is_empty() {
-                    lines.push(Self::line(depth, &format!("while ({}) {{", c.code)));
-                    self.continue_labels.push(None);
+                let has_contracts = !contracts.invariants.is_empty() || contracts.decreases.is_some();
+                if has_contracts && self.loop_contracts_active() {
+                    let first_tmp = match &contracts.decreases {
+                        Some(dec) => Some(self.emit_decreases_decl(dec, depth, lines)),
+                        None => None,
+                    };
+                    lines.push(Self::line(depth, "for (;;) {"));
+                    self.emit_loop_invariant_checks(&contracts.invariants, depth + 1, lines);
+                    if let (Some(dec), Some(first)) = (&contracts.decreases, &first_tmp) {
+                        self.emit_decreases_entry(dec, first, depth + 1, lines);
+                    }
+                    let c = self.emit_expr(cond, depth + 1);
+                    lines.extend(c.pre);
+                    lines.push(Self::line(depth + 1, &format!("if (!({})) break;", c.code)));
+                    let cont_label = self.tmp_name("cont");
+                    self.continue_labels.push(Some(cont_label.clone()));
                     self.emit_loop_body(body, depth + 1, lines);
                     self.continue_labels.pop();
+                    lines.push(Self::line(depth + 1, &format!("if (0) goto {};", cont_label)));
+                    lines.push(Self::line(depth + 1, &format!("{}: ;", cont_label)));
+                    if let Some(dec) = &contracts.decreases {
+                        self.emit_decreases_next(dec, depth + 1, lines);
+                    }
                     lines.push(Self::line(depth, "}"));
                 } else {
-                    lines.push(Self::line(depth, "while (1) {"));
-                    lines.extend(c.pre.into_iter().map(|l| {
-                        // pre was generated at `depth`; reindent one level deeper
-                        format!("    {}", l)
-                    }));
-                    lines.push(Self::line(
-                        depth + 1,
-                        &format!("if (!({})) break;", c.code),
-                    ));
-                    self.continue_labels.push(None);
-                    self.emit_loop_body(body, depth + 1, lines);
-                    self.continue_labels.pop();
-                    lines.push(Self::line(depth, "}"));
+                    let c = self.emit_expr(cond, depth);
+                    if c.pre.is_empty() {
+                        lines.push(Self::line(depth, &format!("while ({}) {{", c.code)));
+                        self.continue_labels.push(None);
+                        self.emit_loop_body(body, depth + 1, lines);
+                        self.continue_labels.pop();
+                        lines.push(Self::line(depth, "}"));
+                    } else {
+                        lines.push(Self::line(depth, "while (1) {"));
+                        lines.extend(c.pre.into_iter().map(|l| {
+                            // pre was generated at `depth`; reindent one level deeper
+                            format!("    {}", l)
+                        }));
+                        lines.push(Self::line(
+                            depth + 1,
+                            &format!("if (!({})) break;", c.code),
+                        ));
+                        self.continue_labels.push(None);
+                        self.emit_loop_body(body, depth + 1, lines);
+                        self.continue_labels.pop();
+                        lines.push(Self::line(depth, "}"));
+                    }
                 }
             }
-            IrStmt::ForRange { local, start, end, inclusive, body, span } => {
+            IrStmt::ForRange { local, start, end, inclusive, body, contracts, span } => {
                 let _ = span;
                 let ty = self.local_type(*local);
                 let name = self.local_c_name(*local);
@@ -3341,9 +3812,23 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     depth,
                     &format!("{} {} = {};", self.c_type(ty), name, stmp),
                 ));
-                lines.push(Self::line(depth, "(void){};", ));
-                lines.pop();
+                let has_contracts = !contracts.invariants.is_empty() || contracts.decreases.is_some();
+                let full_contracts = has_contracts && self.loop_contracts_active();
+                let first_tmp = if full_contracts {
+                    match &contracts.decreases {
+                        Some(dec) => Some(self.emit_decreases_decl(dec, depth, lines)),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 lines.push(Self::line(depth, "for (;;) {"));
+                if full_contracts {
+                    self.emit_loop_invariant_checks(&contracts.invariants, depth + 1, lines);
+                    if let (Some(dec), Some(first)) = (&contracts.decreases, &first_tmp) {
+                        self.emit_decreases_entry(dec, first, depth + 1, lines);
+                    }
+                }
                 let cmp = if *inclusive { "<=" } else { "<" };
                 lines.push(Self::line(
                     depth + 1,
@@ -3354,20 +3839,39 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 self.emit_loop_body(body, depth + 1, lines);
                 lines.push(Self::line(depth + 1, &format!("if (0) goto {};", cont_label)));
                 lines.push(Self::line(depth + 1, &format!("{}: ;", cont_label)));
-                if *inclusive {
+                self.continue_labels.pop();
+                if full_contracts {
+                    if *inclusive {
+                        // Inclusive ranges stop after the iteration whose
+                        // index equals the end bound; there is no back-edge,
+                        // so neither invariant nor decreases is re-checked.
+                        lines.push(Self::line(
+                            depth + 1,
+                            &format!("if ({} == {}) break;", name, etmp),
+                        ));
+                    }
                     lines.push(Self::line(
                         depth + 1,
-                        &format!("if ({} == {}) break;", name, etmp),
+                        &format!("{} = ({})({} + 1);", name, self.c_type(ty), name),
+                    ));
+                    if let Some(dec) = &contracts.decreases {
+                        self.emit_decreases_next(dec, depth + 1, lines);
+                    }
+                } else {
+                    if *inclusive {
+                        lines.push(Self::line(
+                            depth + 1,
+                            &format!("if ({} == {}) break;", name, etmp),
+                        ));
+                    }
+                    lines.push(Self::line(
+                        depth + 1,
+                        &format!("{} = ({})({} + 1);", name, self.c_type(ty), name),
                     ));
                 }
-                lines.push(Self::line(
-                    depth + 1,
-                    &format!("{} = ({})({} + 1);", name, self.c_type(ty), name),
-                ));
-                self.continue_labels.pop();
                 lines.push(Self::line(depth, "}"));
             }
-            IrStmt::ForEach { local, index_local, iter, body, by_ref, span } => {
+            IrStmt::ForEach { local, index_local, iter, body, by_ref, contracts, span } => {
                 let _ = span;
                 if let Some((data, len, info)) = self.emit_base_parts(iter, depth, lines) {
                     let ltmp = self.tmp_name("flen");
@@ -3384,20 +3888,72 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                         ),
                     ));
                     lines.push(Self::line(depth, &format!("(void){};", dtmp)));
+                    let has_contracts = !contracts.invariants.is_empty() || contracts.decreases.is_some();
+                    let full_contracts = has_contracts && self.loop_contracts_active();
                     let itmp = self.tmp_name("fi");
-                    lines.push(Self::line(
-                        depth,
-                        &format!(
-                            "for (int64_t {} = 0; {} < {}; {}++) {{",
-                            itmp, itmp, ltmp, itmp
-                        ),
-                    ));
+                    if full_contracts {
+                        lines.push(Self::line(depth, &format!("int64_t {} = 0;", itmp)));
+                        lines.push(Self::line(depth, &format!("(void){};", itmp)));
+                    }
+                    let first_tmp = if full_contracts {
+                        // Loop bindings are in scope for invariants/decreases;
+                        // declare them before the loop header so entry checks
+                        // can reference them (initialized to zero).
+                        if let Some(loc) = local {
+                            let lty = self.local_type(*loc);
+                            if lty != IrType::Unit && lty != IrType::Never {
+                                let name = self.local_c_name(*loc);
+                                let cty = self.c_type(lty);
+                                let z = self.zero_value(lty);
+                                lines.push(Self::line(depth, &format!("{} {} = {};", cty, name, z)));
+                                lines.push(Self::line(depth, &format!("(void){};", name)));
+                            }
+                        }
+                        if let Some(iloc) = index_local {
+                            let ity = self.local_type(*iloc);
+                            if ity != IrType::Unit && ity != IrType::Never {
+                                let name = self.local_c_name(*iloc);
+                                let cty = self.c_type(ity);
+                                lines.push(Self::line(depth, &format!("{} {} = 0;", cty, name)));
+                                lines.push(Self::line(depth, &format!("(void){};", name)));
+                            }
+                        }
+                        match &contracts.decreases {
+                            Some(dec) => Some(self.emit_decreases_decl(dec, depth, lines)),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if full_contracts {
+                        lines.push(Self::line(depth, "for (;;) {"));
+                    } else {
+                        lines.push(Self::line(
+                            depth,
+                            &format!(
+                                "for (int64_t {} = 0; {} < {}; {}++) {{",
+                                itmp, itmp, ltmp, itmp
+                            ),
+                        ));
+                    }
+                    if full_contracts {
+                        self.emit_loop_invariant_checks(&contracts.invariants, depth + 1, lines);
+                        if let (Some(dec), Some(first)) = (&contracts.decreases, &first_tmp) {
+                            self.emit_decreases_entry(dec, first, depth + 1, lines);
+                        }
+                        lines.push(Self::line(
+                            depth + 1,
+                            &format!("if (!({} < {})) break;", itmp, ltmp),
+                        ));
+                    }
                     if let Some(loc) = local {
                         let lty = self.local_type(*loc);
                         if lty != IrType::Unit && lty != IrType::Never {
                             let name = self.local_c_name(*loc);
                             let cty = self.c_type(lty);
-                            lines.push(Self::line(depth + 1, &format!("{} {};", cty, name)));
+                            if !full_contracts {
+                                lines.push(Self::line(depth + 1, &format!("{} {};", cty, name)));
+                            }
                             if matches!(lty, IrType::Ref(_)) || *by_ref {
                                 if matches!(lty, IrType::Ref(_)) {
                                     lines.push(Self::line(
@@ -3427,16 +3983,47 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                         if ity != IrType::Unit && ity != IrType::Never {
                             let name = self.local_c_name(*iloc);
                             let cty = self.c_type(ity);
-                            lines.push(Self::line(
-                                depth + 1,
-                                &format!("{} {} = ({}){};", cty, name, cty, itmp),
-                            ));
+                            if full_contracts {
+                                lines.push(Self::line(
+                                    depth + 1,
+                                    &format!("{} = ({}){};", name, cty, itmp),
+                                ));
+                            } else {
+                                lines.push(Self::line(
+                                    depth + 1,
+                                    &format!("{} {} = ({}){};", cty, name, cty, itmp),
+                                ));
+                            }
                             lines.push(Self::line(depth + 1, &format!("(void){};", name)));
                         }
                     }
-                    self.continue_labels.push(None);
-                    self.emit_loop_body(body, depth + 1, lines);
-                    self.continue_labels.pop();
+                    if full_contracts {
+                        let cont_label = self.tmp_name("cont");
+                        self.continue_labels.push(Some(cont_label.clone()));
+                        self.emit_loop_body(body, depth + 1, lines);
+                        self.continue_labels.pop();
+                        lines.push(Self::line(depth + 1, &format!("if (0) goto {};", cont_label)));
+                        lines.push(Self::line(depth + 1, &format!("{}: ;", cont_label)));
+                        lines.push(Self::line(depth + 1, &format!("{}++;", itmp)));
+                        if let Some(iloc) = index_local {
+                            let ity = self.local_type(*iloc);
+                            if ity != IrType::Unit && ity != IrType::Never {
+                                let name = self.local_c_name(*iloc);
+                                let cty = self.c_type(ity);
+                                lines.push(Self::line(
+                                    depth + 1,
+                                    &format!("{} = ({}){};", name, cty, itmp),
+                                ));
+                            }
+                        }
+                        if let Some(dec) = &contracts.decreases {
+                            self.emit_decreases_next(dec, depth + 1, lines);
+                        }
+                    } else {
+                        self.continue_labels.push(None);
+                        self.emit_loop_body(body, depth + 1, lines);
+                        self.continue_labels.pop();
+                    }
                     lines.push(Self::line(depth, "}"));
                 }
             }
@@ -3526,10 +4113,26 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 }
                 lines.push(Self::line(depth, "}"));
             }
-            IrStmt::WhileLet { pat, scrut, body, span } => {
+            IrStmt::WhileLet { pat, scrut, body, contracts, span } => {
                 let _ = span;
+                let has_contracts = !contracts.invariants.is_empty() || contracts.decreases.is_some();
+                let full_contracts = has_contracts && self.loop_contracts_active();
+                let first_tmp = if full_contracts {
+                    match &contracts.decreases {
+                        Some(dec) => Some(self.emit_decreases_decl(dec, depth, lines)),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 lines.push(Self::line(depth, "for (;;) {"));
                 let d = depth + 1;
+                if full_contracts {
+                    self.emit_loop_invariant_checks(&contracts.invariants, d, lines);
+                    if let (Some(dec), Some(first)) = (&contracts.decreases, &first_tmp) {
+                        self.emit_decreases_entry(dec, first, d, lines);
+                    }
+                }
                 let sv = self.emit_expr(scrut, d);
                 lines.extend(sv.pre);
                 let scty = self.c_type(scrut.ty);
@@ -3541,11 +4144,61 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 let mut bind_lines = Vec::new();
                 self.emit_pattern_binds(pat, &sname, scrut.ty, 0, d, &mut bind_lines);
                 lines.extend(bind_lines);
-                self.continue_labels.push(None);
-                self.emit_loop_body(body, d, lines);
-                self.continue_labels.pop();
+                if full_contracts {
+                    let cont_label = self.tmp_name("cont");
+                    self.continue_labels.push(Some(cont_label.clone()));
+                    self.emit_loop_body(body, d, lines);
+                    self.continue_labels.pop();
+                    lines.push(Self::line(d, &format!("if (0) goto {};", cont_label)));
+                    lines.push(Self::line(d, &format!("{}: ;", cont_label)));
+                    if let Some(dec) = &contracts.decreases {
+                        self.emit_decreases_next(dec, d, lines);
+                    }
+                } else {
+                    self.continue_labels.push(None);
+                    self.emit_loop_body(body, d, lines);
+                    self.continue_labels.pop();
+                }
                 lines.push(Self::line(depth, "}"));
             }
+            IrStmt::ContractCheck { id, cond, span } => {
+                let _ = span;
+                let gate = self.prog.contracts.get(*id as usize).map(|c| c.gate);
+                if self.contract_check_active(gate) {
+                    let cv = self.emit_pure_contract_expr(cond, depth);
+                    lines.extend(cv.pre);
+                    lines.push(Self::line(depth, &format!("LEVY_CHECK({}u, ({}));", id, cv.code)));
+                }
+            }
+            IrStmt::ContractSnapshot { local, init, span } => {
+                let _ = span;
+                if self.opts.contract_mode == ContractMode::Full {
+                    let ty = self.local_type(*local);
+                    let name = self.local_c_name(*local);
+                    if ty != IrType::Unit && ty != IrType::Never {
+                        let e = self.emit_pure_contract_expr(init, depth);
+                        lines.extend(e.pre);
+                        let val = self.convert_code(ty, init.ty, &e.code);
+                        lines.push(Self::line(depth, &format!("{} {} = {};", self.c_type(ty), name, val)));
+                        lines.push(Self::line(depth, &format!("(void){};", name)));
+                    }
+                }
+            }
+            IrStmt::Assert { id, cond, span } => {
+                let _ = span;
+                let cv = self.emit_pure_contract_expr(cond, depth);
+                lines.extend(cv.pre);
+                lines.push(Self::line(depth, &format!("if (LEVY_CONTRACT_UNLIKELY(!({}))) levy_contract_fail({}u);", cv.code, id)));
+            }
+        }
+    }
+
+    fn contract_check_active(&self, gate: Option<levy_ir::IrCheckGate>) -> bool {
+        match (self.opts.contract_mode, gate) {
+            (ContractMode::Off, _) => false,
+            (ContractMode::Requires, Some(levy_ir::IrCheckGate::Requires)) => true,
+            (ContractMode::Requires, _) => false,
+            (ContractMode::Full, _) => true,
         }
     }
 
@@ -4175,13 +4828,13 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                             ),
                         ));
                         if self.cur_ret == IrType::Unit || self.cur_ret == IrType::Never {
-                            self.emit_cleanup_and_return(depth + 1, &mut pre, None);
+                            self.emit_cleanup_and_return(depth + 1, &mut pre, None, false);
                         } else {
                             let cty = self.c_type(self.cur_ret);
                             let z = self.zero_value(self.cur_ret);
                             let rr = self.tmp_name("optret");
                             pre.push(Self::line(depth + 1, &format!("{cty} {rr} = {z};")));
-                            self.emit_cleanup_and_return(depth + 1, &mut pre, Some(rr.clone()));
+                            self.emit_cleanup_and_return(depth + 1, &mut pre, Some(rr.clone()), false);
                         }
                         pre.push(Self::line(depth, "}"));
                         if e.ty == IrType::Unit || e.ty == IrType::Never {
@@ -4208,7 +4861,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                             ),
                         ));
                         if self.cur_ret == IrType::Unit || self.cur_ret == IrType::Never {
-                            self.emit_cleanup_and_return(depth + 1, &mut pre, None);
+                            self.emit_cleanup_and_return(depth + 1, &mut pre, None, false);
                         } else {
                             let cty = self.c_type(self.cur_ret);
                             let z = self.zero_value(self.cur_ret);
@@ -4230,7 +4883,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                                     ),
                                 ));
                             }
-                            self.emit_cleanup_and_return(depth + 1, &mut pre, Some(rr.clone()));
+                            self.emit_cleanup_and_return(depth + 1, &mut pre, Some(rr.clone()), false);
                         }
                         pre.push(Self::line(depth, "}"));
                         if e.ty == IrType::Unit || e.ty == IrType::Never {
@@ -4380,12 +5033,12 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 }
                 self.emit_bail_check(depth, &mut pre);
                 if self.cur_ret == IrType::Unit || self.cur_ret == IrType::Never {
-                    self.emit_cleanup_and_return(depth, &mut pre, None);
+                    self.emit_cleanup_and_return(depth, &mut pre, None, true);
                 } else {
                     let z = self.zero_value(self.cur_ret);
                     let rr = self.tmp_name("bailret");
                     pre.push(Self::line(depth, &format!("{} {} = {};", self.c_type(self.cur_ret), rr, z)));
-                    self.emit_cleanup_and_return(depth, &mut pre, Some(rr.clone()));
+                    self.emit_cleanup_and_return(depth, &mut pre, Some(rr.clone()), true);
                 }
                 "0".to_string()
             }
@@ -4414,7 +5067,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     pre.push(Self::line(depth, &format!("{} {} = {};", self.c_type(ret_ty), rr, z)));
                     ret_tmp = Some(rr);
                 }
-                self.emit_cleanup_and_return(depth, &mut pre, ret_tmp);
+                self.emit_cleanup_and_return(depth, &mut pre, ret_tmp, false);
                 "0".to_string()
             }
             IrExprKind::JumpBreak => {
@@ -4431,8 +5084,85 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 }
                 "0".to_string()
             }
+            IrExprKind::Quant { is_forall, var, lo, hi, hi_inclusive, body } => {
+                self.emit_quant(*is_forall, *var, lo, hi, *hi_inclusive, body, depth, &mut pre)
+            }
         };
         Emit { pre, code, ty: e.ty }
+    }
+
+    fn emit_quant(
+        &mut self,
+        is_forall: bool,
+        var: u32,
+        lo: &IrExpr,
+        hi: &IrExpr,
+        hi_inclusive: bool,
+        body: &IrExpr,
+        depth: usize,
+        pre: &mut Vec<String>,
+    ) -> String {
+        let lo_v = self.emit_expr(lo, depth);
+        pre.extend(lo_v.pre);
+        let hi_v = self.emit_expr(hi, depth);
+        pre.extend(hi_v.pre);
+        let body_v = self.emit_expr(body, depth + 2);
+        let cty = self.c_type(self.local_type(var));
+        let vname = self.local_c_name(var);
+        let qres = self.tmp_name("quant");
+        let hi_tmp = self.tmp_name("qhi");
+        let qb = self.tmp_name("qb");
+        pre.push(Self::line(
+            depth,
+            &format!("bool {} = {};", qres, if is_forall { "true" } else { "false" }),
+        ));
+        pre.push(Self::line(depth, "{"));
+        pre.push(Self::line(
+            depth + 1,
+            &format!("{} {} = ({})({});", cty, vname, cty, lo_v.code),
+        ));
+        pre.push(Self::line(
+            depth + 1,
+            &format!("{} {} = ({})({});", cty, hi_tmp, cty, hi_v.code),
+        ));
+        pre.push(Self::line(depth + 1, "for (;;) {"));
+        let cmp = if hi_inclusive { "<=" } else { "<" };
+        pre.push(Self::line(
+            depth + 2,
+            &format!("if (!({} {} {})) break;", vname, cmp, hi_tmp),
+        ));
+        let mut body_pre = body_v.pre;
+        for ln in body_pre.drain(..) {
+            pre.push(ln);
+        }
+        pre.push(Self::line(
+            depth + 2,
+            &format!("bool {} = ({});", qb, body_v.code),
+        ));
+        if is_forall {
+            pre.push(Self::line(
+                depth + 2,
+                &format!("if (!{}) {{ {} = false; break; }}", qb, qres),
+            ));
+        } else {
+            pre.push(Self::line(
+                depth + 2,
+                &format!("if ({}) {{ {} = true; break; }}", qb, qres),
+            ));
+        }
+        if hi_inclusive {
+            pre.push(Self::line(
+                depth + 2,
+                &format!("if ({} == {}) break;", vname, hi_tmp),
+            ));
+        }
+        pre.push(Self::line(
+            depth + 2,
+            &format!("{} = ({})({} + 1);", vname, cty, vname),
+        ));
+        pre.push(Self::line(depth + 1, "}"));
+        pre.push(Self::line(depth, "}"));
+        qres
     }
 
     fn emit_if_expr(

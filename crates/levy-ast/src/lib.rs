@@ -297,6 +297,7 @@ pub struct ContractClause {
     pub kind: ContractKind,
     pub target: Option<ErrorTarget>,
     pub expr: NodeId,
+    pub expr_span: Span,
     pub span: Span,
     pub keyword_span: Span,
 }
@@ -305,6 +306,7 @@ pub struct ContractClause {
 pub struct LoopContract {
     pub kind: LoopContractKind,
     pub expr: NodeId,
+    pub expr_span: Span,
     pub span: Span,
     pub keyword_span: Span,
 }
@@ -397,7 +399,7 @@ pub enum TypeNode {
     ErrorUnion { ok: NodeId, err: NodeId },
     Tuple { elems: Vec<NodeId> },
     Fn { params: Vec<NodeId>, ret: Option<NodeId> },
-    Refinement { name: Name, ty: NodeId, pred: NodeId },
+    Refinement { name: Name, ty: NodeId, pred: NodeId, pred_span: Span },
     Handle { inner: NodeId },
 }
 
@@ -1035,7 +1037,7 @@ fn dump_type(ast: &Ast, t: &TypeNode, depth: usize, out: &mut String) {
                 dump_node(ast, *r, depth + 1, out);
             }
         }
-        TypeNode::Refinement { name, ty, pred } => {
+        TypeNode::Refinement { name, ty, pred, .. } => {
             out.push_str(&format!("Type Refinement {}\n", name.text));
             dump_node(ast, *ty, depth + 1, out);
             dump_node(ast, *pred, depth + 1, out);

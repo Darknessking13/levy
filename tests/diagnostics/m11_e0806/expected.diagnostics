@@ -1,0 +1,7 @@
+error[E0806]: `spec fn` `is_pos_spec` cannot be called from runtime code
+ --> input.levy:5:13
+  |
+5 |         if !is_pos_spec(a[i]) {
+  |             ^^^^^^^^^^^^^^^^^ contract-only function
+  |
+  = note: `spec fn` bodies are erased from the binary; use a `pure fn` for runtime checks (§12.3)

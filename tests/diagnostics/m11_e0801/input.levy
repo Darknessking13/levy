@@ -1,0 +1,16 @@
+import std::io;
+
+fn log_write(s: [:]const u8) -> i64 {
+    io::println(s);
+    return 1;
+}
+
+fn f() -> i64
+    ensures log_write("done") > 0
+{
+    return 1;
+}
+
+fn main() {
+    let x = f();
+}

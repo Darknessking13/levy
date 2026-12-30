@@ -5,6 +5,7 @@
 use levy_ast::{AssignOp, BinOp, UnaryOp};
 use levy_diag::{Diagnostic, Span};
 use std::collections::{HashMap, HashSet};
+use levy_ast::Purity;
 use levy_sema::types::{
     BuiltinKind, CheckedProgram, DefKind, FnInfo, IntTy, LocalId, Resolution, Ty,
 };
@@ -261,6 +262,76 @@ pub struct IrParam {
     pub ty: IrType,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrContractKind {
+    Requires,
+    Ensures,
+    EnsuresErr,
+    Invariant,
+    Decreases,
+    Refinement,
+    Assert,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrCheckGate {
+    /// Checked in `requires` and `full` modes (preconditions + parameter refinements).
+    Requires,
+    /// Checked only in `full` mode.
+    Full,
+    /// Assertions are always active, even in `off` mode (C14).
+    Assert,
+}
+
+#[derive(Clone, Debug)]
+pub struct IrContract {
+    pub fn_name: String,
+    pub expr: String,
+    pub span: Span,
+    pub kind: IrContractKind,
+    pub gate: IrCheckGate,
+}
+
+#[derive(Clone, Debug)]
+pub struct IrPostCheck {
+    pub id: u32,
+    pub cond: IrExpr,
+    /// For `ensures_err Enum.Variant`, the error enum variant index to match.
+    pub target_variant: Option<u32>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct IrLoopCheck {
+    pub id: u32,
+    pub cond: IrExpr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct IrDecreases {
+    pub id_ge: u32,
+    pub id_lt: u32,
+    pub measure: IrExpr,
+    pub prev_local: u32,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IrLoopContracts {
+    pub invariants: Vec<IrLoopCheck>,
+    pub decreases: Option<IrDecreases>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IrFunctionContracts {
+    pub result_local: Option<u32>,
+    pub err_local: Option<u32>,
+    pub ensures: Vec<IrPostCheck>,
+    pub ensures_err: Vec<IrPostCheck>,
+    pub return_refinements: Vec<IrPostCheck>,
+}
+
 #[derive(Clone, Debug)]
 pub struct IrFunction {
     pub def_id: u32,
@@ -279,6 +350,7 @@ pub struct IrFunction {
     pub temp_stack: u32,
     pub ret_stack_param: bool,
     pub nrvo_local: Option<u32>,
+    pub contracts: IrFunctionContracts,
 }
 
 #[derive(Clone, Debug)]
@@ -297,14 +369,15 @@ pub enum IrStmt {
     Assign { local: u32, op: AssignOp, rhs: IrExpr, span: Span },
     Expr { expr: IrExpr, span: Span },
     Return { expr: Option<IrExpr>, span: Span },
-    While { cond: IrExpr, body: IrBlock, span: Span },
-    ForRange { local: u32, start: IrExpr, end: IrExpr, inclusive: bool, body: IrBlock, span: Span },
+    While { cond: IrExpr, body: IrBlock, contracts: IrLoopContracts, span: Span },
+    ForRange { local: u32, start: IrExpr, end: IrExpr, inclusive: bool, body: IrBlock, contracts: IrLoopContracts, span: Span },
     ForEach {
         local: Option<u32>,
         index_local: Option<u32>,
         iter: IrExpr,
         body: IrBlock,
         by_ref: bool,
+        contracts: IrLoopContracts,
         span: Span,
     },
     Loop { body: IrBlock, span: Span },
@@ -314,7 +387,13 @@ pub enum IrStmt {
     Defer { id: u32, body: IrBlock, span: Span },
     Guard { pat: IrPattern, scrut: IrExpr, else_block: IrBlock, span: Span },
     GuardCond { cond: IrExpr, else_block: Option<IrBlock>, span: Span },
-    WhileLet { pat: IrPattern, scrut: IrExpr, body: IrBlock, span: Span },
+    WhileLet { pat: IrPattern, scrut: IrExpr, body: IrBlock, contracts: IrLoopContracts, span: Span },
+    /// A contract/refinement runtime check site (`id` indexes `IrProgram::contracts`).
+    ContractCheck { id: u32, cond: IrExpr, span: Span },
+    /// An `old(...)` snapshot local initialization (skipped outside `full`).
+    ContractSnapshot { local: u32, init: IrExpr, span: Span },
+    /// Statement-level `assert`, always active (C14).
+    Assert { id: u32, cond: IrExpr, span: Span },
 }
 
 impl IrStmt {
@@ -334,7 +413,10 @@ impl IrStmt {
             | IrStmt::Defer { span, .. }
             | IrStmt::Guard { span, .. }
             | IrStmt::GuardCond { span, .. }
-            | IrStmt::WhileLet { span, .. } => *span,
+            | IrStmt::WhileLet { span, .. }
+            | IrStmt::ContractCheck { span, .. }
+            | IrStmt::ContractSnapshot { span, .. }
+            | IrStmt::Assert { span, .. } => *span,
         }
     }
 }
@@ -423,6 +505,15 @@ pub enum IrExprKind {
     JumpReturn { expr: Option<Box<IrExpr>> },
     JumpBreak,
     JumpContinue,
+    /// Bounded `forall`/`exists` over an integer range (general contracts only).
+    Quant {
+        is_forall: bool,
+        var: u32,
+        lo: Box<IrExpr>,
+        hi: Box<IrExpr>,
+        hi_inclusive: bool,
+        body: Box<IrExpr>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -433,6 +524,7 @@ pub struct IrProgram {
     pub aggregates: Vec<IrAgg>,
     pub refs: Vec<IrRef>,
     pub n_stacks: usize,
+    pub contracts: Vec<IrContract>,
 }
 
 impl IrProgram {
@@ -447,6 +539,14 @@ impl IrProgram {
 pub fn dump_ir(prog: &IrProgram) -> String {
     let mut out = String::new();
     out.push_str("IrProgram\n");
+    if !prog.contracts.is_empty() {
+        for (i, c) in prog.contracts.iter().enumerate() {
+            out.push_str(&format!(
+                "  contract#{} fn={} kind={:?} gate={:?} expr={}\n",
+                i, c.fn_name, c.kind, c.gate, c.expr
+            ));
+        }
+    }
     for f in &prog.functions {
         out.push_str(&format!(
             "  fn {} [{}]({}) -> {:?}{}\n",
@@ -574,6 +674,15 @@ fn dump_stmt(s: &IrStmt, depth: usize, out: &mut String) {
             ind(depth, out);
             out.push_str("}\n");
         }
+        IrStmt::ContractCheck { id, cond, .. } => {
+            out.push_str(&format!("contract#{} {}\n", id, dump_expr_inline(cond)));
+        }
+        IrStmt::ContractSnapshot { local, init, .. } => {
+            out.push_str(&format!("snapshot l{} = {}\n", local, dump_expr_inline(init)));
+        }
+        IrStmt::Assert { id, cond, .. } => {
+            out.push_str(&format!("assert#{} {}\n", id, dump_expr_inline(cond)));
+        }
     }
 }
 
@@ -697,6 +806,15 @@ fn dump_expr_inline(e: &IrExpr) -> String {
         IrExprKind::JumpReturn { expr } => format!("jump_return({})", expr.as_ref().map(|e| dump_expr_inline(e)).unwrap_or_default()),
         IrExprKind::JumpBreak => "jump_break".to_string(),
         IrExprKind::JumpContinue => "jump_continue".to_string(),
+        IrExprKind::Quant { is_forall, var, lo, hi, hi_inclusive, body } => format!(
+            "{} l{} in {}..{}{}: {}",
+            if *is_forall { "forall" } else { "exists" },
+            var,
+            dump_expr_inline(lo),
+            dump_expr_inline(hi),
+            if *hi_inclusive { "=" } else { "" },
+            dump_expr_inline(body)
+        ),
     }
 }
 
@@ -747,6 +865,13 @@ struct Lower<'a> {
     scope_stack_stack: Vec<Vec<u32>>,
     current_fn_has_ret_stack: bool,
     next_defer_id: u32,
+    current_fn_name: String,
+    contracts: Vec<IrContract>,
+    current_contracts: IrFunctionContracts,
+    cur_result_local: Option<u32>,
+    cur_err_local: Option<u32>,
+    old_map: HashMap<levy_ast::NodeId, u32>,
+    local_remap: HashMap<levy_sema::types::LocalId, u32>,
 }
 
 pub const RET_DST_STACK: u32 = u32::MAX;
@@ -804,6 +929,13 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         scope_stack_stack: Vec::new(),
         current_fn_has_ret_stack: false,
         next_defer_id: 0,
+        current_fn_name: String::new(),
+        contracts: Vec::new(),
+        current_contracts: IrFunctionContracts::default(),
+        cur_result_local: None,
+        cur_err_local: None,
+        old_map: HashMap::new(),
+        local_remap: HashMap::new(),
     };
     l.check_value_cycles();
     if !l.diags.is_empty() {
@@ -815,6 +947,7 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
                 aggregates: Vec::new(),
                 refs: Vec::new(),
                 n_stacks: 1,
+                contracts: Vec::new(),
             },
             l.diags,
         );
@@ -830,6 +963,11 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         if fn_info.body.is_none() {
             continue;
         }
+        if fn_info.purity == Purity::Spec {
+            // `spec fn` never gets a standalone symbol; bodies are inlined into
+            // contract checks at check sites (M11 §12.3).
+            continue;
+        }
         if let Some(func) = l.lower_fn(i as u32, def.module, def.node, &fn_info) {
             functions.push(func);
         }
@@ -843,6 +981,7 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
             aggregates: l.aggregates,
             refs: l.refs,
             n_stacks: l.plan.n_stacks as usize,
+            contracts: l.contracts,
         },
         l.diags,
     )
@@ -1570,12 +1709,135 @@ impl<'a> Lower<'a> {
             self.ensure_local_with_ty(p.local.0, t, &name, decl_span, true, fn_node.0);
             params.push(IrParam { local: p.local.0, ty: t });
         }
+        self.current_fn_name = info
+            .contract_name
+            .clone()
+            .unwrap_or_else(|| info.name.clone());
+        self.current_contracts = IrFunctionContracts::default();
+        self.cur_result_local = None;
+        self.cur_err_local = None;
+        self.old_map.clear();
+        self.local_remap.clear();
+        let decl_contracts = match self.checked.loaded.modules[module].ast.kind(fn_node).clone() {
+            levy_ast::NodeKind::Fn(d) => d.contracts.clone(),
+            _ => Vec::new(),
+        };
+        let has_ensures = decl_contracts.iter().any(|c| c.kind == levy_ast::ContractKind::Ensures);
+        let has_ensures_err = decl_contracts.iter().any(|c| c.kind == levy_ast::ContractKind::EnsuresErr);
+        let result_ty = match info.ret.strip_refined() {
+            Ty::ErrorUnion(ok, _) => (**ok).clone(),
+            Ty::Optional(inner) => (**inner).clone(),
+            _ => info.ret.clone(),
+        };
+        let err_ty = match info.ret.strip_refined() {
+            Ty::ErrorUnion(_, e) => Some((**e).clone()),
+            Ty::Optional(_) => Some(Ty::Unit),
+            Ty::Unit | Ty::Never | Ty::Error => None,
+            other => Some(other.clone()),
+        };
+        let ret_refinement = match &info.ret {
+            Ty::Refined(_, rid) => Some(*rid),
+            _ => None,
+        };
+        let mut prelude: Vec<IrStmt> = Vec::new();
+        if has_ensures || ret_refinement.is_some() {
+            let Some(rty) = self.ir_type(&result_ty, info.signature_span) else { return None };
+            let lid = self.new_synthetic_local(rty, "__result", info.signature_span);
+            self.cur_result_local = Some(lid);
+            self.current_contracts.result_local = Some(lid);
+            prelude.push(IrStmt::Let { local: lid, init: None, span: info.signature_span });
+        }
+        if has_ensures_err {
+            if let Some(et) = &err_ty {
+                if let Some(eity) = self.ir_type(et, info.signature_span) {
+                    if !matches!(eity, IrType::Unit | IrType::Never) {
+                        let lid = self.new_synthetic_local(eity, "__err", info.signature_span);
+                        self.cur_err_local = Some(lid);
+                        self.current_contracts.err_local = Some(lid);
+                        prelude.push(IrStmt::Let { local: lid, init: None, span: info.signature_span });
+                    }
+                }
+            }
+        }
+        // Parameter refinements, in declaration order.
+        for p in &info.params {
+            if let Ty::Refined(_, rid) = &p.ty {
+                let (cond, text, _, _cspan) = match self.lower_refinement_pred(*rid, p.local) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let id = self.add_contract(
+                    &self.current_fn_name.clone(),
+                    text,
+                    p.span,
+                    IrContractKind::Refinement,
+                    IrCheckGate::Requires,
+                );
+                prelude.push(IrStmt::ContractCheck { id, cond, span: p.span });
+            }
+        }
+        // Preconditions (`requires`) in source order.
+        for c in &decl_contracts {
+            if c.kind != levy_ast::ContractKind::Requires {
+                continue;
+            }
+            let ast = &self.checked.loaded.modules[module].ast;
+            let span = ast.span(c.expr);
+            let cond = match self.lower_contract_expr(module, c.expr) {
+                Some(x) => x,
+                None => return None,
+            };
+            let text = self.contract_text_span(module, c.expr_span);
+            let id = self.add_contract(
+                &self.current_fn_name.clone(),
+                text,
+                c.span,
+                IrContractKind::Requires,
+                IrCheckGate::Requires,
+            );
+            prelude.push(IrStmt::ContractCheck { id, cond, span });
+        }
+        // `old(...)` snapshots, in source order of clauses, only used in postconditions.
+        let mut old_calls: Vec<levy_ast::NodeId> = Vec::new();
+        for c in &decl_contracts {
+            if matches!(c.kind, levy_ast::ContractKind::Ensures | levy_ast::ContractKind::EnsuresErr) {
+                self.collect_old_calls(module, c.expr, &mut old_calls);
+            }
+        }
+        let mut snap_items: Vec<(levy_ast::NodeId, u32, levy_ast::NodeId, Ty, Span)> = Vec::new();
+        let mut old_by_text: HashMap<String, u32> = HashMap::new();
+        for old_node in old_calls {
+            let ast = &self.checked.loaded.modules[module].ast;
+            let arg = match ast.expr(old_node).clone() {
+                levy_ast::ExprKind::Call { args, .. } if !args.is_empty() => args[0],
+                _ => continue,
+            };
+            let span = ast.span(old_node);
+            let arg_text = self.contract_text(module, arg);
+            if let Some(&local) = old_by_text.get(&arg_text) {
+                self.old_map.insert(old_node, local);
+                continue;
+            }
+            let arg_ty = self.checked.node_ty(module, arg).clone();
+            let Some(irty) = self.ir_type(&arg_ty, span) else { return None };
+            let local = self.new_synthetic_local(irty, "__old", span);
+            self.old_map.insert(old_node, local);
+            old_by_text.insert(arg_text, local);
+            snap_items.push((old_node, local, arg, arg_ty, span));
+        }
+        for (_old_node, local, arg, arg_ty, span) in snap_items {
+            let init = match self.lower_expr_as(module, arg, &arg_ty) {
+                Some(x) => x,
+                None => return None,
+            };
+            prelude.push(IrStmt::ContractSnapshot { local, init, span });
+        }
         self.current_ret_ty = Some(info.ret.clone());
         let saved_dest = self.dest_stack;
         if ret_stack_param {
             self.dest_stack = Some(RET_DST_STACK);
         }
-        let body = info.body.map(|b| {
+        let mut body = info.body.map(|b| {
             let mut blk = self.lower_block(module, b);
             if let Some(tail_node) = self
                 .checked
@@ -1601,6 +1863,89 @@ impl<'a> Lower<'a> {
             }
             blk
         });
+        // Postconditions are emitted after the body so contract table IDs follow
+        // loop contract entries (LEVY_SPEC §9.12 table order).
+        for c in &decl_contracts {
+            match c.kind {
+                levy_ast::ContractKind::Ensures => {
+                    let ast = &self.checked.loaded.modules[module].ast;
+                    let span = ast.span(c.expr);
+                    let cond = match self.lower_contract_expr(module, c.expr) {
+                        Some(x) => x,
+                        None => return None,
+                    };
+                    let text = self.contract_text_span(module, c.expr_span);
+                    let id = self.add_contract(
+                        &self.current_fn_name.clone(),
+                        text,
+                        c.span,
+                        IrContractKind::Ensures,
+                        IrCheckGate::Full,
+                    );
+                    self.current_contracts.ensures.push(IrPostCheck { id, cond, target_variant: None, span });
+                }
+                levy_ast::ContractKind::EnsuresErr => {
+                    let ast = &self.checked.loaded.modules[module].ast;
+                    let span = ast.span(c.expr);
+                    let cond = match self.lower_contract_expr(module, c.expr) {
+                        Some(x) => x,
+                        None => return None,
+                    };
+                    let text = self.contract_text_span(module, c.expr_span);
+                    let variant = match (&c.target, &err_ty) {
+                        (Some(levy_ast::ErrorTarget::Named { variant: Some(v), .. }), Some(et)) => {
+                            match et.strip_refined() {
+                                Ty::Enum { def, .. } => match self.checked.def(*def).kind.clone() {
+                                    DefKind::Enum(info_e) => {
+                                        info_e.variants.iter().position(|x| x.name == v.text).map(|i| i as u32)
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let id = self.add_contract(
+                        &self.current_fn_name.clone(),
+                        text,
+                        c.span,
+                        IrContractKind::EnsuresErr,
+                        IrCheckGate::Full,
+                    );
+                    self.current_contracts.ensures_err.push(IrPostCheck { id, cond, target_variant: variant, span });
+                }
+                levy_ast::ContractKind::Requires => {}
+            }
+        }
+        if let Some(rid) = ret_refinement {
+            if let Some(dest) = self.cur_result_local {
+                let (cond, text, _m, _cspan) = match self.lower_refinement_pred_named(rid, LocalId(dest), "result") {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let id = self.add_contract(
+                    &self.current_fn_name.clone(),
+                    text,
+                    info.signature_span,
+                    IrContractKind::Refinement,
+                    IrCheckGate::Full,
+                );
+                self.current_contracts.return_refinements.push(IrPostCheck {
+                    id,
+                    cond,
+                    target_variant: None,
+                    span: info.signature_span,
+                });
+            }
+        }
+        if let Some(blk) = body.as_mut() {
+            if !prelude.is_empty() {
+                let mut all = prelude;
+                all.extend(blk.stmts.drain(..));
+                blk.stmts = all;
+            }
+        }
         self.dest_stack = saved_dest;
         self.current_ret_ty = None;
         self.current_nrvo_local = None;
@@ -1629,6 +1974,7 @@ impl<'a> Lower<'a> {
             temp_stack,
             ret_stack_param,
             nrvo_local,
+            contracts: self.current_contracts.clone(),
         })
     }
 
@@ -2031,6 +2377,415 @@ impl<'a> Lower<'a> {
         id
     }
 
+    fn contract_text(&self, module: usize, node: levy_ast::NodeId) -> String {
+        let ast = &self.checked.loaded.modules[module].ast;
+        self.contract_text_span(module, ast.span(node))
+    }
+
+    fn contract_text_span(&self, module: usize, span: Span) -> String {
+        let src = &self.checked.modules[module].source_text;
+        let start = (span.start as usize).min(src.len());
+        let end = (span.end as usize).min(src.len()).max(start);
+        src[start..end].trim().to_string()
+    }
+
+    fn add_contract(
+        &mut self,
+        fn_name: &str,
+        expr: String,
+        span: Span,
+        kind: IrContractKind,
+        gate: IrCheckGate,
+    ) -> u32 {
+        let id = self.contracts.len() as u32;
+        self.contracts.push(IrContract {
+            fn_name: fn_name.to_string(),
+            expr,
+            span,
+            kind,
+            gate,
+        });
+        id
+    }
+
+    fn lower_contract_expr(&mut self, module: usize, node: levy_ast::NodeId) -> Option<IrExpr> {
+        let ty = self.checked.node_ty(module, node).clone();
+        let e = self.lower_expr(module, node)?;
+        let span = self.checked.loaded.modules[module].ast.span(node);
+        self.coerce_to(module, e, &ty, &Ty::Bool, span)
+    }
+
+    fn lower_refinement_pred(
+        &mut self,
+        rid: u32,
+        dest_local: LocalId,
+    ) -> Option<(IrExpr, String, usize, Span)> {
+        let dest_name = self.checked.locals.get(dest_local.0 as usize)
+            .map(|l| l.name.clone())
+            .or_else(|| self.locals.iter().find(|l| l.id == dest_local.0).map(|l| l.name.clone()))
+            .unwrap_or_else(|| "result".to_string());
+        self.lower_refinement_pred_named(rid, dest_local, &dest_name)
+    }
+
+    fn lower_refinement_pred_named(
+        &mut self,
+        rid: u32,
+        dest_local: LocalId,
+        dest_name: &str,
+    ) -> Option<(IrExpr, String, usize, Span)> {
+        let info = self.checked.refinements.get(rid as usize)?.clone();
+        let saved_map = std::mem::take(&mut self.local_remap);
+        self.local_remap.insert(info.bound_local, dest_local.0);
+        let pred_ty = self.checked.node_ty(info.module, info.pred).clone();
+        let expr = self.lower_expr(info.module, info.pred);
+        self.local_remap = saved_map;
+        let expr = expr?;
+        let span = info.span;
+        let expr = self.coerce_to(info.module, expr, &pred_ty, &Ty::Bool, span)?;
+        let text = self.rename_ident_in_source_span(info.module, info.pred_span, &info.var_name, dest_name);
+        Some((expr, text, info.module, span))
+    }
+
+    fn wrap_refined_expr(
+        &mut self,
+        _module: usize,
+        value: IrExpr,
+        rid: u32,
+        dest_name: &str,
+        span: Span,
+    ) -> Option<IrExpr> {
+        let val_ty = value.ty;
+        let tmp = self.new_synthetic_local(val_ty, &format!("__ref_{}", dest_name), span);
+        let (cond, text, _m, _cspan) = self.lower_refinement_pred_named(rid, LocalId(tmp), dest_name)?;
+        let id = self.add_contract(
+            &self.current_fn_name.clone(),
+            text,
+            span,
+            IrContractKind::Refinement,
+            IrCheckGate::Full,
+        );
+        let stmts = vec![
+            IrStmt::Let { local: tmp, init: Some(value), span },
+            IrStmt::ContractCheck { id, cond, span },
+        ];
+        let tail = Box::new(IrExpr {
+            kind: IrExprKind::Local(tmp),
+            ty: val_ty,
+            span,
+        });
+        Some(IrExpr {
+            kind: IrExprKind::Block(IrBlock { stmts, tail: Some(tail), span, scope_stacks: Vec::new() }),
+            ty: val_ty,
+            span,
+        })
+    }
+
+    fn rename_ident_in_source_span(&self, module: usize, span: Span, from: &str, to: &str) -> String {
+        let raw = self.contract_text_span(module, span);
+        let mut out = String::with_capacity(raw.len());
+        let chars: Vec<char> = raw.chars().collect();
+        let mut i = 0usize;
+        let is_id_start = |c: char| c == '_' || c.is_ascii_alphabetic();
+        let is_id_cont = |c: char| c == '_' || c.is_ascii_alphanumeric();
+        while i < chars.len() {
+            let c = chars[i];
+            if is_id_start(c) {
+                let start = i;
+                i += 1;
+                while i < chars.len() && is_id_cont(chars[i]) {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                if ident == from {
+                    out.push_str(to);
+                } else {
+                    out.push_str(&ident);
+                }
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn lower_loop_contracts(
+        &mut self,
+        module: usize,
+        contracts: &[levy_ast::LoopContract],
+    ) -> IrLoopContracts {
+        let mut out = IrLoopContracts::default();
+        let fn_name = self.current_fn_name.clone();
+        // Contract table order: all invariants in source order, then the
+        // decreases pair (`measure >= 0`, `measure < old_measure`), regardless
+        // of where the decreases clause appears relative to invariants.
+        for clause in contracts.iter().filter(|c| c.kind == levy_ast::LoopContractKind::Invariant) {
+            let clause_span = clause.span;
+            let text = self.contract_text_span(module, clause.expr_span);
+            let id = match self.lower_contract_expr(module, clause.expr) {
+                Some(cond) => {
+                    let id = self.add_contract(
+                        &fn_name,
+                        text,
+                        clause_span,
+                        IrContractKind::Invariant,
+                        IrCheckGate::Full,
+                    );
+                    Some((id, cond))
+                }
+                None => {
+                    self.failed = true;
+                    None
+                }
+            };
+            if let Some((id, cond)) = id {
+                out.invariants.push(IrLoopCheck { id, cond, span: clause.expr_span });
+            }
+        }
+        if let Some(clause) = contracts
+            .iter()
+            .find(|c| c.kind == levy_ast::LoopContractKind::Decreases)
+        {
+            let clause_span = clause.span;
+            let text = self.contract_text_span(module, clause.expr_span);
+            if let Some(measure) = self.lower_expr(module, clause.expr) {
+                let mty = measure.ty;
+                let prev_local = self.new_synthetic_local(mty, "__dec_prev", clause.expr_span);
+                let id_ge = self.add_contract(
+                    &fn_name,
+                    format!("{} >= 0", text),
+                    clause_span,
+                    IrContractKind::Decreases,
+                    IrCheckGate::Full,
+                );
+                let id_lt = self.add_contract(
+                    &fn_name,
+                    format!("{} < old_measure", text),
+                    clause_span,
+                    IrContractKind::Decreases,
+                    IrCheckGate::Full,
+                );
+                out.decreases = Some(IrDecreases {
+                    id_ge,
+                    id_lt,
+                    measure,
+                    prev_local,
+                    span: clause.expr_span,
+                });
+            } else {
+                self.failed = true;
+            }
+        }
+        out
+    }
+
+    fn inline_spec_call(
+        &mut self,
+        call_module: usize,
+        def: levy_sema::types::DefId,
+        arg_nodes: &[levy_ast::NodeId],
+        span: Span,
+        result_ty: &Ty,
+    ) -> Option<IrExpr> {
+        let def = self.checked.def(def).clone();
+        let levy_sema::types::DefKind::Fn(f) = def.kind.clone() else { return None };
+        if f.purity != Purity::Spec {
+            return None;
+        }
+        let spec_mod = def.module;
+        let body_node = f.body?;
+        let outer_map = self.local_remap.clone();
+        // Evaluate arguments in the caller context first (left-to-right).
+        let mut arg_ir: Vec<IrExpr> = Vec::new();
+        for (i, a) in arg_nodes.iter().enumerate() {
+            let want = f.params.get(i).map(|p| p.ty.clone());
+            let e = match &want {
+                Some(t) => self.lower_expr_as(call_module, *a, t)?,
+                None => self.lower_expr(call_module, *a)?,
+            };
+            arg_ir.push(e);
+        }
+        let mut new_map: HashMap<LocalId, u32> = HashMap::new();
+        let mut stmts: Vec<IrStmt> = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let p_ir = self.ir_type(&p.ty, span)?;
+            let fresh = self.new_synthetic_local(p_ir, &format!("__spec_{}", p.name), span);
+            new_map.insert(p.local, fresh);
+            if let Some(e) = arg_ir.get(i) {
+                stmts.push(IrStmt::Let { local: fresh, init: Some(e.clone()), span });
+            }
+        }
+        self.local_remap = new_map;
+        let built: Option<Option<Box<IrExpr>>> = (|| -> Option<Option<Box<IrExpr>>> {
+            let ast = self.checked.loaded.modules[spec_mod].ast.clone();
+            let blk = ast.block(body_node).cloned();
+            let mut tail: Option<Box<IrExpr>> = None;
+            if let Some(blk) = blk {
+                for sid in blk.stmts {
+                    match ast.kind(sid).clone() {
+                        levy_ast::NodeKind::Stmt(levy_ast::StmtKind::Let { pat, init, .. }) => {
+                            let local = match self.checked.resolution(spec_mod, pat) {
+                                Resolution::Local(l) => l,
+                                _ => {
+                                    // Try simple pattern path local by span.
+                                    if let levy_ast::NodeKind::Pattern(levy_ast::PatternKind::Path { qual, .. }) = ast.kind(pat).clone() {
+                                        qual.last().and_then(|n| self.find_local_by_span(spec_mod, &n.text, n.span))
+                                            .unwrap_or(LocalId(u32::MAX))
+                                    } else {
+                                        LocalId(u32::MAX)
+                                    }
+                                }
+                            };
+                            if local.0 == u32::MAX {
+                                return None;
+                            }
+                            let cl = self.checked.local(local).clone();
+                            let ity = self.ir_type(&cl.ty, ast.span(sid)).unwrap_or(IrType::Unit);
+                            let fresh = self.new_synthetic_local(ity, &format!("__spec_{}", cl.name), ast.span(sid));
+                            self.local_remap.insert(local, fresh);
+                            let init_ir = match init {
+                                Some(i) => {
+                                    let it = self.checked.node_ty(spec_mod, i).clone();
+                                    let e = self.lower_expr(spec_mod, i)?;
+                                    self.coerce_to(spec_mod, e, &it, &cl.ty, ast.span(sid))
+                                }
+                                None => None,
+                            };
+                            stmts.push(IrStmt::Let { local: fresh, init: init_ir, span: ast.span(sid) });
+                        }
+                        levy_ast::NodeKind::Stmt(levy_ast::StmtKind::Expr { expr, span, .. }) => {
+                            if let levy_ast::ExprKind::Return(Some(e)) = ast.expr(expr).clone() {
+                                let et = self.checked.node_ty(spec_mod, e).clone();
+                                let ie = self.lower_expr(spec_mod, e)?;
+                                let ie = self.coerce_to(spec_mod, ie, &et, &f.ret, span)?;
+                                tail = Some(Box::new(ie));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if tail.is_none() {
+                    if let Some(t) = blk.tail {
+                        let tt = self.checked.node_ty(spec_mod, t).clone();
+                        let ie = self.lower_expr(spec_mod, t)?;
+                        let ie = self.coerce_to(spec_mod, ie, &tt, &f.ret, span)?;
+                        tail = Some(Box::new(ie));
+                    }
+                }
+            }
+            Some(tail)
+        })();
+        self.local_remap = outer_map;
+        let mut tail = built?;
+        let out_ty = self.ir_type(result_ty, span)?;
+        if let Some(t) = tail.as_mut() {
+            if t.ty != out_ty && !matches!(out_ty, IrType::Unit | IrType::Never) {
+                let from = t.ty;
+                let tt = std::mem::replace(&mut **t, IrExpr { kind: IrExprKind::Error, ty: out_ty, span });
+                **t = IrExpr {
+                    kind: IrExprKind::Cast { expr: Box::new(tt), from, to: out_ty, mode: CastMode::AlwaysWrap },
+                    ty: out_ty,
+                    span,
+                };
+            }
+        }
+        Some(IrExpr {
+            kind: IrExprKind::Block(IrBlock { stmts, tail, span, scope_stacks: Vec::new() }),
+            ty: out_ty,
+            span,
+        })
+    }
+
+    fn collect_old_calls(&self, module: usize, node: levy_ast::NodeId, out: &mut Vec<levy_ast::NodeId>) {
+        let ast = &self.checked.loaded.modules[module].ast;
+        match ast.kind(node).clone() {
+            levy_ast::NodeKind::Block(b) => {
+                for s in &b.stmts {
+                    self.collect_old_calls(module, *s, out);
+                }
+                if let Some(t) = b.tail { self.collect_old_calls(module, t, out); }
+            }
+            levy_ast::NodeKind::Stmt(s) => match s {
+                levy_ast::StmtKind::Let { init: Some(i), .. } => self.collect_old_calls(module, i, out),
+                levy_ast::StmtKind::Let { init: None, .. } => {}
+                levy_ast::StmtKind::Assign { lhs, rhs, .. } => {
+                    self.collect_old_calls(module, lhs, out);
+                    self.collect_old_calls(module, rhs, out);
+                }
+                levy_ast::StmtKind::Expr { expr, .. } => self.collect_old_calls(module, expr, out),
+                levy_ast::StmtKind::Defer { body, .. } => self.collect_old_calls(module, body, out),
+                levy_ast::StmtKind::Guard { kind, .. } => match kind {
+                    levy_ast::GuardKind::Let { expr, else_block, .. } => {
+                        self.collect_old_calls(module, expr, out);
+                        self.collect_old_calls(module, else_block, out);
+                    }
+                    levy_ast::GuardKind::Expr { cond, else_block, .. } => {
+                        self.collect_old_calls(module, cond, out);
+                        if let Some(e) = else_block { self.collect_old_calls(module, e, out); }
+                    }
+                },
+                levy_ast::StmtKind::Assert { cond, .. } => self.collect_old_calls(module, cond, out),
+            },
+            levy_ast::NodeKind::Expr(e) => match e {
+                levy_ast::ExprKind::Call { callee, args } => {
+                    let is_old = matches!(self.checked.resolution(module, callee), Resolution::Old)
+                        || matches!(ast.expr(callee), levy_ast::ExprKind::Path { qual, .. }
+                            if qual.len() == 1 && qual[0].text == "old");
+                    if is_old {
+                        if !out.contains(&node) { out.push(node); }
+                        for a in args { self.collect_old_calls(module, a, out); }
+                        return;
+                    }
+                    self.collect_old_calls(module, callee, out);
+                    for a in args { self.collect_old_calls(module, a, out); }
+                }
+                levy_ast::ExprKind::Unary { expr, .. } | levy_ast::ExprKind::Cast { expr, .. } => {
+                    self.collect_old_calls(module, expr, out)
+                }
+                levy_ast::ExprKind::Binary { lhs, rhs, .. } => {
+                    self.collect_old_calls(module, lhs, out);
+                    self.collect_old_calls(module, rhs, out);
+                }
+                levy_ast::ExprKind::Field { base, .. } | levy_ast::ExprKind::TupleIndex { base, .. } => {
+                    self.collect_old_calls(module, base, out)
+                }
+                levy_ast::ExprKind::Index { base, index } => {
+                    self.collect_old_calls(module, base, out);
+                    self.collect_old_calls(module, index, out);
+                }
+                levy_ast::ExprKind::Slice { base, lo, hi, .. } => {
+                    self.collect_old_calls(module, base, out);
+                    if let Some(l) = lo { self.collect_old_calls(module, l, out); }
+                    if let Some(h) = hi { self.collect_old_calls(module, h, out); }
+                }
+                levy_ast::ExprKind::If { cond, then_block, else_branch, .. } => {
+                    self.collect_old_calls(module, cond, out);
+                    self.collect_old_calls(module, then_block, out);
+                    if let Some(e) = else_branch { self.collect_old_calls(module, e, out); }
+                }
+                levy_ast::ExprKind::Match { scrut, arms } => {
+                    self.collect_old_calls(module, scrut, out);
+                    for a in arms {
+                        if let levy_ast::NodeKind::MatchArm(arm) = ast.kind(a) {
+                            if let Some(g) = arm.guard { self.collect_old_calls(module, g, out); }
+                            self.collect_old_calls(module, arm.body, out);
+                        }
+                    }
+                }
+                levy_ast::ExprKind::Quant { lo, hi, body, .. } => {
+                    self.collect_old_calls(module, lo, out);
+                    self.collect_old_calls(module, hi, out);
+                    self.collect_old_calls(module, body, out);
+                }
+                levy_ast::ExprKind::Builtin(levy_ast::Builtin::Copy(inner)) => {
+                    self.collect_old_calls(module, inner, out)
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
     fn find_local_by_span(&self, module: usize, name: &str, span: Span) -> Option<LocalId> {
         self.checked
             .locals
@@ -2088,6 +2843,25 @@ impl<'a> Lower<'a> {
                     self.dest_stack = saved_dest;
                     let _ = (kind, ity);
                     out.push(IrStmt::Let { local: local.0, init: init_ir, span });
+                    if let Ty::Refined(_, rid) = &lty {
+                        let rid = *rid;
+                        match self.lower_refinement_pred(rid, local) {
+                            Some((cond, text, _, _)) => {
+                                let id = self.add_contract(
+                                    &self.current_fn_name.clone(),
+                                    text,
+                                    span,
+                                    IrContractKind::Refinement,
+                                    IrCheckGate::Full,
+                                );
+                                out.push(IrStmt::ContractCheck { id, cond, span });
+                            }
+                            None => {
+                                self.failed = true;
+                                return;
+                            }
+                        }
+                    }
                     return;
                 }
                 // Destructuring let: evaluate initializer once into a temporary
@@ -2129,6 +2903,25 @@ impl<'a> Lower<'a> {
                         self.dest_stack = saved_dest;
                         let Some(r) = r else { return };
                         out.push(IrStmt::Assign { local: local.0, op, rhs: r, span });
+                        if let Ty::Refined(_, rid) = &lty {
+                            let rid = *rid;
+                            match self.lower_refinement_pred(rid, local) {
+                                Some((cond, text, _, _)) => {
+                                    let id = self.add_contract(
+                                        &self.current_fn_name.clone(),
+                                        text,
+                                        span,
+                                        IrContractKind::Refinement,
+                                        IrCheckGate::Full,
+                                    );
+                                    out.push(IrStmt::ContractCheck { id, cond, span });
+                                }
+                                None => {
+                                    self.failed = true;
+                                    return;
+                                }
+                            }
+                        }
                         return;
                     }
                 }
@@ -2136,6 +2929,30 @@ impl<'a> Lower<'a> {
                 let Some(place) = self.lower_place(module, lhs) else { return };
                 let Some(r) = self.lower_expr_as(module, rhs, &lhs_ty) else { return };
                 out.push(IrStmt::AssignPlace { place, op, rhs: r, span });
+                if let Ty::Refined(_, rid) = &lhs_ty {
+                    let rid = *rid;
+                    let dest_name = self.contract_text(module, lhs);
+                    let Some(val_ir) = self.lower_expr(module, lhs) else { return };
+                    let val_ty = val_ir.ty;
+                    let tmp = self.new_synthetic_local(val_ty, &format!("__ref_{}", dest_name), span);
+                    out.push(IrStmt::Let { local: tmp, init: Some(val_ir), span });
+                    match self.lower_refinement_pred_named(rid, LocalId(tmp), &dest_name) {
+                        Some((cond, text, _, _)) => {
+                            let id = self.add_contract(
+                                &self.current_fn_name.clone(),
+                                text,
+                                span,
+                                IrContractKind::Refinement,
+                                IrCheckGate::Full,
+                            );
+                            out.push(IrStmt::ContractCheck { id, cond, span });
+                        }
+                        None => {
+                            self.failed = true;
+                            return;
+                        }
+                    }
+                }
             }
             levy_ast::StmtKind::Expr { expr, .. } => {
                 self.lower_stmt_expr(module, expr, out);
@@ -2184,8 +3001,22 @@ impl<'a> Lower<'a> {
                     out.push(IrStmt::GuardCond { cond: c, else_block: eb, span });
                 }
             },
-            levy_ast::StmtKind::Assert { span, .. } => {
-                self.not_impl("M11", "`assert` statements", span);
+            levy_ast::StmtKind::Assert { cond, span } => {
+                let ast = &self.checked.loaded.modules[module].ast;
+                let cspan = ast.span(cond);
+                let cond_ir = match self.lower_contract_expr(module, cond) {
+                    Some(c) => c,
+                    None => return,
+                };
+                let text = self.contract_text(module, cond);
+                let id = self.add_contract(
+                    &self.current_fn_name.clone(),
+                    text,
+                    span,
+                    IrContractKind::Assert,
+                    IrCheckGate::Assert,
+                );
+                out.push(IrStmt::Assert { id, cond: cond_ir, span: cspan });
             }
         }
     }
@@ -2334,7 +3165,7 @@ impl<'a> Lower<'a> {
                 out.push(IrStmt::Break { span });
             }
             levy_ast::ExprKind::Continue => out.push(IrStmt::Continue { span }),
-            levy_ast::ExprKind::While { let_pat, cond, body, .. } => {
+            levy_ast::ExprKind::While { let_pat, cond, body, contracts } => {
                 if let Some(pat) = let_pat {
                     let c = match self.lower_expr(module, cond) {
                         Some(c) => c,
@@ -2346,22 +3177,24 @@ impl<'a> Lower<'a> {
                         Some(p) => p,
                         None => return,
                     };
+                    let lc = self.lower_loop_contracts(module, &contracts);
                     let b = self.lower_block(module, body);
-                    out.push(IrStmt::WhileLet { pat: ipat, scrut: c, body: b, span });
+                    out.push(IrStmt::WhileLet { pat: ipat, scrut: c, body: b, contracts: lc, span });
                     return;
                 }
                 let c = match self.lower_expr(module, cond) {
                     Some(c) => c,
                     None => return,
                 };
+                let lc = self.lower_loop_contracts(module, &contracts);
                 let b = self.lower_block(module, body);
-                out.push(IrStmt::While { cond: c, body: b, span });
+                out.push(IrStmt::While { cond: c, body: b, contracts: lc, span });
             }
             levy_ast::ExprKind::Loop { body } => {
                 let b = self.lower_block(module, body);
                 out.push(IrStmt::Loop { body: b, span });
             }
-            levy_ast::ExprKind::For { binding, iter, range_end, body, .. } => {
+            levy_ast::ExprKind::For { binding, iter, range_end, body, contracts } => {
                 if let Some((end, inclusive)) = range_end {
                     let local_id = self.find_local_by_span(module, &binding.first.text, binding.first.span);
                     let lid = match local_id {
@@ -2409,6 +3242,7 @@ impl<'a> Lower<'a> {
                         } else { BceEnd::Unknown }
                     };
                     self.bce_loops.push(BceLoop { local: lid.0, start_const, end: end_bce, inclusive });
+                    let lc = self.lower_loop_contracts(module, &contracts);
                     let b = self.lower_block(module, body);
                     self.bce_loops.pop();
                     out.push(IrStmt::ForRange {
@@ -2417,6 +3251,7 @@ impl<'a> Lower<'a> {
                         end: end_ir,
                         inclusive,
                         body: b,
+                        contracts: lc,
                         span,
                     });
                 } else {
@@ -2443,12 +3278,13 @@ impl<'a> Lower<'a> {
                             }
                         }
                     } else { None };
+                    let lc = self.lower_loop_contracts(module, &contracts);
                     let b = self.lower_block(module, body);
                     let by_ref = binding.by_ref || local
                         .and_then(|id| self.locals.iter().find(|l| l.id == id).map(|l| l.ty))
                         .map(|t| matches!(t, IrType::Ref(_)))
                         .unwrap_or(false);
-                    out.push(IrStmt::ForEach { local, index_local, iter: iter_ir, body: b, by_ref, span });
+                    out.push(IrStmt::ForEach { local, index_local, iter: iter_ir, body: b, by_ref, contracts: lc, span });
                 }
             }
             levy_ast::ExprKind::Block(bnode) => {
@@ -2610,8 +3446,42 @@ impl<'a> Lower<'a> {
             }
             levy_ast::ExprKind::Path { .. } => match self.checked.resolution(module, node) {
                 Resolution::Local(l) => {
-                    self.ensure_local(l.0, span);
-                    IrExprKind::Local(l.0)
+                    let id = self.local_remap.get(&l).copied().unwrap_or(l.0);
+                    if id == l.0 {
+                        self.ensure_local(l.0, span);
+                    }
+                    IrExprKind::Local(id)
+                }
+                Resolution::ContractRefDeref(l) => {
+                    let id = self.local_remap.get(&l).copied().unwrap_or(l.0);
+                    if id == l.0 {
+                        self.ensure_local(l.0, span);
+                    }
+                    IrExprKind::Deref {
+                        expr: Box::new(IrExpr {
+                            kind: IrExprKind::Local(id),
+                            ty: match self.checked.local(l).ty.strip_refined() {
+                                Ty::Ref { inner, .. } => self
+                                    .ir_type(
+                                        &Ty::Ref { is_const: true, inner: inner.clone() },
+                                        span,
+                                    )
+                                    .unwrap_or(IrType::CPtr),
+                                _ => IrType::CPtr,
+                            },
+                            span,
+                        }),
+                    }
+                }
+                Resolution::ResultValue => {
+                    let id = self.cur_result_local?;
+                    IrExprKind::Local(id)
+                }
+                Resolution::ErrValue => {
+                    match self.cur_err_local {
+                        Some(id) => IrExprKind::Local(id),
+                        None => IrExprKind::Zero,
+                    }
                 }
                 Resolution::EnumVariant { variant, .. } => {
                     let agg = match ty {
@@ -2711,6 +3581,51 @@ impl<'a> Lower<'a> {
             levy_ast::ExprKind::Call { callee, args } => {
                 let res = self.checked.resolution(module, callee);
                 let callee_ast = self.checked.loaded.modules[module].ast.expr(callee).clone();
+                // `old(expr)` resolves to the entry snapshot local.
+                if matches!(res, Resolution::Old)
+                    || matches!(&callee_ast, levy_ast::ExprKind::Path { qual, .. }
+                        if qual.len() == 1 && qual[0].text == "old")
+                {
+                    if let Some(&local) = self.old_map.get(&node) {
+                        return Some(IrExpr {
+                            kind: IrExprKind::Local(local),
+                            ty,
+                            span,
+                        });
+                    }
+                }
+                // `len(a)` builtin call form.
+                if let levy_ast::ExprKind::Path { qual, .. } = &callee_ast {
+                    if qual.len() == 1 && qual[0].text == "len" && args.len() == 1
+                        && !matches!(res, Resolution::Local(_) | Resolution::Def(_))
+                    {
+                        let b = self.lower_expr(module, args[0])?;
+                        return Some(IrExpr {
+                            kind: IrExprKind::Len { base: Box::new(b) },
+                            ty,
+                            span,
+                        });
+                    }
+                }
+                // `spec fn` calls are inlined into contract/assert expressions.
+                if let Resolution::Def(def) = res {
+                    let mono = self.checked.mono_info(module, node).cloned();
+                    let call_def = mono.as_ref().map(|m| m.def).unwrap_or(def);
+                    let is_spec = matches!(
+                        self.checked.def(call_def).kind,
+                        DefKind::Fn(ref f) if f.purity == Purity::Spec
+                    );
+                    if is_spec {
+                        let out = self.inline_spec_call(
+                            module,
+                            call_def,
+                            &args,
+                            span,
+                            &node_ty,
+                        )?;
+                        return Some(out);
+                    }
+                }
                 if let levy_ast::ExprKind::Field { base, name } = &callee_ast {
                     let bty = self.checked.node_ty(module, *base).clone();
                     let acc_ty = bty.deref_for_access().clone();
@@ -3117,9 +4032,25 @@ impl<'a> Lower<'a> {
                 self.not_impl("M10", "closures in generated code", span);
                 return None;
             }
-            levy_ast::ExprKind::Quant { .. } => {
-                self.not_impl("M11", "quantifiers in generated code", span);
-                return None;
+            levy_ast::ExprKind::Quant { is_forall, var, lo, hi, hi_inclusive, body } => {
+                let Some(lid) = self.find_local_by_span(module, &var.text, var.span) else {
+                    self.not_impl("M11", "quantifier variable", var.span);
+                    return None;
+                };
+                self.ensure_local(lid.0, var.span);
+                let lo_e = self.lower_expr(module, lo)?;
+                let hi_e = self.lower_expr(module, hi)?;
+                let body_ty = self.checked.node_ty(module, body).clone();
+                let body_e = self.lower_expr(module, body)?;
+                let body_e = self.coerce_to(module, body_e, &body_ty, &Ty::Bool, span)?;
+                IrExprKind::Quant {
+                    is_forall,
+                    var: lid.0,
+                    lo: Box::new(lo_e),
+                    hi: Box::new(hi_e),
+                    hi_inclusive,
+                    body: Box::new(body_e),
+                }
             }
             levy_ast::ExprKind::If { let_pat, cond, then_block, else_branch } => {
                 if let Some(pat) = let_pat {
@@ -3732,9 +4663,21 @@ impl<'a> Lower<'a> {
                 for f in &flds {
                     let field_ir_ty = self.ir_type(&f.ty, f.span)?;
                     if let Some(&vnode) = explicit.get(&f.name) {
-                        vals.push(self.lower_expr_as(module, vnode, &f.ty)?);
+                        let mut v = self.lower_expr_as(module, vnode, &f.ty)?;
+                        if let Ty::Refined(_, rid) = &f.ty {
+                            let rid = *rid;
+                            let fspan = self.checked.loaded.modules[module].ast.span(vnode);
+                            v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
+                        }
+                        vals.push(v);
                     } else if let Some(default) = f.default {
-                        vals.push(self.lower_expr(module_def, default)?);
+                        let mut v = self.lower_expr(module_def, default)?;
+                        if let Ty::Refined(_, rid) = &f.ty {
+                            let rid = *rid;
+                            let fspan = self.checked.loaded.modules[module_def].ast.span(default);
+                            v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
+                        }
+                        vals.push(v);
                     } else if rest {
                         vals.push(self.zero_expr(field_ir_ty, span));
                     } else {
@@ -3768,9 +4711,21 @@ impl<'a> Lower<'a> {
                 for f in &fs {
                     let field_ir_ty = self.ir_type(&f.ty, f.span)?;
                     if let Some(&vnode) = explicit.get(&f.name) {
-                        vals.push(self.lower_expr_as(module, vnode, &f.ty)?);
+                        let mut v = self.lower_expr_as(module, vnode, &f.ty)?;
+                        if let Ty::Refined(_, rid) = &f.ty {
+                            let rid = *rid;
+                            let fspan = self.checked.loaded.modules[module].ast.span(vnode);
+                            v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
+                        }
+                        vals.push(v);
                     } else if let Some(default) = f.default {
-                        vals.push(self.lower_expr(module_def, default)?);
+                        let mut v = self.lower_expr(module_def, default)?;
+                        if let Ty::Refined(_, rid) = &f.ty {
+                            let rid = *rid;
+                            let fspan = self.checked.loaded.modules[module_def].ast.span(default);
+                            v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
+                        }
+                        vals.push(v);
                     } else {
                         vals.push(self.zero_expr(field_ir_ty, span));
                     }

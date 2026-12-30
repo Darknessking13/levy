@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after M10 generics, const generics, and compile-time non-escaping closures (M11–M18 pending).
+Last updated: after M11 contracts, refinements, purity, loop contracts, and build modes (M12–M18 pending).
 
 ## Baseline (committed M0–M5)
 
@@ -51,7 +51,7 @@ Remaining from author decisions:
 | M8 | Done | Compiler-assigned per-local data stacks with bump allocation and scope rewinds, 32-byte dynamic-array headers (`[]T`/`[..]T`/`[+]T`/`[+-]T`) over stack storage, runtime mmap reservations + guard-page abort (malloc fallback), grow/pop/append/truncate/reserve/capacity/is_empty/index_of methods, NRVO destination-stack parameter, deep `copy` for non-fixed containers with shallow slice-header copy, root/liveness analysis (R1–R4/R6 best-effort) and E0101/E0104/E0107/E0201/E0503 diagnostics. Tests: `run_dyn_arrays_fixture`, `run_stack_overflow_abort_fixture`, `dyn_arrays_sanitized_with_multiple_c_compilers`, five `diagnostic_m8_*` snapshots, ten `levy-analysis` M8 tests. Variable-mode enums remain E1009 M7. |
 | M9 | Done | Optionals/error unions/`?`/`??`/`!`/defer/multi-frame bail, fixtures and abort tests; see M9 notes below. |
 | M10 | Done | Whole-program generic/const-generic specialization queue, generic structs/enums, closures into `[F: fn(...)]` HOFs with capture refs, E0601 escapes, monomorphized IR names. Tests: `run_m10_generics_fixture`, `run_m10_const_generics_fixture`, `run_m10_closures_fixture`, `m10_monomorphized_ir_names`, `m10_sanitized_with_multiple_c_compilers`, and M10 diagnostics fixtures. |
-| M11 | Not started | Contracts/refinements parse; sema rejects with E1009 M11; runtime contract helpers exist; modes recorded. |
+| M11 | Done | Contract/refinement/purity checker, loop invariants/decreases, `assert`, `spec fn` inlining/erasure, contract table and `LEVY_CHECK` sites, `old` snapshots, `result`/`err`, `ensures_err`, modes off/requires/full, exact violation output, E0801–E0808/E0810/E0811. Tests: `run_m11_contracts_fixture`, `m11_contract_diagnostics`, `m11_examples_12_7_programs`, `m11_contract_mode_matrix`, `m11_binary_mode_tag_inspection`, `m11_spec_fn_erasure_and_generic_contract_table`, `m11_sanitized_with_multiple_c_compilers`. |
 | M12 | Not started | No fragment evaluator/refinement checks; author decidable-fragment policy recorded. |
 | M13 | Not started | Pool/handles type-checked but not lowered; no runtime pool layout. |
 | M14 | Not started | Thread/queue runtime safe stubs; no per-thread programs or split senders/receivers. |
@@ -393,3 +393,75 @@ and run under both gcc and clang with strict C11 + ASan/UBSan.
 the now-implemented M11 `assert true;` fixture to the still-unimplemented M14
 `thread fn` worker declaration, preserving the E1009 regression without
 weakening or skipping it.
+
+
+## M11 contracts, refinements, purity, loop contracts, and build modes (landed)
+
+- Sema resolves refinement aliases (including generic specializations), function
+  contract clauses (`requires`/`ensures`/`ensures_err`), loop contracts
+  (`invariant`/`decreases`), `assert`, `old(...)`, `result`, and `err`, with
+  exact source-span expression text retained for the contract table. The
+  decidable-fragment checker validates contract predicates, refinement
+  predicates, type-level bounds, and `spec fn` bodies; contract expressions and
+  `pure`/`spec` bodies reject impure calls, mutation, unsupported control flow,
+  and escaping local allocations/references. Diagnostics E0801–E0808, E0810,
+  and E0811 are emitted with spec-style messages/notes/help.
+- `spec fn` calls are inlined into contract expressions and their bodies are
+  erased from the generated binary (calling a `spec fn` from runtime code is
+  E0806). Generic monomorphizations clone their contracts and emit source-level
+  function names in the contract table.
+- IR lowers checked contract sites with deterministic table ordering (parameter
+  refinements, `requires`, loop invariants, decreases pairs, `ensures`, then
+  `ensures_err`), deduplicated `old` snapshots taken after entry refinements and
+  `requires`, return refinements, error-exit matching for `ensures_err`, and
+  loop invariant/decreases metadata for `while`, `while let`, range `for`, and
+  foreach loops.
+- Codegen emits the `LevyContract` table and `LEVY_CHECK` sites gated by build
+  mode (`off` skips contract checks but still records the table; `requires` runs
+  entry refinements/`requires`; `full` runs all checks). `assert` remains active
+  in every mode. Contract violations print the exact `levy: contract violation
+  (mode=...)` header and indented `blame`, `check`, `function`, `expr`, and
+  `location` lines, flush stdout, and hard-abort without running `defer` or
+  stack restores. Exit checks run before defers/restores; error exits run
+  matching `ensures_err`; intermediate bail propagation preserves M9 ordering.
+- Runtime `levy_contract.c` implements contract modes/tags, contract table
+  helpers/kinds, per-thread (`_Thread_local`) failure handler, and snapshots;
+  strict C11 compilation with `-Wall -Wextra -Werror` and ASan/UBSan passes
+  under both `gcc` and `clang`.
+- M11 fixtures/tests: `tests/run/m11_contracts` (deposit/sum/all_pos/drain/
+  inc_pos/range/foreach/div plus ref-param `old` and `while let` contracts);
+  diagnostics `tests/diagnostics/m11_e0801` through `m11_e0808`, `m11_e0810`,
+  and `m11_e0811`; snapshot tests for all seven §12.7 examples, the
+  off/requires/full mode matrix, always-active `assert`, binary mode
+  tags/symbols, spec-fn erasure and generic contract-table naming, and strict
+  sanitized runs under both C compilers.
+- Known M11 limits (honest/deferred): `--contracts=prove` remains rejected with
+  E0809 until the v2 verifier; contract/refinement diagnostics are compile-time
+  checks in all modes but runtime assumptions are only enforced according to the
+  selected mode; `verification`/proof obligations and full static refinement
+  checking await M12; closure and generic edge-case bail paths remain limited
+  to the existing M9/M10 semantics.
+
+### M11 commands run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build -q -p levyc
+cargo test -q --workspace
+./target/debug/levyc run examples/12_7_1_bank.levy
+./target/debug/levyc run examples/12_7_2_sum.levy
+./target/debug/levyc run examples/12_7_3_allpos.levy
+./target/debug/levyc run examples/12_7_4_fixed.levy
+./target/debug/levyc run examples/12_7_5_div.levy
+./target/debug/levyc run examples/12_7_6_bank_fail.levy
+./target/debug/levyc run examples/12_7_7_proof_fail.levy
+./target/debug/levyc run tests/run/m11_contracts/input.levy
+./target/debug/levyc check tests/diagnostics/m11_e0801/input.levy
+clang/gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all ...
+python3 tools/check_grammar.py
+```
+
+M11 test result: 87 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
+lexer 7, parser 6, parser-spec 2, levyc 58). Grammar checker: 31 spec blocks,
+25 parsed, 6 known-informative, 0 unexpected failures. All M11 fixtures and
+§12.7 examples compile under both gcc and clang with strict C11 + ASan/UBSan.

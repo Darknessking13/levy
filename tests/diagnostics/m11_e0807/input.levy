@@ -1,0 +1,9 @@
+enum FetchErr { NotFound }
+struct Data { len: i64 }
+fn fetch(id: i64) -> Data ! FetchErr
+    requires id >= 0
+    ensures result.len > 0
+{
+    return Err(FetchErr.NotFound);
+}
+fn main() { let x = fetch(1); }

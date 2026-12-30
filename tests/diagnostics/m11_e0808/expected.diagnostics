@@ -1,0 +1,9 @@
+error[E0808]: `pure fn` cannot mutate through `&T` parameter `buf`
+ --> input.levy:2:5
+  |
+1 | pure fn fill(buf: &[+]u8, n: i64) {
+  |         ---- declared `pure` here
+2 |     buf.push(0);
+  |     ^^^^^^^^^^^ mutation is not allowed in `pure`/`spec` code
+  |
+  = help: make `fill` an ordinary `fn`, or keep `pure fn` side-effect free (§12.3)

@@ -1,0 +1,7 @@
+error[E0802]: `old(...)` may only appear in an `ensures` or `ensures_err` clause
+ --> input.levy:2:14
+  |
+2 |     requires old(n) > 0
+  |              ^^^^^^ snapshot operator outside a postcondition
+  |
+  = help: capture the value in a local before the function, or use `requires n > 0`

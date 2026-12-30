@@ -1,0 +1,9 @@
+fn f(n: i32) -> i32
+    requires old(n) > 0
+{
+    return n;
+}
+
+fn main() {
+    let x = f(1);
+}

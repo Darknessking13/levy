@@ -1,0 +1,7 @@
+error[E0810]: `decreases` expression must have an integer type, found `bool`
+ --> input.levy:6:19
+  |
+6 |         decreases done
+  |                   ^^^^ `done: bool`
+  |
+  = help: provide a non-negative integer measure, e.g. `decreases n - i` (§12.2)

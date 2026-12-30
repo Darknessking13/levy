@@ -4,7 +4,7 @@ use crate::loader::{ImportTarget, LoadedProgram};
 use crate::types::*;
 use levy_ast::*;
 use levy_diag::{Diagnostic, Span};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug)]
 enum ScopeItem {
@@ -19,6 +19,25 @@ struct ModuleScope {
     modules: HashMap<String, usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContractPhase {
+    Requires,
+    Ensures,
+    EnsuresErr,
+    LoopInvariant,
+    LoopDecreases,
+    Refinement,
+}
+
+#[derive(Clone)]
+pub(crate) struct ContractCtx {
+    pub phase: ContractPhase,
+    pub ref_params: HashSet<LocalId>,
+    pub err_ty: Option<Ty>,
+    pub in_old: bool,
+    pub suppress_deref: bool,
+}
+
 pub(crate) struct FnCtx {
     module: usize,
     fn_node: NodeId,
@@ -27,6 +46,35 @@ pub(crate) struct FnCtx {
     defer_depth: usize,
     scopes: Vec<HashMap<String, LocalId>>,
     capture_outer: Option<CaptureOuter>,
+    pub purity: Purity,
+    pub contract: Option<ContractCtx>,
+    pub self_def: Option<DefId>,
+    pub in_assert: bool,
+    /// When checking a type-level refinement predicate, enforce the
+    /// decidable fragment (E0804) and disallow runtime-only operations.
+    pub type_fragment: bool,
+    /// Spec fn body validation (immutable lets + final expression only).
+    pub spec_body: bool,
+}
+
+impl FnCtx {
+    pub(crate) fn new(module: usize, fn_node: NodeId, ret: Ty) -> FnCtx {
+        FnCtx {
+            module,
+            fn_node,
+            ret,
+            loop_depth: 0,
+            defer_depth: 0,
+            scopes: vec![HashMap::new()],
+            capture_outer: None,
+            purity: Purity::Ordinary,
+            contract: None,
+            self_def: None,
+            in_assert: false,
+            type_fragment: false,
+            spec_body: false,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -116,6 +164,9 @@ pub struct Sema {
     callable_subst: Vec<HashMap<String, CallableSubst>>,
     closure_counter: usize,
     current_self_target: Option<(DefId, DefId)>,
+    refinements: Vec<RefinementInfo>,
+    type_locals: Vec<(String, LocalId)>,
+    fragment_bad_span: Option<Span>,
 }
 
 pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram {
@@ -137,6 +188,7 @@ pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram 
         defs: s.defs,
         locals: s.locals,
         diagnostics: s.diagnostics,
+        refinements: s.refinements,
     }
 }
 
@@ -156,6 +208,7 @@ impl Sema {
                 node_generic_args: vec![None; n],
                 node_consts: vec![None; n],
                 node_mono_info: vec![None; n],
+                source_text: m.source_text.clone(),
             });
             module_scopes.push(ModuleScope::default());
         }
@@ -176,6 +229,9 @@ impl Sema {
             callable_subst: Vec::new(),
             closure_counter: 0,
             current_self_target: None,
+            refinements: Vec::new(),
+            type_locals: Vec::new(),
+            fragment_bad_span: None,
         }
     }
 
@@ -244,8 +300,15 @@ impl Sema {
         self.resolve_aliases();
         self.resolve_decls();
         self.check_defaults_and_bodies();
+        self.check_refinements();
         self.source_def_count = self.defs.len();
         self.process_instantiations();
+        // Monomorphization may introduce concrete refinement type instances
+        // (cloned ASTs resolve new RefinementInfo entries); validate them too
+        // now that const/value parameters are concrete. Identical diagnostics
+        // are deduplicated by the caller.
+        self.check_refinements();
+        self.check_contract_error_rules();
         self.check_m9_rules();
     }
 
@@ -779,18 +842,21 @@ impl Sema {
                 self.not_impl("M14", "`thread fn` workers", *sp);
             }
         }
-        if decl.purity != Purity::Ordinary {
-            let sp = decl.name.span;
-            self.not_impl("M11", "`pure fn` / `spec fn`", sp);
-        }
-        if let Some(first) = decl.contracts.first() {
-            self.not_impl("M11", "function contracts (`requires`/`ensures`/`ensures_err`)", first.keyword_span);
+        if decl.purity == Purity::Spec {
+            if let Some(first) = decl.contracts.first() {
+                self.err(
+                    "E1001",
+                    "`spec fn` cannot declare function contracts",
+                    first.keyword_span,
+                );
+            }
         }
         if let Some(sp_node) = decl.self_param {
             let sp = self.loaded.modules[module].ast.span(sp_node);
             self.not_impl("M6", "methods with `self`", sp);
         }
         let fn_node_opt = Some(node);
+        let saved_type_locals = std::mem::take(&mut self.type_locals);
         let (params, ret) = self.with_def_generics(def_id, |s| {
             let mut params: Vec<ParamInfo> = Vec::new();
             for &pid in &decl.params {
@@ -820,6 +886,7 @@ impl Sema {
                     false,
                     p.name.span,
                 );
+                s.type_locals.push((p.name.text.clone(), local));
                 s.set_res(module, pid, Resolution::Local(local));
                 params.push(ParamInfo {
                     name: p.name.text.clone(),
@@ -833,6 +900,7 @@ impl Sema {
             let ret = decl.ret.map(|r| s.resolve_type(module, r)).unwrap_or(Ty::Unit);
             (params, ret)
         });
+        self.type_locals = saved_type_locals;
         let body = match &decl.body {
             FnBody::Block(b) => Some(*b),
             _ => None,
@@ -846,6 +914,7 @@ impl Sema {
         }
         Some(DefKind::Fn(FnInfo {
             name: decl.name.text.clone(),
+            contract_name: None,
             params,
             ret,
             is_recursive: decl.is_recursive,
@@ -992,20 +1061,9 @@ impl Sema {
                     Ty::Fn { params: ps, ret: Box::new(r) }
                 }
             }
-            TypeNode::Refinement { name, ty, pred } => {
-                self.not_impl("M12", "refinement types", span);
+            TypeNode::Refinement { name, ty, pred, pred_span } => {
                 let base = self.resolve_type(module, ty);
-                // Type-check the predicate in an empty context with the bound var.
-                let mut ctx = FnCtx {
-                    module,
-                    fn_node: node,
-                    ret: Ty::Unit,
-                    loop_depth: 0,
-                    defer_depth: 0,
-                    scopes: vec![HashMap::new()],
-                    capture_outer: None,
-                };
-                let lid = self.new_local(
+                let bound = self.new_local(
                     module,
                     None,
                     name.text.clone(),
@@ -1014,13 +1072,20 @@ impl Sema {
                     true,
                     name.span,
                 );
-                ctx.scopes[0].insert(name.text.clone(), lid);
-                let pt = self.check_expr(&mut ctx, pred, Some(Ty::Bool));
-                if !self.coerce_node(&mut ctx, pred, &pt, &Ty::Bool) {
-                    let sp = self.loaded.modules[module].ast.span(pred);
-                    self.type_mismatch(sp, &Ty::Bool, &pt);
-                }
-                Ty::Refined(Box::new(base))
+                let rid = self.refinements.len() as u32;
+                let pred_span = pred_span;
+                self.refinements.push(RefinementInfo {
+                    base: base.clone(),
+                    pred,
+                    module,
+                    bound_local: bound,
+                    var_name: name.text.clone(),
+                    var_span: name.span,
+                    span: pred_span,
+                    pred_span,
+                    extra_locals: self.type_locals.clone(),
+                });
+                Ty::Refined(Box::new(base), rid)
             }
             TypeNode::Handle { inner } => {
                 Ty::Handle(Box::new(self.resolve_type(module, inner)))
@@ -1793,7 +1858,7 @@ impl Sema {
             }
             Ty::Pool(_) | Ty::Queue(_) | Ty::Fn { .. } => false,
             Ty::TypeParam { .. } => true,
-            Ty::Refined(_) => true,
+            Ty::Refined(_, _) => true,
         }
     }
 
@@ -1873,15 +1938,7 @@ impl Sema {
             };
             for f in fields {
                 if let Some(default_node) = f.default {
-                    let mut ctx = FnCtx {
-                        module,
-                        fn_node: node,
-                        ret: Ty::Unit,
-                        loop_depth: 0,
-                        defer_depth: 0,
-                        scopes: Vec::new(),
-                        capture_outer: None,
-                    };
+                    let mut ctx = FnCtx::new(module, node, Ty::Unit);
                     let ty = self.check_expr(&mut ctx, default_node, Some(f.ty.clone()));
                     if !self.coerce_node(&mut ctx, default_node, &ty, &f.ty) {
                         let sp = self.loaded.modules[module].ast.span(default_node);
@@ -1894,15 +1951,7 @@ impl Sema {
         for i in 0..self.defs.len() {
             let (module, node) = (self.defs[i].module, self.defs[i].node);
             if let DefKind::Global(info) = self.defs[i].kind.clone() {
-                let mut ctx = FnCtx {
-                    module,
-                    fn_node: node,
-                    ret: Ty::Unit,
-                    loop_depth: 0,
-                    defer_depth: 0,
-                    scopes: Vec::new(),
-                    capture_outer: None,
-                };
+                let mut ctx = FnCtx::new(module, node, Ty::Unit);
                 if let Some(init) = info.init {
                     let ty = self.check_expr(&mut ctx, init, info.ty.clone());
                     self.reject_escaping_callable(module, init, &ty, "a global");
@@ -1935,22 +1984,26 @@ impl Sema {
                 DefKind::Fn(f) => f.clone(),
                 _ => continue,
             };
-            let Some(body) = fn_info.body else { continue };
             let def_id = DefId(i as u32);
             self.with_def_generics(def_id, |s| {
-                let mut ctx = FnCtx {
-                    module,
-                    fn_node: node,
-                    ret: fn_info.ret.clone(),
-                    loop_depth: 0,
-                    defer_depth: 0,
-                    scopes: vec![HashMap::new()],
-                    capture_outer: None,
-                };
+                s.check_fn_contracts(def_id, module, node, &fn_info.params, &fn_info.ret, fn_info.purity);
+            });
+            let Some(body) = fn_info.body else { continue };
+            self.with_def_generics(def_id, |s| {
+                let mut ctx = FnCtx::new(module, node, fn_info.ret.clone());
+                ctx.purity = fn_info.purity;
+                ctx.self_def = Some(def_id);
+                ctx.spec_body = fn_info.purity == Purity::Spec;
                 for p in &fn_info.params {
                     ctx.scopes[0].insert(p.name.clone(), p.local);
                 }
                 let body_ty = s.check_block(&mut ctx, body, Some(fn_info.ret.clone()));
+                if fn_info.purity == Purity::Pure {
+                    s.check_pure_fn_escapes(module, node, body, &fn_info.params);
+                }
+                if fn_info.purity == Purity::Spec {
+                    s.validate_spec_fn_body(module, body);
+                }
                 if !matches!(fn_info.ret, Ty::Unit | Ty::Never)
                     && body_ty != Ty::Unit
                     && !s.can_coerce(&body_ty, &fn_info.ret)
@@ -2171,5 +2224,7 @@ fn node_of_type(
 }
 
 include!("check_expr.rs");
+
+include!("check_contracts.rs");
 
 include!("generics.rs");

@@ -1,0 +1,9 @@
+error[E0811]: `ensures_err MathErr.Overflow` does not match this function's error type
+ --> input.levy:5:5
+  |
+2 | fn div(a: i64, b: i64) -> i64 ! MathErr
+  |                           ------------- returns `i64 ! MathErr`
+5 |     ensures_err MathErr.Overflow => result > 0
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `MathErr` has no variant `Overflow`
+  |
+  = help: use an existing variant, the error type `MathErr`, or `_` (§12.1)

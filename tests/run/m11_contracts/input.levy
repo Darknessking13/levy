@@ -1,0 +1,172 @@
+import std::io;
+
+type Pos = { x: i32 | x > 0 };
+type PosSpec = { x: i32 | pos_spec(x) };
+
+struct Holder {
+    value: Pos,
+}
+
+spec fn pos_spec(x: i32) -> bool { return x > 0; }
+
+pure fn double(n: i32) -> i32
+    requires n >= -1000000
+    ensures result == n + n
+{
+    return n + n;
+}
+
+fn deposit(balance: i32, amount: Pos) -> i32
+    requires amount > 0
+    requires balance >= 0
+    ensures result == balance + amount
+    ensures double(amount) == amount * 2
+{
+    return balance + amount;
+}
+
+fn sum_to(n: i64) -> i64
+    requires n >= 0
+    ensures result >= 0
+    ensures result == old(n) * (old(n) + 1) / 2
+{
+    var i: i64 = 0;
+    var acc: i64 = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant acc == i * (i + 1) / 2
+        decreases n - i
+    {
+        i += 1;
+        acc += i;
+        assert acc == i * (i + 1) / 2;
+    }
+    return acc;
+}
+
+fn all_pos(a: [:]const i32) -> bool
+    requires a.len >= 0
+    ensures result == (forall i in 0..a.len : pos_spec(a[i]))
+{
+    var i: i64 = 0;
+    while i < a.len
+        invariant 0 <= i && i <= a.len
+        invariant forall j in 0..i : pos_spec(a[j])
+        decreases a.len - i
+    {
+        if a[i] <= 0 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn drain(buf: &[+]i32) -> i64
+    ensures buf.len == 0
+    ensures result == old(buf.len)
+{
+    let n = buf.len;
+    buf.clear();
+    return n;
+}
+
+fn inc_pos(p: PosSpec) -> Pos {
+    let v: Pos = p;
+    var w: Pos = v;
+    w = w + 1;
+    let h = Holder { value: w };
+    return h.value;
+}
+
+fn range_sum(n: i64) -> i64
+    ensures result >= 0
+{
+    var acc: i64 = 0;
+    for i in 0..n
+        invariant acc >= 0
+        decreases n - i
+    {
+            acc += i;
+    }
+    return acc;
+}
+
+fn each_sum(xs: [:]const i64) -> i64
+    ensures result >= 0
+{
+    var acc: i64 = 0;
+    for x, idx in xs
+        invariant acc >= 0
+        decreases xs.len - idx
+    {
+        acc += x;
+    }
+    return acc;
+}
+
+fn bump_ref(p: &const i32) -> i32
+    requires *p >= 0
+    ensures result == old(*p) + 1
+    ensures result == old(p) + 1
+{
+    return *p + 1;
+}
+
+fn maybe(x: i64) -> i64? {
+    if x > 0 { return x; }
+    return null;
+}
+
+fn countdown(x: i64) -> i64
+    requires x >= 0
+    ensures result >= 0
+{
+    var n: i64 = x;
+    var acc: i64 = 0;
+    while let Some(v) = maybe(n)
+        invariant acc >= 0
+        decreases n
+    {
+        acc += v;
+        n -= 1;
+    }
+    return acc;
+}
+
+enum MathErr { DivZero }
+
+fn div(a: i64, b: i64) -> i64 ! MathErr
+    requires b >= 0
+    ensures result == a / b
+    ensures_err MathErr.DivZero => err == MathErr.DivZero
+{
+    if b == 0 {
+        return Err(MathErr.DivZero);
+    }
+    return Ok(a / b);
+}
+
+fn main() {
+    io::println(str("after=", deposit(100, 25)));
+    io::println(str("sum=", sum_to(10)));
+    let data: [i32; 4] = [1, 2, 3, 4];
+    io::println(str(all_pos(data[..])));
+    var buf: [+]i32 = [1, 2, 3];
+    io::println(str("drained=", drain(&buf), ",", buf.len));
+    io::println(str("inc=", inc_pos(4)));
+    io::println(str("range=", range_sum(5)));
+    let nums: [i64; 4] = [1, 2, 3, 4];
+    io::println(str("each=", each_sum(nums[..])));
+    match div(10, 0) {
+        Ok(v) => io::println(str("ok=", v)),
+        Err(MathErr.DivZero) => io::println("div by zero"),
+    }
+    match div(10, 2) {
+        Ok(v) => io::println(str("ok=", v)),
+        Err(MathErr.DivZero) => io::println("div by zero"),
+    }
+    var rv: i32 = 9;
+    io::println(str("bump_ref=", bump_ref(&rv)));
+    io::println(str("countdown=", countdown(5)));
+}

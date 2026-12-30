@@ -1,0 +1,7 @@
+error[E0803]: loop has `invariant` but no `decreases` clause
+ --> input.levy:3:5
+  |
+3 |     while i < n
+  |     ^^^^^^^^^^^ loop with invariant requires a termination measure
+  |
+  = help: add `decreases n - i` after the last `invariant` (§12.2)

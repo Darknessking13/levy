@@ -343,3 +343,55 @@ defaults where they conflict.
   passing closures or function items outside callable generic arguments reports
   E0601 with the spec-style explanation. Diagnostics produced while re-checking
   cloned specialized/closure bodies are deduplicated by code/message/span/data.
+
+
+## M11 implementation notes (landed)
+
+- Contract failure format is fixed and deterministic: `levy: contract violation
+  (mode=off|requires|full|prove)` followed by two-space-indented `blame`,
+  `check`, `function`, `expr`, and `location` lines. Blame is kind-derived
+  (`caller` for requires/parameter refinement, `callee` for ensures/ensures_err/
+  return refinement, `loop` for loop invariants/decreases, `refinement` for
+  local/assignment refinement checks, `assert` for `assert`). Mode numbers are
+  off=0, requires=1, full=2, prove=3. Contract table file names are basenames
+  (§9.12); generated `#line` keeps the full input path.
+- Contract-table expression text preserves exact source text for clauses,
+  predicates, and loop contracts (including parentheses), while parameter
+  refinement predicates rename bound variables to destination names. Contract
+  table order is parameter refinements, requires, loop invariants in source
+  order, decreases pair (`measure >= 0`, `measure < old_measure`), ensures,
+  ensures_err; loop table/lowering always emits invariants before the
+  decreases pair.
+- `old(...)` snapshots are emitted after all entry refinements/requires and
+  before body execution, deduplicated by source text, and reject nested `old`,
+  `result`/`err` arguments, or placement outside postconditions (E0802).
+  `old(p)` and `old(*p)` are both supported for reference parameters.
+- `result`/`err` resolution and `ensures_err` matching follow the return and
+  error payload types. Non-ErrorUnion contracts may still use `ensures_err`
+  with the return type as the fallback payload type; `Optional` maps `err_ty` to
+  `Some(Unit)` so `ensures_err _` is allowed. E0807 distinguishes normal calls
+  with error-union results from possible bail/unwind propagation; callees
+  returning `Err` wrapped in match/coalesce do not produce false positives.
+- `assert` is emitted ungated in all modes, including `off`; front-end contract
+  purity/fragment/placement diagnostics still run in all modes. In `off` mode
+  no `old` snapshot is evaluated and contract check sites are skipped, though
+  the contract metadata table is still emitted.
+- Exit-order lowering checks return refinements and `ensures` on normal exits
+  and matching `ensures_err` on error exits before defers/stack restores; a
+  contract failure aborts hard without running defers/restores. Error vs normal
+  exit is determined by the ErrorUnion/Optional tag (Ok/Some=1, error/null=0),
+  including caught bail targets and intermediate bail propagation.
+- `spec fn` bodies are validated against the decidable fragment, inlined into
+  contract expressions (with local remapping restored on every early-return
+  path), and erased from generated C. Runtime calls report E0806. Recursive
+  spec functions report E0804; when also used in a refinement, both the direct
+  recursive call and the refinement call site are diagnosed.
+- Pure-function escape analysis treats parameters as caller-owned (so forwarding
+  or slicing a dynamic parameter is allowed) but rejects returning references or
+  addresses of locals and escaping local allocations; fragment checking rejects
+  string/char literals in contract/spec code.
+- Inclusive `for i in 0..=n` lowering stops after the final iteration without
+  re-checking invariants/decreases on a non-existent back-edge. `while let`
+  loops participate in the same loop-contract lowering as `while`/`for`.
+- `--contracts=prove` is rejected with E0809 until the v2 verifier; unknown
+  mode names exit with status 2 and the documented message.
