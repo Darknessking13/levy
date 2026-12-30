@@ -1,0 +1,8 @@
+error[E0702]: `bail ... to target` has no matching active `target` frame on call path
+ --> input.levy:2:5
+  |
+2 |     bail 1 to target;
+  |     ---------------- `target` is not active on all paths reaching this `bail`
+  |
+  = note: every static call path reaching this `bail` must already have an active `target` frame
+  = help: call this function only within `target`'s dynamic call tree, or return `T ! E` with `?`

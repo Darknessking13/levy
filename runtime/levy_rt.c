@@ -73,6 +73,7 @@ bool levy_ctx_init(levy_ctx *ctx, size_t n_stacks, size_t reserve_bytes) {
     ctx->stack_reserve = reserve_bytes == 0 ? (16u * 1024u * 1024u) : reserve_bytes;
     ctx->err_target = LEVY_ERR_NONE;
     ctx->err_slot = NULL;
+    ctx->bail_frames = NULL;
     ctx->globals = NULL;
     if (n_stacks == 0) {
         ctx->stacks = NULL;
@@ -470,3 +471,8 @@ void levy_run_global_ctors(levy_ctx *ctx) {
     (void)ctx;
 }
 
+
+void levy_bail_missing_abort(int target) {
+    fprintf(stderr, "levy runtime error: uncaught bail target %d\n", target);
+    abort();
+}

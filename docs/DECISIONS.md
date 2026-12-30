@@ -266,3 +266,29 @@ defaults where they conflict.
   weakening it. M8 fixtures added for all five mandated diagnostics
   (E0101/E0104/E0107/E0201/E0503), growable-array behavior, stack overflow
   abort, and gcc+clang ASan/UBSan compilation of the dynamic-array fixture.
+
+## M9 implementation notes (landed)
+
+- Optional/error-union representation: packed byte aggregates with a one-byte
+  tag at offset 0 and payload at offset 8 (`Optional`: 0 = null, 1 = Some;
+  `ErrorUnion`: 0 = Err, 1 = Ok). All loads/stores use `memcpy` helpers, so
+  unaligned payloads are safe under C11. Equality and formatting helpers cover
+  both kinds (`null`/`Some(...)`/`Ok(...)`/`Err(...)`).
+- `bail ... to` uses both `ctx->err_target`/`ctx->err_slot` and a linked stack
+  of active `levy_bail_frame` records so recursive/nested targets resolve to
+  the innermost active frame. While cleanup defers execute during propagation,
+  `ctx->err_target` is temporarily masked and restored afterward so ordinary
+  functions called from a defer cannot mistake the outer unwind for their own
+  failure. A runtime abort helper handles a missing frame defensively if static
+  E0702 checking is bypassed.
+- `guard cond` without `else` has no divergence block in the grammar; it aborts
+  at runtime when the condition is false (assertion-like). `guard cond else`
+  and `guard let ... else` run the else block on failure, after which execution
+  continues with the statically bound locals.
+- Defer restriction E0703 also rejects `?` propagation inside a `defer` body in
+  addition to the spec's `return`/`break`/`continue`/`bail` and bailing-callee
+  rules, because `?` performs an early function return.
+- `tests/diagnostics/not_implemented` was retargeted from the now-implemented
+  M9 `??` coalescing operator to a generic function (`fn id[T](x: T) -> T`),
+  which is the next remaining milestone (M10 generic parameters). This keeps
+  the diagnostic test active without weakening it.

@@ -227,3 +227,82 @@ and runs under both `gcc` and `clang` with
 -fno-sanitize-recover=all`. Stack overflow fixture expects
 `data stack overflow` abort. `tests/diagnostics/not_implemented` now targets
 M9 `??` optional coalescing.
+
+## M9 optionals, error unions, `defer`, and multi-frame `bail` (landed)
+
+- `T?` and `T ! E` compile to packed tagged aggregates (tag byte at offset 0:
+  optionals `0 = null`, `1 = Some`; error unions `0 = Err`, `1 = Ok`; payload
+  at offset 8). Constructors `Some`/`Ok`/`Err`, `null`, implicit `T -> T?`
+  promotion, error-union auto-wrap on `return` when `T != E`, `if let`,
+  `while let`, `guard let`, `guard cond`, and exhaustive `match` patterns over
+  `Some`/`null`/`Ok`/`Err` (including nested enum error payloads) are
+  implemented end-to-end.
+- `?` propagates `null` from optionals or `Err(e)` from error unions after
+  running active defers and restoring data stacks; the enclosing return type
+  is checked by sema (exact error type). `!` unwraps both forms and aborts with
+  a formatted runtime diagnostic containing file/line and the error value.
+  `??` is right-associative, short-circuiting, and accepts either the inner
+  value type or diverging jump expressions (`return`, `bail`, `break`,
+  `continue`).
+- `defer` bodies are tracked per lexical block/loop/function scope and run in
+  LIFO order on normal block exit, early `return`, `?` propagation, `break`/
+  `continue`, and `bail` unwinding. Defers run before data-stack restores and
+  before the function's bail frame is popped. `break`/`continue` inside loops
+  unwind the active loop-scope defers before restoring loop-scope stack marks.
+  Defers cannot contain `return`/`break`/`continue`/`bail`/`?` nor call
+  functions that may `bail` past them (E0703).
+- `bail expr to target` uses `levy_ctx.err_target` plus a linked stack of
+  active `levy_bail_frame` records (`target_id`, slot pointer, slot capacity)
+  so nested and recursive targets catch the innermost matching active frame.
+  Intermediate frames check `ctx->err_target` after every call, run their
+  active defers in LIFO order with the in-flight target masked while cleanup
+  runs, restore stack marks, pop their frame, and propagate a zero return.
+  A runtime safety fallback aborts if no active target frame exists.
+- Static validation implemented: E0702 call-graph path check for uncaught
+  `bail ... to` targets, and E0703 defer-jump / defer-bailing-callee checks.
+  Analysis walkers now visit M9 constructs (`defer`, `guard`, `while let`,
+  `if let`, `?`, `!`, `bail`, coalescing) so stack plans and view-root checks
+  do not skip them.
+- codegen centralizes all function exits in `emit_cleanup_and_return`; a
+  marked M11 contract hook sits at the top of that helper so `ensures` /
+  `ensures_err` can be emitted before active defers and stack restores while
+  `result` and `&T` parameters remain alive.
+- M9 fixtures added: `tests/run/m9_optionals_errors` and
+  `tests/run/m9_defer_bail` (both also compiled/run under gcc+clang with
+  `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
+  -fno-sanitize-recover=all`), abort fixtures
+  `tests/run/m9_unwrap_err_abort` and `tests/run/m9_unwrap_null_abort`, and
+  diagnostics `tests/diagnostics/m9_uncaught_bail`,
+  `tests/diagnostics/m9_defer_jump`, `tests/diagnostics/m9_defer_call`.
+  `tests/diagnostics/not_implemented` was retargeted from M9 `??` to the
+  remaining M10 generic-function fixture.
+- Known M9 limits (honest/deferred): closure bail paths and function values
+  await M10; contract exit checks (`ensures`/`ensures_err`) await M11 (only
+  the deterministic ordering hook exists now); `guard cond;` without `else`
+  aborts at runtime like an assertion; `str(...)` does not format whole
+  optional/error-union values directly (use pattern matching/`!`); error-union
+  `?` assumes matching error type layout, which sema enforces by exact type
+  equality.
+
+### M9 commands run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test -q --workspace
+./target/debug/levyc run tests/run/m9_optionals_errors/input.levy
+./target/debug/levyc run tests/run/m9_defer_bail/input.levy
+./target/debug/levyc run tests/run/m9_unwrap_err_abort/input.levy
+./target/debug/levyc run tests/run/m9_unwrap_null_abort/input.levy
+./target/debug/levyc check tests/diagnostics/m9_uncaught_bail/input.levy
+./target/debug/levyc check tests/diagnostics/m9_defer_jump/input.levy
+./target/debug/levyc check tests/diagnostics/m9_defer_call/input.levy
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_clang.o
+gcc -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_clang.o
+python3 tools/check_grammar.py
+```
+
+M9 test result: 71 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
+lexer 7, parser 6, parser-spec 2, levyc 42). Grammar checker: 31 spec blocks,
+25 parsed, 6 known-informative, 0 unexpected failures.

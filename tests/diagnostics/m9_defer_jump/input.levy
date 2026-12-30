@@ -1,0 +1,9 @@
+fn main() {
+    defer { return; }
+    loop {
+        defer { break; }
+        defer { continue; }
+        break;
+    }
+    defer { bail () to main; }
+}

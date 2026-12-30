@@ -1,0 +1,27 @@
+error[E0703]: `return` is not allowed inside a `defer` body
+ --> input.levy:2:13
+  |
+2 |     defer { return; }
+  |             ^
+  |
+
+error[E0703]: `break` is not allowed inside a `defer` body
+ --> input.levy:4:17
+  |
+4 |         defer { break; }
+  |                 ^
+  |
+
+error[E0703]: `continue` is not allowed inside a `defer` body
+ --> input.levy:5:17
+  |
+5 |         defer { continue; }
+  |                 ^
+  |
+
+error[E0703]: `bail` is not allowed inside a `defer` body
+ --> input.levy:8:13
+  |
+8 |     defer { bail () to main; }
+  |             ^
+  |

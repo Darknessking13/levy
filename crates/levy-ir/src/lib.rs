@@ -111,6 +111,16 @@ pub enum IrAggKind {
     /// Runtime-sized sequence `[]T`, `[..]T`, `[+]T`, `[+-]T`: 32-byte
     /// header `{ data @0, len @8, cap @16, stack_id @24 }`.
     DynArray { elem: IrType, elem_size: u64, seq: DynSeqKind },
+    /// Optional `T?`: tag byte at 0 (`1` = Some), payload at `payload_offset`.
+    Optional { inner: IrType, inner_size: u64, payload_offset: u64 },
+    /// Error union `T ! E`: tag byte at 0 (`1` = Ok), payload at `payload_offset`.
+    ErrorUnion {
+        ok: IrType,
+        ok_size: u64,
+        err: IrType,
+        err_size: u64,
+        payload_offset: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -217,6 +227,10 @@ pub enum IrPattern {
     Bind { local: u32, inner: Option<Box<IrPattern>> },
     Tuple(Vec<IrPattern>),
     Enum { variant: u32, fields: Vec<IrPattern> },
+    Some(Box<IrPattern>),
+    Null,
+    Ok(Box<IrPattern>),
+    Err(Box<IrPattern>),
     Or(Vec<IrPattern>),
 }
 
@@ -297,6 +311,10 @@ pub enum IrStmt {
     AssignPlace { place: IrPlace, op: AssignOp, rhs: IrExpr, span: Span },
     Break { span: Span },
     Continue { span: Span },
+    Defer { id: u32, body: IrBlock, span: Span },
+    Guard { pat: IrPattern, scrut: IrExpr, else_block: IrBlock, span: Span },
+    GuardCond { cond: IrExpr, else_block: Option<IrBlock>, span: Span },
+    WhileLet { pat: IrPattern, scrut: IrExpr, body: IrBlock, span: Span },
 }
 
 impl IrStmt {
@@ -312,7 +330,11 @@ impl IrStmt {
             | IrStmt::Loop { span, .. }
             | IrStmt::AssignPlace { span, .. }
             | IrStmt::Break { span }
-            | IrStmt::Continue { span } => *span,
+            | IrStmt::Continue { span }
+            | IrStmt::Defer { span, .. }
+            | IrStmt::Guard { span, .. }
+            | IrStmt::GuardCond { span, .. }
+            | IrStmt::WhileLet { span, .. } => *span,
         }
     }
 }
@@ -390,6 +412,17 @@ pub enum IrExprKind {
     ArrayIsEmpty { base: Box<IrExpr> },
     ArrayIndexOf { base: Box<IrExpr>, value: Box<IrExpr> },
     Sizeof(u64),
+    Some { agg: u32, value: Box<IrExpr> },
+    Null { agg: u32 },
+    Ok { agg: u32, value: Box<IrExpr> },
+    Err { agg: u32, value: Box<IrExpr> },
+    Try { expr: Box<IrExpr> },
+    Bang { expr: Box<IrExpr> },
+    Coalesce { lhs: Box<IrExpr>, rhs: Box<IrExpr> },
+    Bail { target_id: u32, expr: Box<IrExpr> },
+    JumpReturn { expr: Option<Box<IrExpr>> },
+    JumpBreak,
+    JumpContinue,
 }
 
 #[derive(Clone, Debug)]
@@ -515,6 +548,32 @@ fn dump_stmt(s: &IrStmt, depth: usize, out: &mut String) {
         IrStmt::AssignPlace { place, op, rhs, .. } => {
             out.push_str(&format!("place {:?} {:?}= {}\n", place, op, dump_expr_inline(rhs)));
         }
+        IrStmt::Defer { id, body, .. } => {
+            out.push_str(&format!("defer #{id} {{\n"));
+            dump_block(body, depth + 1, out);
+            ind(depth, out);
+            out.push_str("}\n");
+        }
+        IrStmt::Guard { pat, scrut, else_block, .. } => {
+            out.push_str(&format!("guard {:?} = {} else {{\n", pat, dump_expr_inline(scrut)));
+            dump_block(else_block, depth + 1, out);
+            ind(depth, out);
+            out.push_str("}\n");
+        }
+        IrStmt::GuardCond { cond, else_block, .. } => {
+            out.push_str(&format!("guard {} else {{\n", dump_expr_inline(cond)));
+            if let Some(b) = else_block {
+                dump_block(b, depth + 1, out);
+            }
+            ind(depth, out);
+            out.push_str("}\n");
+        }
+        IrStmt::WhileLet { pat, scrut, body, .. } => {
+            out.push_str(&format!("while let {:?} = {} {{\n", pat, dump_expr_inline(scrut)));
+            dump_block(body, depth + 1, out);
+            ind(depth, out);
+            out.push_str("}\n");
+        }
     }
 }
 
@@ -627,6 +686,17 @@ fn dump_expr_inline(e: &IrExpr) -> String {
         IrExprKind::ArrayIsEmpty { base } => format!("is_empty({})", dump_expr_inline(base)),
         IrExprKind::ArrayIndexOf { base, value } => format!("index_of({}, {})", dump_expr_inline(base), dump_expr_inline(value)),
         IrExprKind::Sizeof(n) => format!("sizeof={}", n),
+        IrExprKind::Some { agg, value } => format!("some#{}[{}]", agg, dump_expr_inline(value)),
+        IrExprKind::Null { agg } => format!("null#{}", agg),
+        IrExprKind::Ok { agg, value } => format!("ok#{}[{}]", agg, dump_expr_inline(value)),
+        IrExprKind::Err { agg, value } => format!("err#{}[{}]", agg, dump_expr_inline(value)),
+        IrExprKind::Try { expr } => format!("try({})", dump_expr_inline(expr)),
+        IrExprKind::Bang { expr } => format!("bang({})", dump_expr_inline(expr)),
+        IrExprKind::Coalesce { lhs, rhs } => format!("coalesce({}, {})", dump_expr_inline(lhs), dump_expr_inline(rhs)),
+        IrExprKind::Bail { target_id, expr } => format!("bail#{} to#{}", dump_expr_inline(expr), target_id),
+        IrExprKind::JumpReturn { expr } => format!("jump_return({})", expr.as_ref().map(|e| dump_expr_inline(e)).unwrap_or_default()),
+        IrExprKind::JumpBreak => "jump_break".to_string(),
+        IrExprKind::JumpContinue => "jump_continue".to_string(),
     }
 }
 
@@ -676,6 +746,7 @@ struct Lower<'a> {
     current_nrvo_local: Option<u32>,
     scope_stack_stack: Vec<Vec<u32>>,
     current_fn_has_ret_stack: bool,
+    next_defer_id: u32,
 }
 
 pub const RET_DST_STACK: u32 = u32::MAX;
@@ -689,6 +760,8 @@ enum AggKey {
     Bounded(IrType, u64),
     Slice(IrType, bool),
     DynArray(IrType, DynSeqKind),
+    Optional(IrType),
+    ErrorUnion(IrType, IrType),
 }
 
 #[derive(Clone, Debug)]
@@ -730,6 +803,7 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         current_nrvo_local: None,
         scope_stack_stack: Vec::new(),
         current_fn_has_ret_stack: false,
+        next_defer_id: 0,
     };
     l.check_value_cycles();
     if !l.diags.is_empty() {
@@ -1020,6 +1094,15 @@ impl<'a> Lower<'a> {
             Ty::Slice { is_const, inner } => {
                 let et = self.ir_type(inner, span)?;
                 self.intern_slice(et, *is_const, span)
+            }
+            Ty::Optional(inner) => {
+                let it = self.ir_type(inner, span)?;
+                self.intern_optional(it, span)
+            }
+            Ty::ErrorUnion(ok, err) => {
+                let o = self.ir_type(ok, span)?;
+                let e = self.ir_type(err, span)?;
+                self.intern_error_union(o, e, span)
             }
             Ty::Ref { is_const, inner } => {
                 let it = self.ir_type(inner, span)?;
@@ -1320,6 +1403,74 @@ impl<'a> Lower<'a> {
         Some(IrType::Agg(idx))
     }
 
+    fn intern_optional(&mut self, inner: IrType, span: Span) -> Option<IrType> {
+        let key = AggKey::Optional(inner);
+        if let Some(&id) = self.agg_keys.get(&key) {
+            return Some(IrType::Agg(id));
+        }
+        if self.building.contains(&key) {
+            self.recursive_type_error("optional", span);
+            return None;
+        }
+        let idx = self.aggregates.len() as u32;
+        let c_name = self.unique_c_name(&format!("Opt_{}", idx), idx);
+        self.agg_keys.insert(key.clone(), idx);
+        self.building.insert(key.clone());
+        let (inner_size, _) = self.ir_size_align(inner);
+        let payload_offset = 8u64;
+        let has_payload = !matches!(inner, IrType::Unit | IrType::Never) && inner_size > 0;
+        let size = if has_payload { payload_offset + inner_size } else { 8 };
+        self.aggregates.push(IrAgg {
+            c_name,
+            size,
+            align: 1,
+            kind: IrAggKind::Optional { inner, inner_size, payload_offset },
+        });
+        self.building.remove(&key);
+        Some(IrType::Agg(idx))
+    }
+
+    fn intern_error_union(&mut self, ok: IrType, err: IrType, span: Span) -> Option<IrType> {
+        let key = AggKey::ErrorUnion(ok, err);
+        if let Some(&id) = self.agg_keys.get(&key) {
+            return Some(IrType::Agg(id));
+        }
+        if self.building.contains(&key) {
+            self.recursive_type_error("error union", span);
+            return None;
+        }
+        let idx = self.aggregates.len() as u32;
+        let c_name = self.unique_c_name(&format!("Res_{}", idx), idx);
+        self.agg_keys.insert(key.clone(), idx);
+        self.building.insert(key.clone());
+        let (ok_size, _) = self.ir_size_align(ok);
+        let (err_size, _) = self.ir_size_align(err);
+        let has_ok = !matches!(ok, IrType::Unit | IrType::Never) && ok_size > 0;
+        let has_err = !matches!(err, IrType::Unit | IrType::Never) && err_size > 0;
+        let payload_offset = 8u64;
+        let payload = match (has_ok, has_err) {
+            (true, true) => ok_size.max(err_size),
+            (true, false) => ok_size,
+            (false, true) => err_size,
+            (false, false) => 0,
+        };
+        let size = if payload > 0 { payload_offset + payload } else { 8 };
+        self.aggregates.push(IrAgg {
+            c_name,
+            size,
+            align: 1,
+            kind: IrAggKind::ErrorUnion {
+                ok,
+                ok_size,
+                err,
+                err_size,
+                payload_offset,
+            },
+        });
+        self.building.remove(&key);
+        Some(IrType::Agg(idx))
+    }
+
     fn intern_ref(&mut self, inner: IrType, is_const: bool) -> IrType {
         let key = (inner, is_const);
         if let Some(&id) = self.ref_keys.get(&key) {
@@ -1344,7 +1495,9 @@ impl<'a> Lower<'a> {
                 | IrAggKind::Array { .. }
                 | IrAggKind::Bounded { .. }
                 | IrAggKind::Slice { .. }
-                | IrAggKind::DynArray { .. } => None,
+                | IrAggKind::DynArray { .. }
+                | IrAggKind::Optional { .. }
+                | IrAggKind::ErrorUnion { .. } => None,
             },
             _ => None,
         }
@@ -1375,6 +1528,7 @@ impl<'a> Lower<'a> {
     ) -> Option<IrFunction> {
         self.failed = false;
         self.current_fn_node = fn_node.0;
+        self.next_defer_id = 0;
         let span = info.span;
         let ret_stack_param = levy_analysis::type_needs_stack(self.checked, &info.ret);
         self.current_fn_has_ret_stack = ret_stack_param;
@@ -1605,7 +1759,7 @@ impl<'a> Lower<'a> {
 
     fn coerce_to(
         &mut self,
-        _module: usize,
+        module: usize,
         e: IrExpr,
         from: &Ty,
         to: &Ty,
@@ -1615,6 +1769,39 @@ impl<'a> Lower<'a> {
         let to_s = to.strip_refined();
         if from_s.is_error() || to_s.is_error() || from_s == to_s {
             return Some(e);
+        }
+        if matches!(from_s, Ty::Never) {
+            return Some(e);
+        }
+        if let Ty::Optional(to_inner) = to_s {
+            if !matches!(from_s, Ty::Optional(_)) {
+                let inner_expr = self.coerce_to(module, e, from, to_inner, span)?;
+                let target_ty = self.ir_type(to, span)?;
+                let agg = match target_ty {
+                    IrType::Agg(i) => i,
+                    _ => return Some(IrExpr { kind: IrExprKind::Error, ty: target_ty, span }),
+                };
+                return Some(IrExpr {
+                    kind: IrExprKind::Some { agg, value: Box::new(inner_expr) },
+                    ty: target_ty,
+                    span,
+                });
+            }
+        }
+        if let Ty::ErrorUnion(ok, _err) = to_s {
+            if !matches!(from_s, Ty::ErrorUnion(..)) {
+                let ok_expr = self.coerce_to(module, e, from, ok, span)?;
+                let target_ty = self.ir_type(to, span)?;
+                let agg = match target_ty {
+                    IrType::Agg(i) => i,
+                    _ => return Some(IrExpr { kind: IrExprKind::Error, ty: target_ty, span }),
+                };
+                return Some(IrExpr {
+                    kind: IrExprKind::Ok { agg, value: Box::new(ok_expr) },
+                    ty: target_ty,
+                    span,
+                });
+            }
         }
         let ref_to_array = matches!(
             from_s,
@@ -1941,12 +2128,50 @@ impl<'a> Lower<'a> {
             levy_ast::StmtKind::Expr { expr, .. } => {
                 self.lower_stmt_expr(module, expr, out);
             }
-            levy_ast::StmtKind::Defer { span, .. } => {
-                self.not_impl("M9", "`defer` statements", span);
+            levy_ast::StmtKind::Defer { body, span } => {
+                let body_block = match self.checked.loaded.modules[module].ast.kind(body).clone() {
+                    levy_ast::NodeKind::Block(_) => self.lower_block(module, body),
+                    levy_ast::NodeKind::Stmt(_) => {
+                        let mut stmts = Vec::new();
+                        self.lower_stmt(module, body, &mut stmts);
+                        IrBlock { stmts, tail: None, span, scope_stacks: Vec::new() }
+                    }
+                    _ => {
+                        let mut stmts = Vec::new();
+                        if let Some(e) = self.lower_expr(module, body) {
+                            stmts.push(IrStmt::Expr { expr: e, span });
+                        }
+                        IrBlock { stmts, tail: None, span, scope_stacks: Vec::new() }
+                    }
+                };
+                let id = self.next_defer_id;
+                self.next_defer_id += 1;
+                out.push(IrStmt::Defer { id, body: body_block, span });
             }
-            levy_ast::StmtKind::Guard { span, .. } => {
-                self.not_impl("M9", "`guard` statements", span);
-            }
+            levy_ast::StmtKind::Guard { kind, span } => match kind {
+                levy_ast::GuardKind::Let { pat, expr, else_block } => {
+                    let scrut = match self.lower_expr(module, expr) {
+                        Some(x) => x,
+                        None => return,
+                    };
+                    let scrut_ty = self.checked.node_ty(module, expr).clone();
+                    let mut bind_map = HashMap::new();
+                    let ipat = match self.lower_pattern(module, pat, &scrut_ty, &mut bind_map) {
+                        Some(p) => p,
+                        None => return,
+                    };
+                    let eb = self.lower_block(module, else_block);
+                    out.push(IrStmt::Guard { pat: ipat, scrut, else_block: eb, span });
+                }
+                levy_ast::GuardKind::Expr { cond, else_block, .. } => {
+                    let c = match self.lower_expr(module, cond) {
+                        Some(x) => x,
+                        None => return,
+                    };
+                    let eb = else_block.map(|b| self.lower_block(module, b));
+                    out.push(IrStmt::GuardCond { cond: c, else_block: eb, span });
+                }
+            },
             levy_ast::StmtKind::Assert { span, .. } => {
                 self.not_impl("M11", "`assert` statements", span);
             }
@@ -2096,7 +2321,22 @@ impl<'a> Lower<'a> {
                 out.push(IrStmt::Break { span });
             }
             levy_ast::ExprKind::Continue => out.push(IrStmt::Continue { span }),
-            levy_ast::ExprKind::While { cond, body, .. } => {
+            levy_ast::ExprKind::While { let_pat, cond, body, .. } => {
+                if let Some(pat) = let_pat {
+                    let c = match self.lower_expr(module, cond) {
+                        Some(c) => c,
+                        None => return,
+                    };
+                    let scrut_ty = self.checked.node_ty(module, cond).clone();
+                    let mut bind_map = HashMap::new();
+                    let ipat = match self.lower_pattern(module, pat, &scrut_ty, &mut bind_map) {
+                        Some(p) => p,
+                        None => return,
+                    };
+                    let b = self.lower_block(module, body);
+                    out.push(IrStmt::WhileLet { pat: ipat, scrut: c, body: b, span });
+                    return;
+                }
                 let c = match self.lower_expr(module, cond) {
                     Some(c) => c,
                     None => return,
@@ -2333,8 +2573,14 @@ impl<'a> Lower<'a> {
                 IrExprKind::Str(id)
             }
             levy_ast::ExprKind::NullLit => {
-                self.not_impl("M9", "`null` values in generated code", span);
-                return None;
+                let agg = match ty {
+                    IrType::Agg(i) => i,
+                    _ => {
+                        self.not_impl("M9", "`null` values in generated code", span);
+                        return None;
+                    }
+                };
+                IrExprKind::Null { agg }
             }
             levy_ast::ExprKind::SelfExpr => {
                 self.not_impl("M6", "`self` expressions", span);
@@ -2399,8 +2645,13 @@ impl<'a> Lower<'a> {
             }
             levy_ast::ExprKind::Binary { op, lhs, rhs, .. } => {
                 if op == levy_ast::BinOp::Coalesce {
-                    self.not_impl("M9", "`??` coalescing", span);
-                    return None;
+                    let l = self.lower_expr(module, lhs)?;
+                    let r = self.lower_expr_as(module, rhs, &node_ty)?;
+                    return Some(IrExpr {
+                        kind: IrExprKind::Coalesce { lhs: Box::new(l), rhs: Box::new(r) },
+                        ty,
+                        span,
+                    });
                 }
                 let lty = self.checked.node_ty(module, lhs).clone();
                 let rty = self.checked.node_ty(module, rhs).clone();
@@ -2645,9 +2896,51 @@ impl<'a> Lower<'a> {
                             }
                             IrExprKind::Builtin { kind: b, args: iargs }
                         }
-                        BuiltinKind::Some | BuiltinKind::Ok | BuiltinKind::Err => {
-                            self.not_impl("M9", "optional/error-union constructors in generated code", span);
-                            return None;
+                        BuiltinKind::Some => {
+                            let inner_ty = match node_ty.strip_refined() {
+                                Ty::Optional(inner) => (**inner).clone(),
+                                _ => Ty::Error,
+                            };
+                            let v = match args.first() {
+                                Some(a) => self.lower_expr_as(module, *a, &inner_ty)?,
+                                None => self.zero_expr(IrType::Unit, span),
+                            };
+                            let agg = match ty {
+                                IrType::Agg(i) => i,
+                                _ => {
+                                    self.not_impl("M9", "optional constructor", span);
+                                    return None;
+                                }
+                            };
+                            IrExprKind::Some { agg, value: Box::new(v) }
+                        }
+                        BuiltinKind::Ok | BuiltinKind::Err => {
+                            let (want_ty, is_ok) = match node_ty.strip_refined() {
+                                Ty::ErrorUnion(ok, err) => {
+                                    if b == BuiltinKind::Ok {
+                                        ((**ok).clone(), true)
+                                    } else {
+                                        ((**err).clone(), false)
+                                    }
+                                }
+                                _ => (Ty::Error, true),
+                            };
+                            let v = match args.first() {
+                                Some(a) => self.lower_expr_as(module, *a, &want_ty)?,
+                                None => self.zero_expr(IrType::Unit, span),
+                            };
+                            let agg = match ty {
+                                IrType::Agg(i) => i,
+                                _ => {
+                                    self.not_impl("M9", "error-union constructor", span);
+                                    return None;
+                                }
+                            };
+                            if is_ok {
+                                IrExprKind::Ok { agg, value: Box::new(v) }
+                            } else {
+                                IrExprKind::Err { agg, value: Box::new(v) }
+                            }
                         }
                     },
                     _ => {
@@ -2744,13 +3037,13 @@ impl<'a> Lower<'a> {
                 };
                 IrExprKind::SliceExpr { base: Box::new(b), lo, hi, inclusive }
             }
-            levy_ast::ExprKind::Try(_) => {
-                self.not_impl("M9", "`?` propagation in generated code", span);
-                return None;
+            levy_ast::ExprKind::Try(inner) => {
+                let e = self.lower_expr(module, inner)?;
+                IrExprKind::Try { expr: Box::new(e) }
             }
-            levy_ast::ExprKind::Bang(_) => {
-                self.not_impl("M9", "`!` force unwrap in generated code", span);
-                return None;
+            levy_ast::ExprKind::Bang(inner) => {
+                let e = self.lower_expr(module, inner)?;
+                IrExprKind::Bang { expr: Box::new(e) }
             }
             levy_ast::ExprKind::TypeApply { .. } => {
                 self.not_impl("M10", "generic value application in generated code", span);
@@ -2810,18 +3103,77 @@ impl<'a> Lower<'a> {
                 let blk = self.lower_block(module, b);
                 IrExprKind::Block(blk)
             }
-            levy_ast::ExprKind::Return(_) => {
-                self.not_impl("M5", "`return` inside an expression position", span);
-                return None;
+            levy_ast::ExprKind::Return(v) => {
+                let saved_dest = self.dest_stack;
+                if self.current_fn_has_ret_stack {
+                    self.dest_stack = Some(RET_DST_STACK);
+                }
+                let mut is_nrvo = false;
+                if let Some(vv) = v {
+                    if let levy_ast::ExprKind::Path { qual, .. } =
+                        self.checked.loaded.modules[module].ast.expr(vv)
+                    {
+                        if qual.len() == 1 {
+                            if let Resolution::Local(l) = self.checked.resolution(module, vv) {
+                                if self.current_nrvo_local == Some(l.0) {
+                                    is_nrvo = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let x = match v {
+                    Some(v) => {
+                        let r = if let Some(ret) = self.current_ret_ty.clone() {
+                            self.lower_expr_as(module, v, &ret)
+                        } else {
+                            self.lower_expr(module, v)
+                        };
+                        match r {
+                            Some(mut e) => {
+                                if self.current_fn_has_ret_stack
+                                    && !is_nrvo
+                                    && matches!(e.kind, IrExprKind::Local(_))
+                                {
+                                    e = IrExpr {
+                                        ty: e.ty,
+                                        span: e.span,
+                                        kind: IrExprKind::Copy {
+                                            expr: Box::new(e),
+                                            stack: RET_DST_STACK,
+                                        },
+                                    };
+                                }
+                                Some(Box::new(e))
+                            }
+                            None => None,
+                        }
+                    }
+                    None => None,
+                };
+                self.dest_stack = saved_dest;
+                IrExprKind::JumpReturn { expr: x }
             }
-            levy_ast::ExprKind::Bail { .. } => {
-                self.not_impl("M9", "`bail ... to`", span);
-                return None;
+            levy_ast::ExprKind::Bail { expr, target, target_span } => {
+                let def = match self.checked.resolution(module, node) {
+                    Resolution::Def(d) => d,
+                    _ => {
+                        self.not_impl("M9", "`bail ... to`", span);
+                        return None;
+                    }
+                };
+                let target_ret = match self.checked.def(def).kind.clone() {
+                    DefKind::Fn(f) => f.ret,
+                    _ => {
+                        let _ = (target, target_span);
+                        return None;
+                    }
+                };
+                let e = self.lower_expr_as(module, expr, &target_ret)?;
+                IrExprKind::Bail { target_id: def.0 + 1, expr: Box::new(e) }
             }
-            levy_ast::ExprKind::Break(_) | levy_ast::ExprKind::Continue => {
-                self.not_impl("M5", "jump inside expression position", span);
-                return None;
-            }
+            levy_ast::ExprKind::Break(_) => IrExprKind::JumpBreak,
+            levy_ast::ExprKind::Continue => IrExprKind::JumpContinue,
             levy_ast::ExprKind::StructLit { qual, args, fields, rest } => {
                 if !args.is_empty() {
                     self.not_impl("M10", "generic struct literals", span);
@@ -3017,10 +3369,7 @@ impl<'a> Lower<'a> {
         Some(match pk {
             levy_ast::PatternKind::Error => IrPattern::Wildcard,
             levy_ast::PatternKind::Wildcard => IrPattern::Wildcard,
-            levy_ast::PatternKind::Null => {
-                self.not_impl("M9", "`null` patterns in generated code", pspan);
-                return None;
-            }
+            levy_ast::PatternKind::Null => IrPattern::Null,
             levy_ast::PatternKind::Bool(b) => IrPattern::Bool(b),
             levy_ast::PatternKind::IntRange { start, end, inclusive } => {
                 let s = if start.neg { -(start.value as i128) } else { start.value as i128 };
@@ -3149,9 +3498,51 @@ impl<'a> Lower<'a> {
                             }
                             IrPattern::Enum { variant: vi as u32, fields }
                         }
-                        Ty::Optional(_) | Ty::ErrorUnion(..) => {
-                            self.not_impl("M9", "optional/error-union patterns in generated code", pspan);
-                            return None;
+                        Ty::Optional(inner) => {
+                            let name = variant
+                                .as_ref()
+                                .map(|n| n.text.as_str())
+                                .or_else(|| qual.last().map(|n| n.text.as_str()))
+                                .unwrap_or("");
+                            if name != "Some" {
+                                return None;
+                            }
+                            let inner_ty = (**inner).clone();
+                            let inner_pat = match &sub {
+                                levy_ast::PatternSub::Tuple(ps) => ps.first().copied(),
+                                _ => None,
+                            };
+                            let ip = match inner_pat {
+                                Some(p) => self.lower_pattern(module, p, &inner_ty, bind_map)?,
+                                None => IrPattern::Wildcard,
+                            };
+                            IrPattern::Some(Box::new(ip))
+                        }
+                        Ty::ErrorUnion(ok, err) => {
+                            let name = variant
+                                .as_ref()
+                                .map(|n| n.text.as_str())
+                                .or_else(|| qual.last().map(|n| n.text.as_str()))
+                                .unwrap_or("");
+                            let is_ok = match name {
+                                "Ok" => true,
+                                "Err" => false,
+                                _ => return None,
+                            };
+                            let inner_ty = if is_ok { (**ok).clone() } else { (**err).clone() };
+                            let inner_pat = match &sub {
+                                levy_ast::PatternSub::Tuple(ps) => ps.first().copied(),
+                                _ => None,
+                            };
+                            let ip = match inner_pat {
+                                Some(p) => self.lower_pattern(module, p, &inner_ty, bind_map)?,
+                                None => IrPattern::Wildcard,
+                            };
+                            if is_ok {
+                                IrPattern::Ok(Box::new(ip))
+                            } else {
+                                IrPattern::Err(Box::new(ip))
+                            }
                         }
                         Ty::Error => IrPattern::Wildcard,
                         _ => {

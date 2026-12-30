@@ -1,0 +1,12 @@
+fn bailer() -> i64 {
+    bail 1 to target;
+}
+
+fn target() -> i64 {
+    defer bailer();
+    return 0;
+}
+
+fn main() {
+    let x = target();
+}

@@ -1,0 +1,15 @@
+fn helper() -> i64 {
+    bail 1 to target;
+}
+
+fn target() -> i64 {
+    helper()
+}
+
+fn other() -> i64 {
+    helper()
+}
+
+fn main() {
+    let x = other();
+}

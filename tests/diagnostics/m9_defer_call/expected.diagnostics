@@ -1,0 +1,8 @@
+error[E0703]: `defer` body cannot call `bailer`, which may `bail` past the defer
+ --> input.levy:6:11
+  |
+6 |     defer bailer();
+  |           ^
+  |
+  = note: defer bodies must not contain `return`, `break`, `continue`, or `bail`, nor call functions that may bail
+  = help: move the bailing call out of the `defer` body

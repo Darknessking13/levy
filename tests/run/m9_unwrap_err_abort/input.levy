@@ -1,0 +1,7 @@
+enum E { Bad, Worse }
+
+fn main() {
+    let x: i64 ! E = Err(E.Worse);
+    let y = x!;
+    let z: i64 = y + 1;
+}

@@ -1,0 +1,31 @@
+log 3
+log 2
+log 1
+normal=7
+log 10
+opt_ok=4
+log 10
+opt_null=-1
+log 21
+log 20
+err_bad=-9
+log 21
+log 20
+err_ok=6
+log 32
+log 31
+log 30
+bail=42
+log 49
+log 40
+log 41
+rec=78
+log 50
+log 51
+log 52
+loop=2
+log 61
+log 60
+guard_none=-1
+log 60
+guard_some=8

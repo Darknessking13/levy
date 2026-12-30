@@ -56,6 +56,8 @@ typedef struct {
      * for the caught error value while a bail is in flight. */
     int err_target;
     void *err_slot;
+    /* Linked stack of active target frames for recursive/nested `bail`. */
+    struct levy_bail_frame *bail_frames;
 } levy_ctx;
 
 /* Reserve the address space for all N stacks of a context. Returns true on
@@ -160,11 +162,40 @@ void levy_bounds_abort(const char *file, int line);
  * `defer` blocks in LIFO order and restore their stack watermarks. */
 #define LEVY_ERR_NONE 0
 
+typedef struct levy_bail_frame {
+    int target_id;
+    void *slot;
+    size_t slot_size;
+    struct levy_bail_frame *prev;
+} levy_bail_frame;
+
+static inline void levy_bail_push(levy_ctx *ctx, levy_bail_frame *f,
+                                  int target_id, void *slot, size_t slot_size) {
+    f->target_id = target_id;
+    f->slot = slot;
+    f->slot_size = slot_size;
+    f->prev = ctx->bail_frames;
+    ctx->bail_frames = f;
+}
+
+static inline void levy_bail_pop(levy_ctx *ctx) {
+    if (ctx->bail_frames != NULL) ctx->bail_frames = ctx->bail_frames->prev;
+}
+
+void levy_bail_missing_abort(int target);
+
 static inline void levy_err_bail(levy_ctx *ctx, int target,
                                  const void *val, size_t nbytes) {
-    if (ctx->err_slot != NULL && val != NULL && nbytes > 0) {
-        memcpy(ctx->err_slot, val, nbytes);
+    levy_bail_frame *f = ctx->bail_frames;
+    while (f != NULL && f->target_id != target) f = f->prev;
+    if (f == NULL) {
+        levy_bail_missing_abort(target);
+        return;
     }
+    if (f->slot != NULL && val != NULL && nbytes > 0 && f->slot_size >= nbytes) {
+        memcpy(f->slot, val, nbytes);
+    }
+    ctx->err_slot = f->slot;
     ctx->err_target = target;
 }
 

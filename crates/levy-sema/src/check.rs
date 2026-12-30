@@ -24,6 +24,7 @@ pub(crate) struct FnCtx {
     fn_node: NodeId,
     ret: Ty,
     loop_depth: usize,
+    defer_depth: usize,
     scopes: Vec<HashMap<String, LocalId>>,
 }
 
@@ -57,6 +58,9 @@ struct Coverage {
     some: bool,
     ok: bool,
     err: bool,
+    some_inner: Option<Box<Coverage>>,
+    ok_inner: Option<Box<Coverage>>,
+    err_inner: Option<Box<Coverage>>,
     other: bool,
 }
 
@@ -828,6 +832,7 @@ impl Sema {
                     fn_node: node,
                     ret: Ty::Unit,
                     loop_depth: 0,
+                    defer_depth: 0,
                     scopes: vec![HashMap::new()],
                 };
                 let lid = self.new_local(
@@ -1160,6 +1165,12 @@ impl Sema {
             }
             (Ty::Optional(inner), Ty::Optional(ti)) => self.can_coerce(inner, ti),
             (_, Ty::Optional(ti)) => self.can_coerce(from, ti),
+            (Ty::ErrorUnion(a1, e1), Ty::ErrorUnion(a2, e2)) => {
+                self.can_coerce(a1, a2) && e1 == e2
+            }
+            (_, Ty::ErrorUnion(ok, err)) => {
+                ok != err && self.can_coerce(from, ok)
+            }
             (Ty::Enum { def: a, .. }, Ty::Enum { def: b, .. }) => a == b,
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.can_coerce(x, y))
@@ -1539,6 +1550,7 @@ impl Sema {
                         fn_node: node,
                         ret: Ty::Unit,
                         loop_depth: 0,
+                        defer_depth: 0,
                         scopes: Vec::new(),
                     };
                     let ty = self.check_expr(&mut ctx, default_node, Some(f.ty.clone()));
@@ -1558,6 +1570,7 @@ impl Sema {
                     fn_node: node,
                     ret: Ty::Unit,
                     loop_depth: 0,
+                    defer_depth: 0,
                     scopes: Vec::new(),
                 };
                 if let Some(init) = info.init {
@@ -1597,6 +1610,7 @@ impl Sema {
                 fn_node: node,
                 ret: fn_info.ret.clone(),
                 loop_depth: 0,
+                defer_depth: 0,
                 scopes: vec![HashMap::new()],
             };
             for p in &fn_info.params {
@@ -1610,6 +1624,193 @@ impl Sema {
                 // Block tails that disagree with the return type are reported
                 // by check_block when a tail is present; this catches inference
                 // gaps without flagging return-only bodies.
+            }
+        }
+        self.check_m9_rules();
+    }
+
+    fn check_m9_rules(&mut self) {
+        use std::collections::{HashMap, HashSet};
+        #[derive(Default)]
+        struct FnGraphInfo {
+            name: String,
+            calls: Vec<u32>,
+            bails: Vec<(u32, Span)>,
+            defer_calls: Vec<(u32, Span)>,
+        }
+        let mut infos: HashMap<u32, FnGraphInfo> = HashMap::new();
+        let mut main_def: Option<u32> = None;
+        let mut fn_defs: Vec<(u32, usize, NodeId)> = Vec::new();
+        for i in 0..self.defs.len() {
+            if let DefKind::Fn(f) = self.defs[i].kind.clone() {
+                if f.body.is_none() {
+                    continue;
+                }
+                if f.name == "main" && main_def.is_none() {
+                    main_def = Some(i as u32);
+                }
+                fn_defs.push((i as u32, self.defs[i].module, self.defs[i].node));
+                infos.insert(
+                    i as u32,
+                    FnGraphInfo { name: f.name.clone(), ..FnGraphInfo::default() },
+                );
+            }
+        }
+        for (fid, module, _node) in &fn_defs {
+            let body = match &self.defs[*fid as usize].kind {
+                DefKind::Fn(f) => f.body,
+                _ => None,
+            };
+            let Some(body) = body else { continue };
+            let ast = self.loaded.modules[*module].ast.clone();
+            let mut calls = Vec::new();
+            let mut bails = Vec::new();
+            let mut defer_calls = Vec::new();
+            m9_walk_node(
+                &ast,
+                module,
+                body,
+                false,
+                &self.module_infos[*module].resolutions,
+                &mut calls,
+                &mut bails,
+                &mut defer_calls,
+            );
+            let entry = infos.get_mut(fid).unwrap();
+            entry.calls.extend(calls);
+            entry.bails.extend(bails);
+            entry.defer_calls.extend(defer_calls);
+        }
+        let mut may_bail: HashSet<u32> = infos
+            .iter()
+            .filter(|(_, info)| !info.bails.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        loop {
+            let mut changed = false;
+            for (fid, info) in &infos {
+                if may_bail.contains(fid) {
+                    continue;
+                }
+                if info.calls.iter().any(|c| may_bail.contains(c)) {
+                    may_bail.insert(*fid);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for info in infos.values() {
+            for &(callee, span) in &info.defer_calls {
+                if may_bail.contains(&callee) {
+                    let cname = infos
+                        .get(&callee)
+                        .map(|x| x.name.clone())
+                        .unwrap_or_else(|| format!("fn#{}", callee));
+                    let d = Diagnostic::error(
+                        "E0703",
+                        format!(
+                            "`defer` body cannot call `{}`, which may `bail` past the defer",
+                            cname
+                        ),
+                        span,
+                    )
+                    .note("defer bodies must not contain `return`, `break`, `continue`, or `bail`, nor call functions that may bail")
+                    .help("move the bailing call out of the `defer` body");
+                    self.diagnostics.push(d);
+                }
+            }
+        }
+        let mut edges: HashMap<u32, HashSet<u32>> = HashMap::new();
+        let mut indeg: HashMap<u32, u32> = infos.keys().map(|k| (*k, 0)).collect();
+        for (fid, info) in &infos {
+            let set = edges.entry(*fid).or_default();
+            for &c in &info.calls {
+                if infos.contains_key(&c) && c != *fid {
+                    if set.insert(c) {
+                        *indeg.entry(c).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let reachable = |start: u32, blocked: Option<u32>| -> HashSet<u32> {
+            let mut seen = HashSet::new();
+            let mut stack = vec![start];
+            while let Some(n) = stack.pop() {
+                if Some(n) == blocked || !seen.insert(n) {
+                    continue;
+                }
+                if let Some(next) = edges.get(&n) {
+                    for &m in next {
+                        stack.push(m);
+                    }
+                }
+            }
+            seen
+        };
+        let rooted: HashSet<u32> = match main_def {
+            Some(m) => reachable(m, None),
+            None => HashSet::new(),
+        };
+        let mut roots: HashSet<u32> = indeg
+            .iter()
+            .filter(|(_, d)| **d == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        if let Some(m) = main_def {
+            roots.insert(m);
+        }
+        for (fid, info) in &infos {
+            for &(target, span) in &info.bails {
+                if *fid == target {
+                    continue;
+                }
+                if !rooted.is_empty() && !rooted.contains(fid) {
+                    let any_root = roots.iter().any(|r| reachable(*r, None).contains(fid));
+                    if !any_root {
+                        continue;
+                    }
+                }
+                let tname = infos
+                    .get(&target)
+                    .map(|x| x.name.clone())
+                    .unwrap_or_else(|| format!("fn#{}", target));
+                let mut bad = false;
+                for r in &roots {
+                    if *r == target {
+                        continue;
+                    }
+                    if reachable(*r, None).contains(fid)
+                        && reachable(*r, Some(target)).contains(fid)
+                    {
+                        bad = true;
+                        break;
+                    }
+                }
+                if bad {
+                    let d = Diagnostic::error(
+                        "E0702",
+                        format!(
+                            "`bail ... to {}` has no matching active `{}` frame on call path",
+                            tname, tname
+                        ),
+                        span,
+                    )
+                    .label(
+                        span,
+                        format!("`{}` is not active on all paths reaching this `bail`", tname),
+                    )
+                    .note(format!(
+                        "every static call path reaching this `bail` must already have an active `{}` frame",
+                        tname
+                    ))
+                    .help(format!(
+                        "call this function only within `{}`'s dynamic call tree, or return `T ! E` with `?`",
+                        tname
+                    ));
+                    self.diagnostics.push(d);
+                }
             }
         }
     }

@@ -2,6 +2,7 @@
 //! M8 lifetime/move diagnostics (E0101, E0104, E0107, E0503).
 
 use levy_ast::{
+    GuardKind,
     AssignOp, Ast, Block, Builtin, ExprKind, NodeId, NodeKind, PatternKind, StmtKind, UnaryOp,
 };
 use levy_diag::{Diagnostic, Span};
@@ -638,6 +639,9 @@ impl<'a> FnWalk<'a> {
                 out.extend(self.stored_roots(*lhs));
                 out.extend(self.stored_roots(*rhs));
             }
+            ExprKind::Try(e) | ExprKind::Bang(e) | ExprKind::Bail { expr: e, .. } => {
+                out.extend(self.stored_roots(*e));
+            }
             _ => {}
         }
         out
@@ -788,6 +792,9 @@ impl<'a> FnWalk<'a> {
                 for e in es {
                     out.extend(self.expr_roots(*e));
                 }
+            }
+            ExprKind::Try(e) | ExprKind::Bang(e) | ExprKind::Bail { expr: e, .. } => {
+                out.extend(self.expr_roots(*e));
             }
             _ => {}
         }
@@ -1203,11 +1210,53 @@ impl<'a> FnWalk<'a> {
                 self.walk_expr(expr, fn_info, None);
             }
             StmtKind::Defer { body, .. } => {
-                if let Some(b) = ast.block(body).cloned() {
-                    self.walk_block(&b, fn_info);
+                match ast.kind(body).clone() {
+                    NodeKind::Block(_) => {
+                        if let Some(b) = ast.block(body).cloned() {
+                            self.walk_block(&b, fn_info);
+                        }
+                    }
+                    NodeKind::Stmt(_) => {
+                        self.push_scope();
+                        self.stmt_index += 1;
+                        self.walk_stmt(body, fn_info);
+                        self.pop_scope();
+                    }
+                    _ => self.walk_expr(body, fn_info, None),
                 }
             }
-            StmtKind::Guard { .. } | StmtKind::Assert { .. } => {}
+            StmtKind::Guard { kind, .. } => match kind {
+                GuardKind::Let { pat, expr, else_block } => {
+                    self.walk_expr(expr, fn_info, None);
+                    if let Some(b) = ast.block(else_block).cloned() {
+                        self.walk_block(&b, fn_info);
+                    }
+                    let mut ids = Vec::new();
+                    self.collect_pat_locals(pat, &mut ids);
+                    for id in ids {
+                        let meta = self.meta_for_local(id);
+                        if let Some(meta) = meta {
+                            self.metas.insert(id, meta);
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.push(id);
+                            }
+                        }
+                    }
+                }
+                GuardKind::Expr { cond, else_block, .. } => {
+                    self.walk_expr(cond, fn_info, None);
+                    if let Some(eb) = else_block {
+                        if let Some(b) = ast.block(eb).cloned() {
+                            self.walk_block(&b, fn_info);
+                        } else {
+                            self.walk_expr(eb, fn_info, None);
+                        }
+                    }
+                }
+            },
+            StmtKind::Assert { cond, .. } => {
+                self.walk_expr(cond, fn_info, None);
+            }
         }
     }
 
@@ -1327,6 +1376,12 @@ impl<'a> FnWalk<'a> {
                     self.walk_expr(h, fn_info, None);
                 }
             }
+            ExprKind::Try(inner) | ExprKind::Bang(inner) => {
+                self.walk_expr(inner, fn_info, None);
+            }
+            ExprKind::Bail { expr, .. } => {
+                self.walk_expr(expr, fn_info, None);
+            }
             ExprKind::Return(inner) => {
                 if let Some(e) = inner {
                     if is_ref_like(&fn_info.ret)
@@ -1346,9 +1401,24 @@ impl<'a> FnWalk<'a> {
                     self.walk_expr(e, fn_info, None);
                 }
             }
-            ExprKind::If { cond, then_block, else_branch, .. } => {
+            ExprKind::If { let_pat, cond, then_block, else_branch } => {
                 self.walk_expr(cond, fn_info, None);
-                if let Some(b) = ast.block(then_block).cloned() {
+                if let Some(pat) = let_pat {
+                    self.push_scope();
+                    let mut ids = Vec::new();
+                    self.collect_pat_locals(pat, &mut ids);
+                    for id in ids {
+                        let meta = self.meta_for_local(id);
+                        if let Some(meta) = meta {
+                            self.metas.insert(id, meta);
+                            self.scopes.last_mut().unwrap().push(id);
+                        }
+                    }
+                    if let Some(b) = ast.block(then_block).cloned() {
+                        self.walk_inner_block_same_scope(&b, fn_info);
+                    }
+                    self.pop_scope();
+                } else if let Some(b) = ast.block(then_block).cloned() {
                     self.walk_block(&b, fn_info);
                 }
                 if let Some(e) = else_branch {
@@ -1359,9 +1429,24 @@ impl<'a> FnWalk<'a> {
                     }
                 }
             }
-            ExprKind::While { cond, body, .. } => {
+            ExprKind::While { let_pat, cond, body, .. } => {
                 self.walk_expr(cond, fn_info, None);
-                if let Some(b) = ast.block(body).cloned() {
+                if let Some(pat) = let_pat {
+                    self.push_scope();
+                    let mut ids = Vec::new();
+                    self.collect_pat_locals(pat, &mut ids);
+                    for id in ids {
+                        let meta = self.meta_for_local(id);
+                        if let Some(meta) = meta {
+                            self.metas.insert(id, meta);
+                            self.scopes.last_mut().unwrap().push(id);
+                        }
+                    }
+                    if let Some(b) = ast.block(body).cloned() {
+                        self.walk_inner_block_same_scope(&b, fn_info);
+                    }
+                    self.pop_scope();
+                } else if let Some(b) = ast.block(body).cloned() {
                     self.walk_block(&b, fn_info);
                 }
             }

@@ -80,29 +80,36 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
                 // `var x: T;` is allowed if T has a default (M6 type defaults).
             }
         }
-        StmtKind::Defer { body, span } => {
-            self.not_impl_pub("M9", "`defer` cleanup statements", span);
-            // Still check the body so unrelated errors surface.
+        StmtKind::Defer { body, span: _ } => {
+            ctx.defer_depth += 1;
             let b = self.loaded.modules[ctx.module].ast.kind(body).clone();
             match b {
                 NodeKind::Block(_) => {
-                    self.check_block(ctx, body, Some(Ty::Unit));
+                    let _ = self.check_block(ctx, body, Some(Ty::Unit));
                 }
                 NodeKind::Stmt(_) => self.check_stmt(ctx, body),
                 _ => {
                     let _ = self.check_expr(ctx, body, None);
                 }
             }
+            ctx.defer_depth -= 1;
         }
-        StmtKind::Guard { kind, span } => {
-            self.not_impl_pub("M9", "`guard` statements", span);
+        StmtKind::Guard { kind, span: _ } => {
             match kind {
-                GuardKind::Let { expr, else_block, .. } => {
-                    let _ = self.check_expr(ctx, expr, None);
-                    self.check_block(ctx, else_block, Some(Ty::Unit));
+                GuardKind::Let { pat, expr, else_block } => {
+                    let et = self.check_expr(ctx, expr, None);
+                    let et = self.finalize_pub(ctx.module, expr, &et);
+                    let mut cov = Coverage::default();
+                    let mut binds = Vec::new();
+                    self.check_match_pattern(ctx, pat, &et, &mut binds, &mut cov);
+                    let _ = self.check_block(ctx, else_block, Some(Ty::Unit));
+                    for b in binds {
+                        self.insert_local(ctx, &b.name, b.ty, false, false, b.span, b.node);
+                    }
                 }
                 GuardKind::Expr { cond, else_block, .. } => {
                     let t = self.check_expr(ctx, cond, Some(Ty::Bool));
+                    let t = self.finalize_pub(ctx.module, cond, &t);
                     self.require_bool(ctx, cond, &t, "`guard` condition");
                     if let Some(e) = else_block {
                         self.check_block(ctx, e, Some(Ty::Unit));
@@ -355,7 +362,14 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
         ExprKind::Error => Ty::Error,
         ExprKind::IntLit { .. } | ExprKind::CharLit(_) => {
             if let Some(exp) = &expected {
-                let target = exp.strip_refined();
+                let mut target = exp.strip_refined().clone();
+                loop {
+                    match &target {
+                        Ty::Optional(inner) => target = (**inner).strip_refined().clone(),
+                        Ty::ErrorUnion(ok, _) => target = (**ok).strip_refined().clone(),
+                        _ => break,
+                    }
+                }
                 if matches!(target, Ty::Int(_)) {
                     let exp2 = target.clone();
                     if self.lit_value(module, node).is_some() {
@@ -385,7 +399,15 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             ty
         }
         ExprKind::FloatLit(_) => {
-            let ty = match expected.as_ref().map(|t| t.strip_refined()) {
+            let mut exp_base = expected.as_ref().map(|t| t.strip_refined().clone());
+            loop {
+                match exp_base.as_ref() {
+                    Some(Ty::Optional(inner)) => exp_base = Some((**inner).strip_refined().clone()),
+                    Some(Ty::ErrorUnion(ok, _)) => exp_base = Some((**ok).strip_refined().clone()),
+                    _ => break,
+                }
+            }
+            let ty = match exp_base.as_ref() {
                 Some(Ty::Float(f)) => Ty::Float(*f),
                 Some(Ty::Int(_)) | Some(Ty::Bool) => {
                     // Float literals do not implicitly become ints.
@@ -578,14 +600,80 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             ty
         }
         ExprKind::Try(inner) => {
-            self.not_impl_pub("M9", "`?` error propagation", span);
-            let _ = self.check_expr(ctx, inner, None);
-            Ty::Error
+            if ctx.defer_depth > 0 {
+                self.err_pub("E0703", "`?` propagation is not allowed inside a `defer` body", span);
+            }
+            let it = self.check_expr(ctx, inner, None);
+            let it = self.finalize_pub(module, inner, &it);
+            let ty = match it.strip_refined() {
+                Ty::Optional(t) => {
+                    match ctx.ret.strip_refined() {
+                        Ty::Optional(_) | Ty::Error => {}
+                        _ => {
+                            self.err_pub(
+                                "E1004",
+                                format!(
+                                    "`?` on `{}` requires the enclosing function to return an optional type, found `{}`",
+                                    self.ty_str(&it),
+                                    self.ty_str(&ctx.ret)
+                                ),
+                                span,
+                            );
+                        }
+                    }
+                    (**t).clone()
+                }
+                Ty::ErrorUnion(t, e) => {
+                    let ok_ret = match ctx.ret.strip_refined() {
+                        Ty::ErrorUnion(_, re) if re == e => true,
+                        Ty::Error => true,
+                        _ => false,
+                    };
+                    if !ok_ret {
+                        self.err_pub(
+                            "E1004",
+                            format!(
+                                "`?` on `{}` requires the enclosing function to return `U ! {}` with the exact error type, found `{}`",
+                                self.ty_str(&it),
+                                self.ty_str(e),
+                                self.ty_str(&ctx.ret)
+                            ),
+                            span,
+                        );
+                    }
+                    (**t).clone()
+                }
+                Ty::Error => Ty::Error,
+                other => {
+                    self.err_pub(
+                        "E1004",
+                        format!("`?` requires an optional or error-union value, found `{}`", self.ty_str(other)),
+                        span,
+                    );
+                    Ty::Error
+                }
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
         }
         ExprKind::Bang(inner) => {
-            self.not_impl_pub("M9", "`!` force unwrap", span);
-            let _ = self.check_expr(ctx, inner, None);
-            Ty::Error
+            let it = self.check_expr(ctx, inner, None);
+            let it = self.finalize_pub(module, inner, &it);
+            let ty = match it.strip_refined() {
+                Ty::Optional(t) => (**t).clone(),
+                Ty::ErrorUnion(t, _) => (**t).clone(),
+                Ty::Error => Ty::Error,
+                other => {
+                    self.err_pub(
+                        "E1004",
+                        format!("`!` requires an optional or error-union value, found `{}`", self.ty_str(other)),
+                        span,
+                    );
+                    Ty::Error
+                }
+            };
+            self.set_expr_ty(module, node, ty.clone());
+            ty
         }
         ExprKind::TypeApply { base, args } => {
             let _ = (base, args);
@@ -627,17 +715,31 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
         }
         ExprKind::Match { scrut, arms } => self.check_match(ctx, node, scrut, &arms, &expected, span),
         ExprKind::While { let_pat, cond, contracts, body } => {
-            if let Some(p) = let_pat {
-                self.not_impl_pub("M9", "`while let`", self.span_of(module, p));
-            }
             if let Some(c) = contracts.first() {
                 self.not_impl_pub("M11", "loop contracts (`invariant`/`decreases`)", c.keyword_span);
             }
-            let t = self.check_expr(ctx, cond, Some(Ty::Bool));
-            self.require_bool(ctx, cond, &t, "`while` condition");
-            ctx.loop_depth += 1;
-            let _ = self.check_block(ctx, body, Some(Ty::Unit));
-            ctx.loop_depth -= 1;
+            if let Some(pat) = let_pat {
+                let ct = self.check_expr(ctx, cond, None);
+                let ct = self.finalize_pub(module, cond, &ct);
+                ctx.scopes.push(HashMap::new());
+                let mut cov = Coverage::default();
+                let mut binds = Vec::new();
+                self.check_match_pattern(ctx, pat, &ct, &mut binds, &mut cov);
+                for b in binds {
+                    self.insert_local(ctx, &b.name, b.ty, false, false, b.span, b.node);
+                }
+                ctx.loop_depth += 1;
+                let _ = self.check_block(ctx, body, Some(Ty::Unit));
+                ctx.loop_depth -= 1;
+                ctx.scopes.pop();
+            } else {
+                let t = self.check_expr(ctx, cond, Some(Ty::Bool));
+                let t = self.finalize_pub(module, cond, &t);
+                self.require_bool(ctx, cond, &t, "`while` condition");
+                ctx.loop_depth += 1;
+                let _ = self.check_block(ctx, body, Some(Ty::Unit));
+                ctx.loop_depth -= 1;
+            }
             self.set_expr_ty(module, node, Ty::Unit);
             Ty::Unit
         }
@@ -661,10 +763,27 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             t
         }
         ExprKind::Return(expr) => {
+            if ctx.defer_depth > 0 {
+                self.err_pub("E0703", "`return` is not allowed inside a `defer` body", span);
+            }
             let ret = ctx.ret.clone();
             match expr {
                 Some(e) => {
-                    let t = self.check_expr(ctx, e, Some(ret.clone()));
+                    let is_ctor = matches!(
+                        self.loaded.modules[module].ast.expr(e),
+                        ExprKind::Call { callee, .. }
+                            if matches!(
+                                self.loaded.modules[module].ast.expr(*callee),
+                                ExprKind::Path { qual, .. }
+                                    if qual.len() == 1
+                                        && matches!(qual[0].text.as_str(), "Ok" | "Err")
+                            )
+                    );
+                    let check_exp = match ret.strip_refined() {
+                        Ty::ErrorUnion(ok, err) if ok != err && !is_ctor => Some((**ok).clone()),
+                        _ => Some(ret.clone()),
+                    };
+                    let t = self.check_expr(ctx, e, check_exp);
                     let t = self.finalize_pub(module, e, &t);
                     if !self.coerce_pub(ctx, e, &t, &ret) {
                         let sp = self.span_of(module, e);
@@ -687,13 +806,53 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             self.set_expr_ty(module, node, Ty::Never);
             Ty::Never
         }
-        ExprKind::Bail { expr, .. } => {
-            self.not_impl_pub("M9", "`bail ... to` multi-frame returns", span);
-            let _ = self.check_expr(ctx, expr, None);
+        ExprKind::Bail { expr, target, target_span } => {
+            if ctx.defer_depth > 0 {
+                self.err_pub("E0703", "`bail` is not allowed inside a `defer` body", span);
+            }
+            let target_name = target.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("::");
+            let target_ret = match self.lookup_path_item(module, &target, target_span, false) {
+                Some(ScopeItem::Def(def)) => {
+                    self.set_expr_res(module, node, Resolution::Def(def));
+                    match self.def_clone(def).kind {
+                        DefKind::Fn(f) => Some(f.ret),
+                        _ => {
+                            self.err_pub(
+                                "E1004",
+                                format!("`bail ... to {}` target is not a function", target_name),
+                                target_span,
+                            );
+                            None
+                        }
+                    }
+                }
+                Some(ScopeItem::Builtin(_)) => {
+                    self.err_pub(
+                        "E1004",
+                        format!("`bail ... to {}` target is not a function", target_name),
+                        target_span,
+                    );
+                    None
+                }
+                None => None,
+            };
+            if let Some(tr) = target_ret {
+                let t = self.check_expr(ctx, expr, Some(tr.clone()));
+                let t = self.finalize_pub(module, expr, &t);
+                if !self.coerce_pub(ctx, expr, &t, &tr) {
+                    let sp = self.span_of(module, expr);
+                    self.mismatch(sp, &tr, &t);
+                }
+            } else {
+                let _ = self.check_expr(ctx, expr, None);
+            }
             self.set_expr_ty(module, node, Ty::Never);
             Ty::Never
         }
         ExprKind::Break(expr) => {
+            if ctx.defer_depth > 0 {
+                self.err_pub("E0703", "`break` is not allowed inside a `defer` body", span);
+            }
             if let Some(e) = expr {
                 let _ = self.check_expr(ctx, e, None);
             }
@@ -704,6 +863,9 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             Ty::Never
         }
         ExprKind::Continue => {
+            if ctx.defer_depth > 0 {
+                self.err_pub("E0703", "`continue` is not allowed inside a `defer` body", span);
+            }
             if ctx.loop_depth == 0 {
                 self.err_pub("E1004", "`continue` outside of a loop", span);
             }
@@ -972,11 +1134,36 @@ fn check_binary(
 ) -> Ty {
     let module = ctx.module;
     if op == BinOp::Coalesce {
-        self.not_impl_pub("M9", "`??` optional coalescing", op_span);
-        let _ = self.check_expr(ctx, lhs, None);
-        let _ = self.check_expr(ctx, rhs, None);
-        self.set_expr_ty(module, node, Ty::Error);
-        return Ty::Error;
+        let lt = self.check_expr(ctx, lhs, None);
+        let lt = self.finalize_pub(module, lhs, &lt);
+        let inner = match lt.strip_refined() {
+            Ty::Optional(t) => (**t).clone(),
+            Ty::ErrorUnion(ok, _) => (**ok).clone(),
+            Ty::Error => Ty::Error,
+            other => {
+                self.err_pub(
+                    "E1004",
+                    format!(
+                        "left operand of `??` must be an optional or error union, found `{}`",
+                        self.ty_str(other)
+                    ),
+                    op_span,
+                );
+                Ty::Error
+            }
+        };
+        if !inner.is_error() {
+            let rt = self.check_expr(ctx, rhs, Some(inner.clone()));
+            let rt = self.finalize_pub(module, rhs, &rt);
+            if !matches!(rt, Ty::Never | Ty::Error) && !self.coerce_pub(ctx, rhs, &rt, &inner) {
+                let sp = self.span_of(module, rhs);
+                self.mismatch(sp, &inner, &rt);
+            }
+        } else {
+            let _ = self.check_expr(ctx, rhs, None);
+        }
+        self.set_expr_ty(module, node, inner.clone());
+        return inner;
     }
     if op == BinOp::And || op == BinOp::Or {
         let lt = self.check_expr(ctx, lhs, Some(Ty::Bool));
@@ -2443,22 +2630,57 @@ fn arm_subsumed(&self, cov: &Coverage, arm: &Coverage, st: &Ty) -> bool {
     }
     match st.strip_refined() {
         Ty::Enum { .. } => {
-            let any = arm.variants.iter().zip(cov.variants.iter()).any(|(a, c)| *a && *c);
-            any
+            arm.variants.iter().zip(cov.variants.iter()).any(|(a, c)| *a && *c)
         }
-        Ty::Bool => {
-            (arm.bools[0] && cov.bools[0]) || (arm.bools[1] && cov.bools[1])
+        Ty::Bool => (arm.bools[0] && cov.bools[0]) || (arm.bools[1] && cov.bools[1]),
+        Ty::Optional(inner) => {
+            if arm.null && cov.null {
+                return true;
+            }
+            if arm.some && cov.some {
+                match (&arm.some_inner, &cov.some_inner) {
+                    (Some(a), Some(c)) => {
+                        return self.coverage_subsumes(c, a, inner);
+                    }
+                    _ => return true,
+                }
+            }
+            false
         }
-        Ty::Optional(_) => (arm.null && cov.null) || (arm.some && cov.some),
-        Ty::ErrorUnion(_, _) => (arm.ok && cov.ok) || (arm.err && cov.err),
+        Ty::ErrorUnion(ok, err) => {
+            if arm.ok && cov.ok {
+                match (&arm.ok_inner, &cov.ok_inner) {
+                    (Some(a), Some(c)) => {
+                        if self.coverage_subsumes(c, a, ok) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+            if arm.err && cov.err {
+                match (&arm.err_inner, &cov.err_inner) {
+                    (Some(a), Some(c)) => {
+                        if self.coverage_subsumes(c, a, err) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+            false
+        }
         _ => false,
     }
 }
 
 fn merge_coverage(&self, cov: &mut Coverage, arm: &Coverage) {
     cov.wildcard |= arm.wildcard;
-    for (c, a) in cov.variants.iter_mut().zip(arm.variants.iter()) {
-        *c |= *a;
+    if cov.variants.len() < arm.variants.len() {
+        cov.variants.resize(arm.variants.len(), false);
+    }
+    for (i, a) in arm.variants.iter().enumerate() {
+        cov.variants[i] |= *a;
     }
     cov.bools[0] |= arm.bools[0];
     cov.bools[1] |= arm.bools[1];
@@ -2466,7 +2688,111 @@ fn merge_coverage(&self, cov: &mut Coverage, arm: &Coverage) {
     cov.some |= arm.some;
     cov.ok |= arm.ok;
     cov.err |= arm.err;
+    self.merge_inner(&mut cov.some_inner, &arm.some_inner);
+    self.merge_inner(&mut cov.ok_inner, &arm.ok_inner);
+    self.merge_inner(&mut cov.err_inner, &arm.err_inner);
     cov.other |= arm.other;
+}
+
+fn merge_inner(&self, slot: &mut Option<Box<Coverage>>, add: &Option<Box<Coverage>>) {
+    if let Some(a) = add {
+        match slot {
+            None => *slot = Some(a.clone()),
+            Some(existing) => self.merge_coverage(existing, a),
+        }
+    }
+}
+
+fn coverage_is_total(&self, cov: &Coverage, ty: &Ty) -> bool {
+    if cov.wildcard {
+        return true;
+    }
+    match ty.strip_refined() {
+        Ty::Error | Ty::Never | Ty::Unit => true,
+        Ty::Bool => cov.bools[0] && cov.bools[1],
+        Ty::Enum { def, .. } => {
+            let info = match self.def_clone(*def).kind {
+                DefKind::Enum(e) => e,
+                _ => return true,
+            };
+            info.variants
+                .iter()
+                .enumerate()
+                .all(|(i, _)| cov.variants.get(i).copied().unwrap_or(false))
+        }
+        Ty::Optional(inner) => {
+            cov.null
+                && cov.some
+                && cov
+                    .some_inner
+                    .as_ref()
+                    .map(|c| self.coverage_is_total(c, inner))
+                    .unwrap_or(false)
+        }
+        Ty::ErrorUnion(ok, err) => {
+            cov.ok
+                && cov.err
+                && cov
+                    .ok_inner
+                    .as_ref()
+                    .map(|c| self.coverage_is_total(c, ok))
+                    .unwrap_or(false)
+                && cov
+                    .err_inner
+                    .as_ref()
+                    .map(|c| self.coverage_is_total(c, err))
+                    .unwrap_or(false)
+        }
+        Ty::Int(_) => cov.other,
+        Ty::Float(_) => cov.other,
+        Ty::Slice { .. } => cov.other,
+        _ => cov.wildcard || cov.other,
+    }
+}
+
+fn coverage_subsumes(&self, prev: &Coverage, arm: &Coverage, ty: &Ty) -> bool {
+    if prev.wildcard {
+        return true;
+    }
+    if arm.wildcard {
+        return false;
+    }
+    match ty.strip_refined() {
+        Ty::Error | Ty::Never | Ty::Unit => true,
+        Ty::Bool => (arm.bools[0] && prev.bools[0]) || (arm.bools[1] && prev.bools[1]),
+        Ty::Enum { .. } => {
+            arm.variants.iter().zip(prev.variants.iter()).any(|(a, p)| *a && *p)
+                && self.coverage_is_total(prev, ty)
+        }
+        Ty::Optional(inner) => {
+            if arm.null && prev.null {
+                return true;
+            }
+            if arm.some && prev.some {
+                return match (&arm.some_inner, &prev.some_inner) {
+                    (Some(a), Some(p)) => self.coverage_subsumes(p, a, inner),
+                    _ => true,
+                };
+            }
+            false
+        }
+        Ty::ErrorUnion(ok, err) => {
+            if arm.ok && prev.ok {
+                return match (&arm.ok_inner, &prev.ok_inner) {
+                    (Some(a), Some(p)) => self.coverage_subsumes(p, a, ok),
+                    _ => true,
+                };
+            }
+            if arm.err && prev.err {
+                return match (&arm.err_inner, &prev.err_inner) {
+                    (Some(a), Some(p)) => self.coverage_subsumes(p, a, err),
+                    _ => true,
+                };
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn check_exhaustive(&mut self, cov: &Coverage, st: &Ty, span: Span) {
@@ -2533,8 +2859,14 @@ fn check_exhaustive(&mut self, cov: &Coverage, st: &Ty, span: Span) {
                 }
             }
         }
-        Ty::Optional(_) => {
-            if !cov.null || !cov.some {
+        Ty::Optional(inner) => {
+            let some_ok = cov.some
+                && cov
+                    .some_inner
+                    .as_ref()
+                    .map(|c| self.coverage_is_total(c, inner))
+                    .unwrap_or(false);
+            if !cov.null || !some_ok {
                 let missing = if !cov.null { "null" } else { "Some(..)" };
                 let d = levy_diag::Diagnostic::error(
                     "E0401",
@@ -2545,9 +2877,21 @@ fn check_exhaustive(&mut self, cov: &Coverage, st: &Ty, span: Span) {
                 self.diagnostics.push(d);
             }
         }
-        Ty::ErrorUnion(_, _) => {
-            if !cov.ok || !cov.err {
-                let missing = if !cov.ok { "Ok(..)" } else { "Err(..)" };
+        Ty::ErrorUnion(ok, err) => {
+            let ok_ok = cov.ok
+                && cov
+                    .ok_inner
+                    .as_ref()
+                    .map(|c| self.coverage_is_total(c, ok))
+                    .unwrap_or(false);
+            let err_ok = cov.err
+                && cov
+                    .err_inner
+                    .as_ref()
+                    .map(|c| self.coverage_is_total(c, err))
+                    .unwrap_or(false);
+            if !ok_ok || !err_ok {
+                let missing = if !ok_ok { "Ok(..)" } else { "Err(..)" };
                 let d = levy_diag::Diagnostic::error(
                     "E0401",
                     format!("non-exhaustive `match`: `{}` not covered", missing),
@@ -2735,6 +3079,9 @@ fn check_match_pattern(
                 cov.some |= alt_cov.some;
                 cov.ok |= alt_cov.ok;
                 cov.err |= alt_cov.err;
+                self.merge_inner(&mut cov.some_inner, &alt_cov.some_inner);
+                self.merge_inner(&mut cov.ok_inner, &alt_cov.ok_inner);
+                self.merge_inner(&mut cov.err_inner, &alt_cov.err_inner);
                 cov.other |= alt_cov.other;
             }
         }
@@ -2808,7 +3155,9 @@ fn check_match_pattern(
                                     self.err_pub("E1004", "`Some` pattern expects 1 payload", pspan);
                                 }
                                 if let Some(&p) = ps.first() {
-                                    self.check_match_pattern(ctx, p, &inner_ty, binds, cov);
+                                    let mut icov = Coverage::default();
+                                    self.check_match_pattern(ctx, p, &inner_ty, binds, &mut icov);
+                                    self.merge_inner(&mut cov.some_inner, &Some(Box::new(icov)));
                                 }
                             }
                             PatternSub::None => {
@@ -2857,7 +3206,13 @@ fn check_match_pattern(
                                 self.err_pub("E1004", format!("`{}` pattern expects 1 payload", name), pspan);
                             }
                             if let Some(&p) = ps.first() {
-                                self.check_match_pattern(ctx, p, &inner_ty, binds, cov);
+                                let mut icov = Coverage::default();
+                                self.check_match_pattern(ctx, p, &inner_ty, binds, &mut icov);
+                                if is_ok {
+                                    self.merge_inner(&mut cov.ok_inner, &Some(Box::new(icov)));
+                                } else {
+                                    self.merge_inner(&mut cov.err_inner, &Some(Box::new(icov)));
+                                }
                             }
                         }
                         PatternSub::None => {
@@ -3201,4 +3556,186 @@ fn place_info(&mut self, ctx: &FnCtx, node: NodeId) -> Option<PlaceInfo> {
     }
 }
 
+}
+
+fn m9_walk_node(
+    ast: &Ast,
+    module: &usize,
+    node: NodeId,
+    in_defer: bool,
+    resolutions: &[Resolution],
+    calls: &mut Vec<u32>,
+    bails: &mut Vec<(u32, Span)>,
+    defer_calls: &mut Vec<(u32, Span)>,
+) {
+    if let Some(res) = resolutions.get(node.0 as usize) {
+        let _ = res;
+    }
+    match ast.kind(node) {
+        NodeKind::Block(b) => {
+            for s in &b.stmts {
+                m9_walk_node(ast, module, *s, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            if let Some(t) = b.tail {
+                m9_walk_node(ast, module, t, in_defer, resolutions, calls, bails, defer_calls);
+            }
+        }
+        NodeKind::Stmt(st) => match st {
+            StmtKind::Let { init, .. } => {
+                if let Some(i) = init {
+                    m9_walk_node(ast, module, *i, in_defer, resolutions, calls, bails, defer_calls);
+                }
+            }
+            StmtKind::Defer { body, .. } => {
+                m9_walk_node(ast, module, *body, true, resolutions, calls, bails, defer_calls);
+            }
+            StmtKind::Guard { kind, .. } => match kind {
+                GuardKind::Let { expr, else_block, .. } => {
+                    m9_walk_node(ast, module, *expr, in_defer, resolutions, calls, bails, defer_calls);
+                    m9_walk_node(ast, module, *else_block, in_defer, resolutions, calls, bails, defer_calls);
+                }
+                GuardKind::Expr { cond, else_block, .. } => {
+                    m9_walk_node(ast, module, *cond, in_defer, resolutions, calls, bails, defer_calls);
+                    if let Some(e) = else_block {
+                        m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                    }
+                }
+            },
+            StmtKind::Assert { cond, .. } => {
+                m9_walk_node(ast, module, *cond, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            StmtKind::Assign { lhs, rhs, .. } => {
+                m9_walk_node(ast, module, *lhs, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *rhs, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            StmtKind::Expr { expr, .. } => {
+                m9_walk_node(ast, module, *expr, in_defer, resolutions, calls, bails, defer_calls);
+            }
+        },
+        NodeKind::Expr(ex) => match ex {
+            ExprKind::Call { callee, args } => {
+                if let Some(Resolution::Def(def)) = resolutions.get(callee.0 as usize) {
+                    calls.push(def.0);
+                    if in_defer {
+                        defer_calls.push((def.0, ast.span(node)));
+                    }
+                }
+                m9_walk_node(ast, module, *callee, in_defer, resolutions, calls, bails, defer_calls);
+                for a in args {
+                    m9_walk_node(ast, module, *a, in_defer, resolutions, calls, bails, defer_calls);
+                }
+            }
+            ExprKind::Bail { expr, .. } => {
+                if let Some(Resolution::Def(def)) = resolutions.get(node.0 as usize) {
+                    bails.push((def.0, ast.span(node)));
+                }
+                m9_walk_node(ast, module, *expr, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Try(expr)
+            | ExprKind::Bang(expr) => {
+                m9_walk_node(ast, module, *expr, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                m9_walk_node(ast, module, *lhs, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *rhs, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
+                m9_walk_node(ast, module, *base, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::Index { base, index } => {
+                m9_walk_node(ast, module, *base, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *index, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::Slice { base, lo, hi, .. } => {
+                m9_walk_node(ast, module, *base, in_defer, resolutions, calls, bails, defer_calls);
+                if let Some(l) = lo {
+                    m9_walk_node(ast, module, *l, in_defer, resolutions, calls, bails, defer_calls);
+                }
+                if let Some(h) = hi {
+                    m9_walk_node(ast, module, *h, in_defer, resolutions, calls, bails, defer_calls);
+                }
+            }
+            ExprKind::If { cond, then_block, else_branch, .. } => {
+                m9_walk_node(ast, module, *cond, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *then_block, in_defer, resolutions, calls, bails, defer_calls);
+                if let Some(e) = else_branch {
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                }
+            }
+            ExprKind::Match { scrut, arms } => {
+                m9_walk_node(ast, module, *scrut, in_defer, resolutions, calls, bails, defer_calls);
+                for a in arms {
+                    if let NodeKind::MatchArm(arm) = ast.kind(*a) {
+                        if let Some(g) = arm.guard {
+                            m9_walk_node(ast, module, g, in_defer, resolutions, calls, bails, defer_calls);
+                        }
+                        m9_walk_node(ast, module, arm.body, in_defer, resolutions, calls, bails, defer_calls);
+                    }
+                }
+            }
+            ExprKind::While { cond, body, .. } => {
+                m9_walk_node(ast, module, *cond, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::For { iter, range_end, body, .. } => {
+                m9_walk_node(ast, module, *iter, in_defer, resolutions, calls, bails, defer_calls);
+                if let Some((e, _)) = range_end {
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                }
+                m9_walk_node(ast, module, *body, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::Loop { body } | ExprKind::Block(body) | ExprKind::Closure { body, .. } => {
+                m9_walk_node(ast, module, *body, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::Return(e) => {
+                if let Some(i) = e {
+                    m9_walk_node(ast, module, *i, in_defer, resolutions, calls, bails, defer_calls);
+                }
+            }
+            ExprKind::Break(e) => {
+                if let Some(i) = e {
+                    m9_walk_node(ast, module, *i, in_defer, resolutions, calls, bails, defer_calls);
+                }
+            }
+            ExprKind::Tuple(es) => {
+                for e in es {
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                }
+            }
+            ExprKind::ArrayLit(ArrayElems::List(es)) => {
+                for e in es {
+                    m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+                }
+            }
+            ExprKind::ArrayLit(ArrayElems::Repeat(v, c)) => {
+                m9_walk_node(ast, module, *v, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *c, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    if let NodeKind::FieldInit(fi) = ast.kind(*f) {
+                        m9_walk_node(ast, module, fi.value, in_defer, resolutions, calls, bails, defer_calls);
+                    }
+                }
+            }
+            ExprKind::Builtin(Builtin::Copy(e)) => {
+                m9_walk_node(ast, module, *e, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::Builtin(Builtin::Spawn { args, .. }) => {
+                for a in args {
+                    m9_walk_node(ast, module, *a, in_defer, resolutions, calls, bails, defer_calls);
+                }
+            }
+            ExprKind::Quant { lo, hi, body, .. } => {
+                m9_walk_node(ast, module, *lo, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *hi, in_defer, resolutions, calls, bails, defer_calls);
+                m9_walk_node(ast, module, *body, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            ExprKind::TypeApply { base, .. } => {
+                m9_walk_node(ast, module, *base, in_defer, resolutions, calls, bails, defer_calls);
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 }
