@@ -14,7 +14,8 @@ impl Sema {
         match t.strip_refined() {
             Ty::TypeParam { .. } => false,
             Ty::Ref { inner, .. } | Ty::Slice { inner, .. } | Ty::Optional(inner)
-            | Ty::Handle(inner) | Ty::Pool(inner) | Ty::Queue(inner) => Self::ty_is_concrete(inner),
+            | Ty::Handle(inner) | Ty::Pool(inner) | Ty::Queue(inner)
+            | Ty::Sender(inner) | Ty::Receiver(inner) => Self::ty_is_concrete(inner),
             Ty::Array { elem, len } => Self::ty_is_concrete(elem) && !len.has_param(),
             Ty::ArraySeq { elem, kind } => {
                 Self::ty_is_concrete(elem)
@@ -337,6 +338,7 @@ impl Sema {
             is_pub: false,
             span: def.span,
             kind: DefKind::Fn(FnInfo {
+                is_thread: template.is_thread,
                 name: mono_name,
                 params: params.clone(),
                 ret: ret.clone(),
@@ -383,6 +385,7 @@ impl Sema {
         ret: &Ty,
     ) {
         let mut ctx = FnCtx {
+            moved: std::collections::HashSet::new(),
             module,
             fn_node,
             ret: ret.clone(),
@@ -555,6 +558,7 @@ impl Sema {
         let span = self.loaded.modules[cmodule].ast.span(info.node);
         let helper_name = format!("__levy_closure_{}_{}", info.module, suffix);
         let template_fn = FnInfo {
+            is_thread: false,
             name: helper_name.clone(),
             params: Vec::new(),
             ret: info.ret.clone(),
@@ -615,6 +619,7 @@ impl Sema {
             is_pub: false,
             span,
             kind: DefKind::Fn(FnInfo {
+                is_thread: false,
                 name: helper_name,
                 params: helper_params.clone(),
                 ret: info.ret.clone(),
@@ -1285,7 +1290,8 @@ impl Sema {
             match ty.strip_refined() {
                 Ty::TypeParam { owner: o, .. } => *o == owner,
                 Ty::Ref { inner, .. } | Ty::Slice { inner, .. } | Ty::Optional(inner)
-                | Ty::Handle(inner) | Ty::Pool(inner) | Ty::Queue(inner) => rec(inner, owner),
+                | Ty::Handle(inner) | Ty::Pool(inner) | Ty::Queue(inner)
+                | Ty::Sender(inner) | Ty::Receiver(inner) => rec(inner, owner),
                 Ty::Array { elem, len } => rec(elem, owner) || const_has_owner_param(len, owner),
                 Ty::ArraySeq { elem, kind } => {
                     rec(elem, owner)
@@ -1318,7 +1324,8 @@ impl Sema {
         match ty.strip_refined() {
             Ty::TypeParam { .. } => true,
             Ty::Ref { inner, .. } | Ty::Slice { inner, .. } | Ty::Optional(inner)
-            | Ty::Handle(inner) | Ty::Pool(inner) | Ty::Queue(inner) => Self::ty_has_type_param(inner),
+            | Ty::Handle(inner) | Ty::Pool(inner) | Ty::Queue(inner)
+            | Ty::Sender(inner) | Ty::Receiver(inner) => Self::ty_has_type_param(inner),
             Ty::Array { elem, len } => Self::ty_has_type_param(elem) || len.has_param(),
             Ty::ArraySeq { elem, kind } => {
                 Self::ty_has_type_param(elem)
@@ -1631,6 +1638,7 @@ impl Sema {
             }
         }
         let mut cctx = FnCtx {
+            moved: std::collections::HashSet::new(),
             module,
             fn_node: closure_node,
             ret: exp_ret.clone().unwrap_or(Ty::Error),

@@ -1,0 +1,12 @@
+import std::thread;
+
+var view: [:]const u8 = "shared";
+
+thread fn worker() {
+    let n = view.len;
+    let _ = n;
+}
+
+fn main() {
+    let _ = 0;
+}

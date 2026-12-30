@@ -27,6 +27,7 @@ pub(crate) struct FnCtx {
     defer_depth: usize,
     scopes: Vec<HashMap<String, LocalId>>,
     capture_outer: Option<CaptureOuter>,
+    moved: std::collections::HashSet<LocalId>,
 }
 
 #[derive(Clone, Default)]
@@ -116,6 +117,7 @@ pub struct Sema {
     callable_subst: Vec<HashMap<String, CallableSubst>>,
     closure_counter: usize,
     current_self_target: Option<(DefId, DefId)>,
+    computed_thread_globals: std::collections::HashMap<u32, Vec<u32>>,
 }
 
 pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram {
@@ -137,6 +139,7 @@ pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram 
         defs: s.defs,
         locals: s.locals,
         diagnostics: s.diagnostics,
+        thread_globals: s.computed_thread_globals,
     }
 }
 
@@ -176,6 +179,7 @@ impl Sema {
             callable_subst: Vec::new(),
             closure_counter: 0,
             current_self_target: None,
+            computed_thread_globals: std::collections::HashMap::new(),
         }
     }
 
@@ -243,7 +247,9 @@ impl Sema {
         self.resolve_generic_params();
         self.resolve_aliases();
         self.resolve_decls();
+        self.validate_m14_types();
         self.check_defaults_and_bodies();
+        self.validate_m14_locals();
         self.source_def_count = self.defs.len();
         self.process_instantiations();
         self.check_m9_rules();
@@ -370,6 +376,16 @@ impl Sema {
                 "print" => Some(BuiltinKind::Print),
                 "println" => Some(BuiltinKind::Println),
                 "eprintln" => Some(BuiltinKind::Eprintln),
+                _ => None,
+            };
+            if let Some(b) = b {
+                return Some(ScopeItem::Builtin(b));
+            }
+        }
+        if std_name == "thread" {
+            let b = match item {
+                "hardware_threads" => Some(BuiltinKind::HardwareThreads),
+                "sleep_ms" => Some(BuiltinKind::SleepMs),
                 _ => None,
             };
             if let Some(b) = b {
@@ -620,6 +636,347 @@ impl Sema {
         ty
     }
 
+    // ------------------------------------------------------------------
+    // M14: Flat / Send classification and cyclic queue static check
+    // ------------------------------------------------------------------
+
+    fn flat_violation(&self, ty: &Ty, seen: &mut Vec<crate::types::DefId>) -> Option<String> {
+        match ty.strip_refined() {
+            Ty::Ref { is_const, inner } => Some(format!(
+                "{}reference `&{}{}`",
+                "",
+                if *is_const { "const " } else { "" },
+                self.ty_string(inner)
+            )),
+            Ty::Slice { is_const, inner } => Some(format!(
+                "slice `[:]{}{}`",
+                if *is_const { "const " } else { "" },
+                self.ty_string(inner)
+            )),
+            Ty::Pool(inner) => Some(format!("`Pool[{}]`", self.ty_string(inner))),
+            Ty::CPtr => Some("raw pointer `c_ptr`".to_string()),
+            Ty::Fn { .. } => Some("function values".to_string()),
+            Ty::Array { elem, .. } => self.flat_violation(elem, seen),
+            Ty::ArraySeq { elem, .. } => self.flat_violation(elem, seen),
+            Ty::Optional(inner) => self.flat_violation(inner, seen),
+            Ty::ErrorUnion(a, b) => self.flat_violation(a, seen).or_else(|| self.flat_violation(b, seen)),
+            Ty::Tuple(ts) => ts.iter().find_map(|t| self.flat_violation(t, seen)),
+            Ty::Struct { def, args } => {
+                if seen.contains(def) { return None; }
+                seen.push(*def);
+                let r = match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+                    Some(DefKind::Struct(info)) => fields_with_args(&info.fields, *def, args)
+                        .iter().find_map(|f| self.flat_violation(&f.ty, seen)),
+                    _ => None,
+                };
+                seen.pop();
+                r
+            }
+            Ty::Enum { def, args, .. } => {
+                if seen.contains(def) { return None; }
+                seen.push(*def);
+                let r = match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+                    Some(DefKind::Enum(info)) => variants_with_args(&info.variants, *def, args)
+                        .iter().find_map(|v| match &v.kind {
+                            VariantKindInfo::Unit => None,
+                            VariantKindInfo::Tuple(ts) => ts.iter().find_map(|t| self.flat_violation(t, seen)),
+                            VariantKindInfo::Struct(fs) => fs.iter().find_map(|f| self.flat_violation(&f.ty, seen)),
+                        }),
+                    _ => None,
+                };
+                seen.pop();
+                r
+            }
+            Ty::Queue(inner) => self.flat_violation(inner, seen),
+            Ty::Sender(inner) => self.flat_violation(inner, seen),
+            Ty::Receiver(inner) => self.flat_violation(inner, seen),
+            _ => None,
+        }
+    }
+
+    fn type_contains_queue_payload(&self, ty: &Ty, target: &Ty, seen: &mut Vec<crate::types::DefId>) -> bool {
+        match ty.strip_refined() {
+            Ty::Queue(inner) => {
+                if inner.as_ref().strip_refined() == target.strip_refined() {
+                    return true;
+                }
+                self.type_contains_queue_payload(inner, target, seen)
+            }
+            Ty::Sender(inner) | Ty::Receiver(inner) => {
+                if inner.as_ref().strip_refined() == target.strip_refined() {
+                    return true;
+                }
+                self.type_contains_queue_payload(inner, target, seen)
+            }
+            Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } => {
+                self.type_contains_queue_payload(elem, target, seen)
+            }
+            Ty::Optional(inner) => self.type_contains_queue_payload(inner, target, seen),
+            Ty::ErrorUnion(a, b) => {
+                self.type_contains_queue_payload(a, target, seen)
+                    || self.type_contains_queue_payload(b, target, seen)
+            }
+            Ty::Tuple(ts) => ts.iter().any(|t| self.type_contains_queue_payload(t, target, seen)),
+            Ty::Struct { def, args } => {
+                if seen.contains(def) { return false; }
+                seen.push(*def);
+                let r = match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+                    Some(DefKind::Struct(info)) => fields_with_args(&info.fields, *def, args)
+                        .iter().any(|f| self.type_contains_queue_payload(&f.ty, target, seen)),
+                    _ => false,
+                };
+                seen.pop();
+                r
+            }
+            Ty::Enum { def, args, .. } => {
+                if seen.contains(def) { return false; }
+                seen.push(*def);
+                let r = match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+                    Some(DefKind::Enum(info)) => variants_with_args(&info.variants, *def, args)
+                        .iter().any(|v| match &v.kind {
+                            VariantKindInfo::Unit => false,
+                            VariantKindInfo::Tuple(ts) => ts.iter().any(|t| self.type_contains_queue_payload(t, target, seen)),
+                            VariantKindInfo::Struct(fs) => fs.iter().any(|f| self.type_contains_queue_payload(&f.ty, target, seen)),
+                        }),
+                    _ => false,
+                };
+                seen.pop();
+                r
+            }
+            _ => false,
+        }
+    }
+
+    fn is_cyclic_queue_ty(&self, inner: &Ty) -> bool {
+        // A queue payload is cyclic only when it can reach the same queue type
+        // again (e.g. `struct M { q: Queue[M] }`). Finite nested handles such
+        // as `Queue[Queue[Reply]]` are legal reply-queue messages.
+        self.type_contains_queue_payload(inner, inner, &mut Vec::new())
+    }
+
+    /// Validate Flatness of thread-crossing types and reject cyclic queues.
+    #[allow(dead_code)]
+    fn validate_type_m14(&mut self, ty: &Ty, span: Span, what: &str, require_flat: bool) {
+        self.validate_queue_cycles(ty, span);
+        if require_flat {
+            if let Some(reason) = self.flat_violation(ty, &mut Vec::new()) {
+                self.err(
+                    "E1004",
+                    format!(
+                        "{} `{}` is not Flat (Send): contains {}",
+                        what,
+                        self.ty_string(ty),
+                        reason
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+
+    fn validate_queue_cycles(&mut self, ty: &Ty, span: Span) {
+        let mut seen = Vec::new();
+        self.validate_queue_cycles_inner(ty, span, &mut seen);
+    }
+
+    fn validate_queue_cycles_inner(&mut self, ty: &Ty, span: Span, seen: &mut Vec<crate::types::DefId>) {
+        match ty.strip_refined() {
+            Ty::Queue(inner) => {
+                if self.is_cyclic_queue_ty(inner) {
+                    let msg = format!(
+                        "cyclic queue type `{}`: `Queue[T]` cannot transitively contain `Queue[T]`",
+                        self.ty_string(ty)
+                    );
+                    if !self.diagnostics.iter().any(|d| d.message == msg) {
+                        self.err("E1004", msg, span);
+                    }
+                    return;
+                }
+                self.validate_queue_cycles_inner(inner, span, seen);
+            }
+            Ty::Sender(inner) | Ty::Receiver(inner) => {
+                self.validate_queue_cycles_inner(inner, span, seen);
+            }
+            Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } | Ty::Optional(elem) => {
+                self.validate_queue_cycles_inner(elem, span, seen)
+            }
+            Ty::ErrorUnion(a, b) => {
+                self.validate_queue_cycles_inner(a, span, seen);
+                self.validate_queue_cycles_inner(b, span, seen);
+            }
+            Ty::Tuple(ts) => for t in ts { self.validate_queue_cycles_inner(t, span, seen); },
+            Ty::Struct { def, args } => {
+                if seen.contains(def) { return; }
+                seen.push(*def);
+                if let Some(DefKind::Struct(info)) = self.defs.get(def.0 as usize).map(|d| d.kind.clone()) {
+                    for f in fields_with_args(&info.fields, *def, args) {
+                        self.validate_queue_cycles_inner(&f.ty, f.span, seen);
+                    }
+                }
+                seen.pop();
+            }
+            Ty::Enum { def, args, .. } => {
+                if seen.contains(def) { return; }
+                seen.push(*def);
+                if let Some(DefKind::Enum(info)) = self.defs.get(def.0 as usize).map(|d| d.kind.clone()) {
+                    for v in variants_with_args(&info.variants, *def, args) {
+                        match v.kind {
+                            VariantKindInfo::Unit => {}
+                            VariantKindInfo::Tuple(ts) => for t in ts { self.validate_queue_cycles_inner(&t, v.span, seen); },
+                            VariantKindInfo::Struct(fs) => for f in fs { self.validate_queue_cycles_inner(&f.ty, f.span, seen); },
+                        }
+                    }
+                }
+                seen.pop();
+            }
+            _ => {}
+        }
+    }
+
+    fn validate_flat_queues_ty(&mut self, ty: &Ty, span: Span, seen: &mut Vec<crate::types::DefId>) {
+        match ty.strip_refined() {
+            Ty::Queue(inner) | Ty::Sender(inner) | Ty::Receiver(inner) => {
+                if let Some(reason) = self.flat_violation(inner, &mut Vec::new()) {
+                    let msg = format!(
+                        "queue element type `{}` is not Flat (Send): contains {}",
+                        self.ty_string(inner),
+                        reason
+                    );
+                    if !self.diagnostics.iter().any(|d| d.message == msg) {
+                        self.err("E1004", msg, span);
+                    }
+                }
+                self.validate_flat_queues_ty(inner, span, seen);
+            }
+            Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } | Ty::Optional(elem) => {
+                self.validate_flat_queues_ty(elem, span, seen);
+            }
+            Ty::ErrorUnion(a, b) => {
+                self.validate_flat_queues_ty(a, span, seen);
+                self.validate_flat_queues_ty(b, span, seen);
+            }
+            Ty::Tuple(ts) => for t in ts { self.validate_flat_queues_ty(t, span, seen); },
+            Ty::Struct { def, args } => {
+                if seen.contains(def) { return; }
+                seen.push(*def);
+                if let Some(DefKind::Struct(info)) = self.defs.get(def.0 as usize).map(|d| d.kind.clone()) {
+                    for f in fields_with_args(&info.fields, *def, args) {
+                        self.validate_flat_queues_ty(&f.ty, f.span, seen);
+                    }
+                }
+                seen.pop();
+            }
+            Ty::Enum { def, args, .. } => {
+                if seen.contains(def) { return; }
+                seen.push(*def);
+                if let Some(DefKind::Enum(info)) = self.defs.get(def.0 as usize).map(|d| d.kind.clone()) {
+                    for v in variants_with_args(&info.variants, *def, args) {
+                        match v.kind {
+                            VariantKindInfo::Unit => {}
+                            VariantKindInfo::Tuple(ts) => for t in ts { self.validate_flat_queues_ty(&t, v.span, seen); },
+                            VariantKindInfo::Struct(fs) => for f in fs { self.validate_flat_queues_ty(&f.ty, f.span, seen); },
+                        }
+                    }
+                }
+                seen.pop();
+            }
+            Ty::Ref { inner, .. } | Ty::Slice { inner, .. } | Ty::Pool(inner) | Ty::Handle(inner) => {
+                self.validate_flat_queues_ty(inner, span, seen);
+            }
+            _ => {}
+        }
+    }
+
+    fn validate_m14_locals(&mut self) {
+        let locals: Vec<(Ty, Span)> = self.locals.iter().map(|l| (l.ty.clone(), l.decl_span)).collect();
+        for (ty, span) in locals {
+            self.validate_flat_queues_ty(&ty, span, &mut Vec::new());
+            self.validate_queue_cycles(&ty, span);
+        }
+        let defs = self.defs.clone();
+        for d in defs.iter() {
+            match &d.kind {
+                DefKind::Struct(info) => {
+                    for f in &info.fields {
+                        self.validate_flat_queues_ty(&f.ty, f.span, &mut Vec::new());
+                    }
+                }
+                DefKind::Enum(info) => {
+                    for v in &info.variants {
+                        match &v.kind {
+                            VariantKindInfo::Unit => {}
+                            VariantKindInfo::Tuple(ts) => for t in ts { self.validate_flat_queues_ty(t, v.span, &mut Vec::new()); },
+                            VariantKindInfo::Struct(fs) => for f in fs { self.validate_flat_queues_ty(&f.ty, f.span, &mut Vec::new()); },
+                        }
+                    }
+                }
+                DefKind::Global(info) => {
+                    if let Some(t) = &info.ty {
+                        self.validate_flat_queues_ty(t, info.span, &mut Vec::new());
+                    }
+                }
+                DefKind::Fn(info) => {
+                    self.validate_flat_queues_ty(&info.ret, info.signature_span, &mut Vec::new());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn validate_m14_types(&mut self) {
+        let defs = self.defs.clone();
+        for d in defs.iter() {
+            match &d.kind {
+                DefKind::Fn(info) => {
+                    for p in &info.params {
+                        self.validate_flat_queues_ty(&p.ty, p.span, &mut Vec::new());
+                        self.validate_queue_cycles(&p.ty, p.span);
+                        if info.is_thread {
+                            // Worker parameters cross the spawn boundary.
+                            let reason_ty = match p.ty.strip_refined() {
+                                Ty::Queue(_) | Ty::Sender(_) | Ty::Receiver(_) => {
+                                    // Queue handles themselves are Flat only when
+                                    // their payload is Flat; checked above already.
+                                    None
+                                }
+                                _ => self.flat_violation(&p.ty, &mut Vec::new()),
+                            };
+                            if let Some(reason) = reason_ty {
+                                let msg = format!(
+                                    "thread argument type `{}` is not Flat (Send): contains {}",
+                                    self.ty_string(&p.ty),
+                                    reason
+                                );
+                                self.err("E1004", msg, p.span);
+                            }
+                        }
+                    }
+                    self.validate_queue_cycles(&info.ret, info.span);
+                }
+                DefKind::Struct(info) => {
+                    for f in &info.fields {
+                        self.validate_queue_cycles(&f.ty, f.span);
+                    }
+                }
+                DefKind::Enum(info) => {
+                    for v in &info.variants {
+                        match &v.kind {
+                            VariantKindInfo::Unit => {}
+                            VariantKindInfo::Tuple(ts) => for t in ts { self.validate_queue_cycles(t, v.span); },
+                            VariantKindInfo::Struct(fs) => for f in fs { self.validate_queue_cycles(&f.ty, f.span); },
+                        }
+                    }
+                }
+                DefKind::Global(info) => {
+                    if let Some(t) = &info.ty {
+                        self.validate_queue_cycles(t, info.span);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn resolve_decls(&mut self) {
         let count = self.defs.len();
         for i in 0..count {
@@ -775,9 +1132,7 @@ impl Sema {
             FnModifier::Extern(_, sp) | FnModifier::Export(_, sp) => {
                 self.not_impl("M15", "`extern`/`export` functions", *sp);
             }
-            FnModifier::Thread(sp) => {
-                self.not_impl("M14", "`thread fn` workers", *sp);
-            }
+            FnModifier::Thread(_sp) => {}
         }
         if decl.purity != Purity::Ordinary {
             let sp = decl.name.span;
@@ -833,11 +1188,29 @@ impl Sema {
             let ret = decl.ret.map(|r| s.resolve_type(module, r)).unwrap_or(Ty::Unit);
             (params, ret)
         });
+        let is_thread = matches!(decl.modifier, FnModifier::Thread(_));
+        if is_thread {
+            if !decl.generics.is_empty() {
+                let sp = self.loaded.modules[module].ast.span(decl.generics[0]);
+                self.err(
+                    "E1004",
+                    format!("`thread fn` worker `{}` cannot have generic parameters", decl.name.text),
+                    sp,
+                );
+            }
+            if !matches!(ret, Ty::Unit | Ty::Never | Ty::Error) {
+                self.err(
+                    "E1004",
+                    format!("`thread fn` worker `{}` must return `()`", decl.name.text),
+                    decl.signature_span,
+                );
+            }
+        }
         let body = match &decl.body {
             FnBody::Block(b) => Some(*b),
             _ => None,
         };
-        if body.is_none() && matches!(decl.modifier, FnModifier::None) {
+        if body.is_none() && matches!(decl.modifier, FnModifier::None | FnModifier::Thread(_)) {
             self.err(
                 "E1001",
                 format!("function `{}` has no body", decl.name.text),
@@ -845,6 +1218,7 @@ impl Sema {
             );
         }
         Some(DefKind::Fn(FnInfo {
+            is_thread,
             name: decl.name.text.clone(),
             params,
             ret,
@@ -1004,6 +1378,7 @@ impl Sema {
                     defer_depth: 0,
                     scopes: vec![HashMap::new()],
                     capture_outer: None,
+                    moved: std::collections::HashSet::new(),
                 };
                 let lid = self.new_local(
                     module,
@@ -1069,24 +1444,39 @@ impl Sema {
         if let Some(builtin) = match last {
             "Pool" => Some("Pool"),
             "Queue" => Some("Queue"),
+            "Sender" => Some("Sender"),
+            "Receiver" => Some("Receiver"),
             "Thread" => Some("Thread"),
             _ => None,
         } {
             if qual.len() == 1 {
                 if builtin == "Thread" {
-                    if args.is_empty() {
-                        self.not_impl("M14", "`Thread` handles", span);
-                        return Ty::Error;
+                    if !args.is_empty() {
+                        self.err("E1004", "`Thread` does not take type arguments", span);
                     }
+                    let ty = Ty::Thread;
+                    if let Some(n) = node { self.set_ty(module, n, ty.clone()); }
+                    return ty;
                 }
                 if !args.is_empty() {
-                    let inner = self.resolve_type_arg_type(module, args[0]);
-                    if builtin == "Pool" {
-                        return Ty::Pool(Box::new(inner));
-                    } else if builtin == "Queue" {
-                        return Ty::Queue(Box::new(inner));
+                    if args.len() != 1 {
+                        self.err(
+                            "E1006",
+                            format!("`{}` expects 1 type argument, found {}", builtin, args.len()),
+                            span,
+                        );
                     }
-                } else if builtin == "Pool" || builtin == "Queue" {
+                    let inner = self.resolve_type_arg_type(module, args[0]);
+                    let qty = match builtin {
+                        "Pool" => Ty::Pool(Box::new(inner)),
+                        "Queue" => Ty::Queue(Box::new(inner)),
+                        "Sender" => Ty::Sender(Box::new(inner)),
+                        "Receiver" => Ty::Receiver(Box::new(inner)),
+                        _ => Ty::Error,
+                    };
+                    if let Some(n) = node { self.set_ty(module, n, qty.clone()); }
+                    return qty;
+                } else if builtin == "Pool" || builtin == "Queue" || builtin == "Sender" || builtin == "Receiver" {
                     self.err(
                         "E1004",
                         format!("`{}` requires a type argument", builtin),
@@ -1791,7 +2181,8 @@ impl Sema {
                 seen.pop();
                 r
             }
-            Ty::Pool(_) | Ty::Queue(_) | Ty::Fn { .. } => false,
+            Ty::Queue(_) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Thread => true,
+            Ty::Pool(_) | Ty::Fn { .. } => false,
             Ty::TypeParam { .. } => true,
             Ty::Refined(_) => true,
         }
@@ -1805,6 +2196,10 @@ impl Sema {
     /// assignment, call argument, or struct/array literal element).
     pub(crate) fn check_implicit_copy(&mut self, module: usize, node: NodeId, dst_ty: &Ty) {
         if matches!(dst_ty.strip_refined(), Ty::Ref { .. } | Ty::Slice { .. }) {
+            return;
+        }
+        if matches!(dst_ty.strip_refined(), Ty::Sender(_) | Ty::Receiver(_)) {
+            // Split queue endpoints are moved, not copied (author decision 6).
             return;
         }
         if !self.ty_requires_copy(dst_ty) {
@@ -1881,6 +2276,7 @@ impl Sema {
                         defer_depth: 0,
                         scopes: Vec::new(),
                         capture_outer: None,
+                        moved: std::collections::HashSet::new(),
                     };
                     let ty = self.check_expr(&mut ctx, default_node, Some(f.ty.clone()));
                     if !self.coerce_node(&mut ctx, default_node, &ty, &f.ty) {
@@ -1902,6 +2298,7 @@ impl Sema {
                     defer_depth: 0,
                     scopes: Vec::new(),
                     capture_outer: None,
+                    moved: std::collections::HashSet::new(),
                 };
                 if let Some(init) = info.init {
                     let ty = self.check_expr(&mut ctx, init, info.ty.clone());
@@ -1946,6 +2343,7 @@ impl Sema {
                     defer_depth: 0,
                     scopes: vec![HashMap::new()],
                     capture_outer: None,
+                    moved: std::collections::HashSet::new(),
                 };
                 for p in &fn_info.params {
                     ctx.scopes[0].insert(p.name.clone(), p.local);
@@ -1968,9 +2366,11 @@ impl Sema {
         #[derive(Default)]
         struct FnGraphInfo {
             name: String,
+            is_thread: bool,
             calls: Vec<u32>,
             bails: Vec<(u32, Span)>,
             defer_calls: Vec<(u32, Span)>,
+            refs: Vec<(u32, Span)>,
         }
         let mut infos: HashMap<u32, FnGraphInfo> = HashMap::new();
         let mut main_def: Option<u32> = None;
@@ -1989,7 +2389,7 @@ impl Sema {
                 fn_defs.push((i as u32, self.defs[i].module, self.defs[i].node));
                 infos.insert(
                     i as u32,
-                    FnGraphInfo { name: f.name.clone(), ..FnGraphInfo::default() },
+                    FnGraphInfo { name: f.name.clone(), is_thread: f.is_thread, ..FnGraphInfo::default() },
                 );
             }
         }
@@ -2003,6 +2403,7 @@ impl Sema {
             let mut calls = Vec::new();
             let mut bails = Vec::new();
             let mut defer_calls = Vec::new();
+            let mut refs = Vec::new();
             m9_walk_node(
                 &ast,
                 module,
@@ -2013,11 +2414,13 @@ impl Sema {
                 &mut calls,
                 &mut bails,
                 &mut defer_calls,
+                &mut refs,
             );
             let entry = infos.get_mut(fid).unwrap();
             entry.calls.extend(calls);
             entry.bails.extend(bails);
             entry.defer_calls.extend(defer_calls);
+            entry.refs.extend(refs);
         }
         let mut may_bail: HashSet<u32> = infos
             .iter()
@@ -2150,6 +2553,69 @@ impl Sema {
                     self.diagnostics.push(d);
                 }
             }
+        }
+
+        // M14: validate mutable globals referenced by each thread worker and
+        // record the mutable set for per-worker snapshotting at spawn.
+        let mut thread_ids: Vec<u32> = infos
+            .iter()
+            .filter(|(_, info)| info.is_thread)
+            .map(|(id, _)| *id)
+            .collect();
+        thread_ids.sort_unstable();
+        for tid in thread_ids {
+            let mut seen: HashSet<u32> = HashSet::new();
+            let mut stack = vec![tid];
+            let mut global_ids: Vec<u32> = Vec::new();
+            let mut global_span: HashMap<u32, Span> = HashMap::new();
+            while let Some(fid) = stack.pop() {
+                if !seen.insert(fid) {
+                    continue;
+                }
+                if let Some(info) = infos.get(&fid) {
+                    for &(d, sp) in &info.refs {
+                        let is_global = self
+                            .defs
+                            .get(d as usize)
+                            .map(|def| matches!(def.kind, DefKind::Global(_)))
+                            .unwrap_or(false);
+                        if is_global {
+                            if !global_ids.contains(&d) {
+                                global_ids.push(d);
+                            }
+                            global_span.entry(d).or_insert(sp);
+                        }
+                    }
+                    for &c in &info.calls {
+                        stack.push(c);
+                    }
+                }
+            }
+            global_ids.sort_unstable();
+            let mut mutable_globals = Vec::new();
+            for d in global_ids {
+                let Some(DefKind::Global(g)) = self.defs.get(d as usize).map(|x| x.kind.clone()) else {
+                    continue;
+                };
+                if g.kind != BindingKind::Var {
+                    continue;
+                }
+                mutable_globals.push(d);
+                if let Some(ty) = &g.ty {
+                    if let Some(reason) = self.flat_violation(ty, &mut Vec::new()) {
+                        let tname = infos.get(&tid).map(|x| x.name.clone()).unwrap_or_default();
+                        let msg = format!(
+                            "mutable global `{}` accessed by `thread fn {}` is not Flat (Send): contains {}",
+                            g.name, tname, reason
+                        );
+                        if !self.diagnostics.iter().any(|diag| diag.message == msg) {
+                            let sp = global_span.get(&d).copied().unwrap_or(g.span);
+                            self.err("E1004", msg, sp);
+                        }
+                    }
+                }
+            }
+            self.computed_thread_globals.insert(tid, mutable_globals);
         }
     }
 

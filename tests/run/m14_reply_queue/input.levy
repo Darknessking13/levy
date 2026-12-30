@@ -1,0 +1,21 @@
+import std::io;
+import std::thread;
+
+thread fn handler(work: Queue[i64], replies: Queue[Queue[i64]]) {
+    let req = work.get();
+    let reply = replies.get();
+    let _ = reply.put(req * 2);
+}
+
+fn main() {
+    let work = Queue.[i64].bounded(1);
+    let replies = Queue.[Queue[i64]].new();
+    let t = spawn handler(work, replies);
+    let reply = Queue.[i64].new();
+    let r1 = replies.put(reply);
+    let w1 = work.put(21);
+    let got = reply.get();
+    let ok = t.wait();
+    assert(r1 && w1 && ok);
+    io::println(str("reply=", got));
+}

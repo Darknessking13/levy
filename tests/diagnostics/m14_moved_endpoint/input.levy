@@ -1,0 +1,7 @@
+fn main() {
+    let (tx, rx) = Sender.[i32].new();
+    let tx2 = tx;
+    let _ = tx.send(1);
+    let _ = tx2;
+    let _ = rx;
+}

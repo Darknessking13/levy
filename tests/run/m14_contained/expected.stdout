@@ -1,0 +1,8 @@
+levy: contract violation (mode=levy:contracts=full)
+  blame: assert
+  check: assert
+  function: bad_assert
+  expr: assert(x > 0);
+  location: tests/run/m14_contained/input.levy:5
+levy runtime error at tests/run/m14_contained/input.levy:10: contained boom
+ok=false,false,false,true stable=true n1pos=true n2pos=true v=9

@@ -49,7 +49,7 @@ pub fn type_needs_stack(checked: &CheckedProgram, ty: &Ty) -> bool {
                 r
             }
             Ty::Enum { var_mode, .. } => *var_mode,
-            Ty::Pool(_) | Ty::Queue(_) => true,
+            Ty::Pool(_) => true,
             _ => false,
         }
     }

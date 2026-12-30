@@ -1,0 +1,40 @@
+import std::io;
+import std::thread;
+
+thread fn bad_assert(x: i64) {
+    assert(x > 0);
+}
+
+thread fn bad_abort() {
+    abort("contained boom");
+}
+
+thread fn good(out: Queue[i64]) {
+    let _ = out.put(9);
+}
+
+fn main() {
+    let t = spawn_contained bad_assert(0);
+    var msg: [+]u8 = [];
+    let ok = t.wait_msg(&msg);
+    let n1 = msg.len;
+    let ok2 = t.wait_msg(&msg);
+    let n2 = msg.len;
+    let t2 = spawn_contained bad_abort();
+    var msg2: [+]u8 = [];
+    let ok3 = t2.wait_msg(&msg2);
+
+    let q = Queue.[i64].new();
+    let g = spawn_contained good(q);
+    let v = q.get();
+    let gok = g.wait();
+    let sl1: [:]const u8 = msg[..];
+    let sl2: [:]const u8 = msg2[..];
+    io::println(sl1);
+    io::println(sl2);
+    io::println(str(
+        "ok=", ok, ",", ok2, ",", ok3, ",", gok,
+        " stable=", n1 == n2, " n1pos=", n1 > 0, " n2pos=", msg2.len > 0,
+        " v=", v
+    ));
+}

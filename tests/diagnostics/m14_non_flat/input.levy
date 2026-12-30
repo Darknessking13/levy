@@ -1,0 +1,13 @@
+import std::thread;
+
+struct Msg {
+    data: [:]const u8,
+}
+
+thread fn worker(m: Msg) {
+    let _ = m;
+}
+
+fn main() {
+    let _ = 0;
+}

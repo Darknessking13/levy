@@ -1,0 +1,7 @@
+struct Node {
+    next: Queue[Node],
+}
+
+fn main() {
+    let _ = 0;
+}

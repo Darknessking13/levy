@@ -236,7 +236,7 @@ fn m10_sanitized_with_multiple_c_compilers() {
                 .arg(&c_path)
                 .arg(rt.join("levy_rt.c"))
                 .arg(rt.join("levy_contract.c"))
-                .args(["-lm", "-o", &exe])
+                .args(["-pthread", "-lm", "-o", &exe])
                 .output()
                 .unwrap();
             if !comp.status.success() {
@@ -308,7 +308,7 @@ fn aggregates_sanitized_with_multiple_c_compilers() {
             .arg(&c_path)
             .arg(rt.join("levy_rt.c"))
             .arg(rt.join("levy_contract.c"))
-            .args(["-lm", "-o", &exe])
+            .args(["-pthread", "-lm", "-o", &exe])
             .output()
             .unwrap();
         if !comp.status.success() {
@@ -386,8 +386,7 @@ fn generated_c_is_strict_and_readable() {
         .arg(path)
         .arg(rt.join("levy_rt.c"))
         .arg(rt.join("levy_contract.c"))
-        .arg("-o")
-        .arg("/tmp/opencode/levy-test-generated")
+        .args(["-pthread", "-lm", "-o", "/tmp/opencode/levy-test-generated"])
         .output()
         .unwrap();
     assert!(out.status.success(), "cc rejected generated C:\n{}", String::from_utf8_lossy(&out.stderr));
@@ -530,7 +529,7 @@ fn arrays_sanitized_with_multiple_c_compilers() {
             .arg(&c_path)
             .arg(rt.join("levy_rt.c"))
             .arg(rt.join("levy_contract.c"))
-            .args(["-lm", "-o", &exe])
+            .args(["-pthread", "-lm", "-o", &exe])
             .output()
             .unwrap();
         if !comp.status.success() {
@@ -666,7 +665,7 @@ fn dyn_arrays_sanitized_with_multiple_c_compilers() {
             .arg(&c_path)
             .arg(rt.join("levy_rt.c"))
             .arg(rt.join("levy_contract.c"))
-            .args(["-lm", "-o", &exe])
+            .args(["-pthread", "-lm", "-o", &exe])
             .output()
             .unwrap();
         if !comp.status.success() {
@@ -835,7 +834,7 @@ fn m9_sanitized_with_multiple_c_compilers() {
                 .arg(&c_path)
                 .arg(rt.join("levy_rt.c"))
                 .arg(rt.join("levy_contract.c"))
-                .args(["-lm", "-o", &exe])
+                .args(["-pthread", "-lm", "-o", &exe])
                 .output()
                 .unwrap();
             if !comp.status.success() {
@@ -867,6 +866,176 @@ fn m9_sanitized_with_multiple_c_compilers() {
         assert!(
             ran >= 2,
             "expected gcc and clang sanitizer builds for {}, only {} compiler(s) available",
+            rel,
+            ran
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M14: threads and typed queues
+// ---------------------------------------------------------------------------
+
+fn assert_run_fixture_stdout(rel: &str) {
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "{} failed: {}", rel, String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{}", rel);
+}
+
+fn assert_run_fixture_stderr_failure(rel: &str) {
+    let out = run_fixture(rel);
+    assert!(!out.status.success(), "{} should fail", rel);
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stderr")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected, "{}", rel);
+}
+
+#[test]
+fn run_m14_thread_pool_fixture() {
+    assert_run_fixture_stdout("tests/run/m14_thread_pool");
+}
+
+#[test]
+fn run_m14_threads_fixture() {
+    assert_run_fixture_stdout("tests/run/m14_threads");
+}
+
+#[test]
+fn run_m14_queues_fixture() {
+    assert_run_fixture_stdout("tests/run/m14_queues");
+}
+
+#[test]
+fn run_m14_split_fixture() {
+    assert_run_fixture_stdout("tests/run/m14_split");
+}
+
+#[test]
+fn run_m14_contained_fixture() {
+    assert_run_fixture_stdout("tests/run/m14_contained");
+}
+
+#[test]
+fn run_m14_reply_queue_fixture() {
+    assert_run_fixture_stdout("tests/run/m14_reply_queue");
+}
+
+#[test]
+fn run_m14_assert_failure_fixture() {
+    assert_run_fixture_stderr_failure("tests/run/m14_assert_failure");
+}
+
+#[test]
+fn run_m14_spawn_abort_fixture() {
+    assert_run_fixture_stderr_failure("tests/run/m14_spawn_abort");
+}
+
+#[test]
+fn m14_asserts_stay_enabled_in_release() {
+    let exe = "/tmp/opencode/levy-test-m14-assert-release";
+    let b = levyc()
+        .arg("build")
+        .arg("tests/run/m14_assert_failure/input.levy")
+        .arg("-o")
+        .arg(exe)
+        .arg("--release")
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    let run = Command::new(exe).output().unwrap();
+    assert!(!run.status.success(), "assert must remain checked in release builds");
+    let expected = std::fs::read_to_string(fixture("tests/run/m14_assert_failure").join("expected.stderr")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stderr), expected.replace("levy:contracts=full", "levy:contracts=requires"));
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn m14_diagnostics() {
+    for rel in [
+        "tests/diagnostics/m14_non_flat",
+        "tests/diagnostics/m14_cyclic_queue",
+        "tests/diagnostics/m14_moved_endpoint",
+        "tests/diagnostics/m14_non_flat_global",
+    ] {
+        check_diagnostic_snapshot(rel);
+    }
+}
+
+#[test]
+fn m14_sanitized_with_multiple_c_compilers() {
+    let rt = root().join("runtime");
+    for rel in [
+        "tests/run/m14_thread_pool",
+        "tests/run/m14_threads",
+        "tests/run/m14_queues",
+        "tests/run/m14_split",
+        "tests/run/m14_contained",
+        "tests/run/m14_reply_queue",
+    ] {
+        let tag = rel.rsplit('/').next().unwrap();
+        let out = levyc()
+            .arg("check")
+            .arg(format!("{}/input.levy", rel))
+            .arg("--emit-c")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}: {}", rel, String::from_utf8_lossy(&out.stderr));
+        let c_path = format!("/tmp/opencode/levy-test-{}-{}.c", tag, std::process::id());
+        std::fs::write(&c_path, &out.stdout).unwrap();
+        let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+        let mut ran = 0usize;
+        let mut last_err = String::new();
+        for cc in ["gcc", "clang"] {
+            if Command::new(cc).arg("--version").output().is_err() {
+                continue;
+            }
+            let exe = format!("/tmp/opencode/levy-test-{}-{}-{}", tag, std::process::id(), cc);
+            let comp = Command::new(cc)
+                .args([
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=all",
+                    "-I",
+                ])
+                .arg(&rt)
+                .arg(&c_path)
+                .arg(rt.join("levy_rt.c"))
+                .arg(rt.join("levy_contract.c"))
+                .args(["-pthread", "-lm", "-o", &exe])
+                .output()
+                .unwrap();
+            if !comp.status.success() {
+                last_err = format!(
+                    "{} {} rejected generated C:\n{}",
+                    cc,
+                    rel,
+                    String::from_utf8_lossy(&comp.stderr)
+                );
+                continue;
+            }
+            let run = Command::new(&exe).output().unwrap();
+            if !run.status.success() {
+                last_err = format!(
+                    "{} {} sanitized run failed:\n{}",
+                    cc,
+                    rel,
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                let _ = std::fs::remove_file(&exe);
+                continue;
+            }
+            assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "{} {}", cc, rel);
+            let _ = std::fs::remove_file(&exe);
+            ran += 1;
+        }
+        let _ = std::fs::remove_file(&c_path);
+        assert!(last_err.is_empty(), "{}", last_err);
+        assert!(
+            ran >= 2,
+            "expected gcc and clang sanitizer builds for {}, only {} ran",
             rel,
             ran
         );

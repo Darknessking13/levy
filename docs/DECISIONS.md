@@ -159,7 +159,8 @@ defaults where they conflict.
    edit to `spec/LEVY_SPEC.md` from this decision pass.
 6. **Queue API — decided by author.** M14 uses split `Sender[T]` / `Receiver[T]`
    endpoints, moved not copied, internally refcounted, closed when all senders
-   drop. Header/API work pending M14.
+   drop. Implemented in M14 (see M14 implementation notes below) alongside the
+   spec's unified `Queue[T]` API.
 7. **`assert` in `prove` mode — decided by author.** Try to prove; if proven
    drop runtime check, else keep check and warn. v1 still rejects
    `--contracts=prove` with E0809 per spec §12.4; this policy applies when the
@@ -332,3 +333,51 @@ defaults where they conflict.
   passing closures or function items outside callable generic arguments reports
   E0601 with the spec-style explanation. Diagnostics produced while re-checking
   cloned specialized/closure bodies are deduplicated by code/message/span/data.
+
+
+## M14 implementation notes (landed)
+
+- Split endpoints and unified queues share one runtime control block
+  `levy_queue { _Atomic size_t rc, sender_refs, receiver_refs; size_t
+  elem_size; size_t limit; void *impl; }` backed by a mutex/condvar ring
+  buffer on POSIX and SRW/condition-variable sync on Windows. Queue capacity
+  convention: `-1` means unbounded, `0` or values below `-1` abort, positive
+  values bound the queue; spec `Queue.[T].new()` maps to unbounded and
+  `.bounded(cap)`/`.limit(cap)` reject `<= 0`. `get_timeout`/`recv_timeout`
+  use the same realtime clock as the POSIX timed condition wait. Queue helpers
+  retain/release references by handle kind (`0` unified, `1` sender, `2`
+  receiver); the runtime registry frees remaining queues at process exit.
+- Endpoint ownership is moved, not copied. Sema tracks moved locals and emits
+  E1004 on later uses or explicit `copy`; IR lowers move sites with a `Move`
+  wrapper that evaluates the source into a temporary and nulls the local so
+  conditional moves and scope exits cannot double-release. Thread worker
+  parameters are owned by the runtime handle table until worker exit; moving a
+  thread-fn endpoint parameter into a helper/queue/spawn retains an extra
+  reference first so the callee transfer and runtime cleanup each release
+  exactly one reference. Contained worker aborts run `levy_ctx_destroy` and
+  release retained worker handles before `wait`/`wait_msg` observes failure.
+- Non-fixed Flat values (growable/bounded/frozen arrays and aggregates containing
+  them) are serialized with generated `levy_flat_size_N` / `levy_flat_pack_N` /
+  `levy_flat_unpack_N` helpers into contiguous queue entries, thread argument
+  blobs, and worker mutable-global snapshots; unpacking allocates array storage
+  on the receiver/worker data stack. Mutable globals transitively referenced by
+  a `thread fn` are computed from the call graph, must be Flat, and are
+  snapshotted synchronously at spawn onto a dedicated worker stack; scalar
+  fields are shallow-copied per context and dynamic fields unpacked privately.
+- Cyclic queue validation rejects a queue payload that can reach the same queue
+  type again (e.g. `struct M { q: Queue[M] }`), while allowing finite nested
+  handles such as `Queue[Queue[Reply]]`. Queue element Flatness is checked for
+  declarations, globals, locals, and thread arguments.
+- Assertions are emitted into the contract metadata table as
+  `LEVY_CONTRACT_ASSERT` entries and remain checked in every contract mode
+  (including release). Contract failure messages are assembled into a buffer
+  first so contained workers capture the full diagnostic via
+  `levy_try_contained_abort`; non-contained workers emit it and abort the
+  process. The violation handler slot is `_Thread_local`.
+- `tests/diagnostics/not_implemented` was retargeted in separate commit
+  `f136644` from M11 `assert true;` to an M15 `extern fn foo() {}` declaration,
+  preserving the diagnostic regression without weakening or skipping it.
+- `examples/06_thread_pool.levy` was adapted with `let jid: i64 = id as i64;`
+  inside the `for id in 1..=4` loop because untyped integer literals and range
+  bindings default to `i32` per author decision 2; expected output remains
+  `grand_total = 1550`.

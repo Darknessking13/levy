@@ -1,0 +1,47 @@
+import std::io;
+
+fn is_some(x: i64?) -> bool {
+    return match x { Some(_) => true, null => false };
+}
+
+fn some_val(x: i64?) -> i64 {
+    return match x { Some(v) => v, null => -1 };
+}
+
+fn main() {
+    let q = Queue.[i64].bounded(2);
+    let p1 = q.put(10);
+    let p2 = q.put(20);
+    let p3 = q.put(30);
+    let len1 = q.len();
+    q.limit(3);
+    let p4 = q.put(30);
+    let len2 = q.len();
+    let a = q.get();
+    let b = q.poll();
+    let c = q.get_timeout(20);
+    let d = q.get_timeout(10);
+    let e = q.poll();
+    q.limit(1);
+    let p5 = q.put(5);
+    let p6 = q.put(6);
+    let f = q.get();
+    let len3 = q.len();
+    q.close();
+    let p7 = q.put(7);
+    let g = q.poll();
+    let h = q.get_timeout(10);
+    let u = Queue.[i64].new();
+    let u1 = u.put(4);
+    let u2 = u.put(8);
+    let ua = u.get();
+    let ub = u.get();
+    io::println(str(
+        "put=", p1, ",", p2, ",", p3, ",", p4,
+        " len=", len1, ",", len2, ",", len3,
+        " pop=", a, ",", some_val(b), ",", some_val(c), ",", is_some(d), ",", is_some(e),
+        " lim=", p5, ",", p6, ",", f,
+        " closed=", p7, ",", is_some(g), ",", is_some(h),
+        " unb=", u1, ",", u2, ",", ua, ",", ub
+    ));
+}

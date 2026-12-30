@@ -1,0 +1,6 @@
+levy: contract violation (mode=levy:contracts=full)
+  blame: assert
+  check: assert
+  function: check_it
+  expr: assert(x > 0);
+  location: tests/run/m14_assert_failure/input.levy:2
