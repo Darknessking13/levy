@@ -1053,6 +1053,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 Some(IrAggKind::ErrorUnion { ok, err, .. }) => {
                     self.type_contains_dyn(*ok) || self.type_contains_dyn(*err)
                 }
+                Some(IrAggKind::Handle) | Some(IrAggKind::Pool { .. }) => false,
                 None => false,
             },
             _ => false,
@@ -1270,6 +1271,27 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     ),
                     *ty,
                 )
+            }
+            IrPlace::PoolIndex { pool, handle, elem_size, ty } => {
+                let hdr = self.emit_header_ptr(pool, depth, pre);
+                let hv = self.emit_expr(handle, depth);
+                pre.extend(hv.pre);
+                let hty = self.c_type(handle.ty);
+                let htmp = self.tmp_name("phidx");
+                pre.push(Self::line(
+                    depth,
+                    &format!("{hty} {htmp} = {};", hv.code),
+                ));
+                pre.push(Self::line(depth, &format!("(void){htmp};")));
+                let ptr = self.tmp_name("pelem");
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "void *{} = levy_pool_index_checked((unsigned char *)({}), (const unsigned char *)&{}, (size_t){}u, __FILE__, __LINE__);",
+                        ptr, hdr, htmp, elem_size
+                    ),
+                ));
+                (format!("((void *)({}))", ptr), *ty)
             }
         }
     }
@@ -1560,18 +1582,35 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 format!("({})", parts.join(" && "))
             }
             IrPattern::Some(inner) => {
-                let (it, po) = match ty {
+                let (it, po, niche) = match ty {
                     IrType::Agg(i) => match self.prog.aggregates.get(i as usize).map(|a| &a.kind) {
-                        Some(IrAggKind::Optional { inner, payload_offset, .. }) => (*inner, *payload_offset),
-                        _ => (IrType::Unit, 8),
+                        Some(IrAggKind::Optional { inner, payload_offset, niche, .. }) => (*inner, *payload_offset, *niche),
+                        _ => (IrType::Unit, 8, false),
                     },
-                    _ => (IrType::Unit, 8),
+                    _ => (IrType::Unit, 8, false),
                 };
-                let tag = format!("levy_read_u8({ptr}) == 1");
+                let tag = if niche {
+                    format!("(levy_read_u32({ptr} + 12) != 0)")
+                } else {
+                    format!("levy_read_u8({ptr}) == 1")
+                };
                 let ic = self.pat_cond(inner, base, it, off + po);
                 format!("({tag} && {ic})")
             }
-            IrPattern::Null => format!("(levy_read_u8({ptr}) == 0)"),
+            IrPattern::Null => {
+                let niche = match ty {
+                    IrType::Agg(i) => matches!(
+                        self.prog.aggregates.get(i as usize).map(|a| &a.kind),
+                        Some(IrAggKind::Optional { niche: true, .. })
+                    ),
+                    _ => false,
+                };
+                if niche {
+                    format!("(levy_read_u32({ptr} + 12) == 0)")
+                } else {
+                    format!("(levy_read_u8({ptr}) == 0)")
+                }
+            }
             IrPattern::Ok(inner) => {
                 let (it, po) = match ty {
                     IrType::Agg(i) => match self.prog.aggregates.get(i as usize).map(|a| &a.kind) {
@@ -1750,6 +1789,8 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
             | Some(IrAggKind::DynArray { .. })
             | Some(IrAggKind::Optional { .. })
             | Some(IrAggKind::ErrorUnion { .. })
+            | Some(IrAggKind::Handle)
+            | Some(IrAggKind::Pool { .. })
             | None => {
                 offsets = Vec::new();
             }
@@ -2077,6 +2118,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                         deps(*ok, &mut ds);
                         deps(*err, &mut ds);
                     }
+                    IrAggKind::Handle | IrAggKind::Pool { .. } => {}
                 }
                 for d in ds {
                     visit(d, prog, seen, visiting, order);
@@ -2260,7 +2302,9 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 | IrAggKind::Slice { .. }
                 | IrAggKind::DynArray { .. }
                 | IrAggKind::Optional { .. }
-                | IrAggKind::ErrorUnion { .. } => {}
+                | IrAggKind::ErrorUnion { .. }
+                | IrAggKind::Handle
+                | IrAggKind::Pool { .. } => {}
             }
         }
         s.push('\n');
@@ -2346,14 +2390,22 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     }
                     s.push_str("    return true;\n}\n");
                 }
-                IrAggKind::Optional { inner, payload_offset, .. } => {
-                    s.push_str("    uint8_t ta = levy_read_u8((const unsigned char *)&a);\n    uint8_t tb = levy_read_u8((const unsigned char *)&b);\n    if (ta != tb) return false;\n    if (ta == 0) return true;\n");
+                IrAggKind::Optional { inner, payload_offset, niche, .. } => {
+                    if *niche {
+                        let off = *payload_offset + 12;
+                        s.push_str(&format!("    bool na = levy_read_u32((const unsigned char *)&a + {off}) == 0;\n    bool nb = levy_read_u32((const unsigned char *)&b + {off}) == 0;\n    if (na != nb) return false;\n    if (na) return true;\n"));
+                    } else {
+                        s.push_str("    uint8_t ta = levy_read_u8((const unsigned char *)&a);\n    uint8_t tb = levy_read_u8((const unsigned char *)&b);\n    if (ta != tb) return false;\n    if (ta == 0) return true;\n");
+                    }
                     if !matches!(inner, IrType::Unit | IrType::Never) {
                         let pa = format!("(const unsigned char *)&a + {}", payload_offset);
                         let pb = format!("(const unsigned char *)&b + {}", payload_offset);
                         self.emit_eq_ptr(&mut s, *inner, &pa, &pb, "opt", "    ");
                     }
                     s.push_str("    return true;\n}\n");
+                }
+                IrAggKind::Handle | IrAggKind::Pool { .. } => {
+                    s.push_str("    return memcmp(&a, &b, sizeof a) == 0;\n}\n");
                 }
                 IrAggKind::ErrorUnion { ok, err, payload_offset, .. } => {
                     s.push_str("    uint8_t ta = levy_read_u8((const unsigned char *)&a);\n    uint8_t tb = levy_read_u8((const unsigned char *)&b);\n    if (ta != tb) return false;\n");
@@ -2485,7 +2537,14 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 }
                 IrAggKind::Bounded { elem, elem_size, len_size, .. } => {
                     s.push_str(&format!("    uint64_t levy_len = {};\n", self.read_len_expr(*len_size, "(const unsigned char *)v")));
-                    self.emit_fmt_array_like(&mut s, elem, *elem_size, "levy_len", "(const unsigned char *)v", *len_size);
+                    if *elem == IrType::U8 {
+                        s.push_str(&format!(
+                            "    levy_slice levy_bytes;\n    levy_bytes.data = (void *)((const unsigned char *)v + {});\n    levy_bytes.len = (int64_t)levy_len;\n    return levy_buf_append_slice(dst, cap, pos, levy_bytes);\n}}\n",
+                            len_size
+                        ));
+                    } else {
+                        self.emit_fmt_array_like(&mut s, elem, *elem_size, "levy_len", "(const unsigned char *)v", *len_size);
+                    }
                 }
                 IrAggKind::DynArray { elem, elem_size, .. } => {
                     s.push_str("    int64_t levy_len = levy_read_i64((const unsigned char *)v + 8);\n");
@@ -2518,10 +2577,29 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     }
                     s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"]\");\n    return pos;\n}\n");
                 }
-                IrAggKind::Optional { inner, payload_offset, .. } => {
-                    s.push_str("    uint8_t levy_tag = levy_read_u8((const unsigned char *)v);\n    if (levy_tag == 0) return levy_buf_append_lit(dst, cap, pos, \"null\");\n");
+                IrAggKind::Optional { inner, payload_offset, niche, .. } => {
+                    if *niche {
+                        let off = *payload_offset + 12;
+                        s.push_str(&format!("    if (levy_read_u32((const unsigned char *)v + {off}) == 0) return levy_buf_append_lit(dst, cap, pos, \"null\");\n"));
+                    } else {
+                        s.push_str("    uint8_t levy_tag = levy_read_u8((const unsigned char *)v);\n    if (levy_tag == 0) return levy_buf_append_lit(dst, cap, pos, \"null\");\n");
+                    }
                     s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"Some(\");\n");
                     self.fmt_value_stmts("dst", "cap", "pos", *inner, "v", *payload_offset, &mut s, "    ");
+                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \")\");\n    return pos;\n}\n");
+                }
+                IrAggKind::Handle => {
+                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"Handle(\");\n");
+                    s.push_str("    pos = levy_buf_append_u64(dst, cap, pos, levy_read_u64((const unsigned char *)v + 0));\n");
+                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \", \");\n");
+                    s.push_str("    pos = levy_buf_append_u64(dst, cap, pos, (uint64_t)levy_read_u32((const unsigned char *)v + 8));\n");
+                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \", \");\n");
+                    s.push_str("    pos = levy_buf_append_u64(dst, cap, pos, (uint64_t)levy_read_u32((const unsigned char *)v + 12));\n");
+                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \")\");\n    return pos;\n}\n");
+                }
+                IrAggKind::Pool { .. } => {
+                    s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \"Pool(len=\");\n");
+                    s.push_str("    pos = levy_buf_append_i64(dst, cap, pos, levy_read_i64((const unsigned char *)v + 8));\n");
                     s.push_str("    pos = levy_buf_append_lit(dst, cap, pos, \")\");\n    return pos;\n}\n");
                 }
                 IrAggKind::ErrorUnion { ok, err, payload_offset, .. } => {
@@ -3564,17 +3642,19 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
             .get(agg as usize)
             .map(|a| a.c_name.clone())
             .unwrap_or_else(|| "levy_aggregate".to_string());
-        let po = match &kind {
-            Some(IrAggKind::Optional { payload_offset, .. }) => *payload_offset,
-            Some(IrAggKind::ErrorUnion { payload_offset, .. }) => *payload_offset,
-            _ => 8,
+        let (po, niche) = match &kind {
+            Some(IrAggKind::Optional { payload_offset, niche, .. }) => (*payload_offset, *niche),
+            Some(IrAggKind::ErrorUnion { payload_offset, .. }) => (*payload_offset, false),
+            _ => (8, false),
         };
         let tmp = self.tmp_name("wrap");
         pre.push(Self::line(depth, &format!("{cname} {tmp} = {{0}};")));
-        pre.push(Self::line(
-            depth,
-            &format!("levy_write_u8((unsigned char *)&{tmp}, (uint8_t){tag});"),
-        ));
+        if !niche {
+            pre.push(Self::line(
+                depth,
+                &format!("levy_write_u8((unsigned char *)&{tmp}, (uint8_t){tag});"),
+            ));
+        }
         let vv = self.emit_expr(value, depth);
         pre.extend(vv.pre);
         if vv.ty == IrType::Unit || vv.ty == IrType::Never {
@@ -4080,6 +4160,154 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     "0".to_string()
                 }
             }
+            IrExprKind::PoolNew { agg: _, elem_size: _, stack } => {
+                let cname = self.c_type(e.ty);
+                let tmp = self.tmp_name("pool");
+                pre.push(Self::line(depth, &format!("{cname} {tmp} = {{0}};")));
+                let sid = self.stack_expr(*stack);
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "levy_pool_init((unsigned char *)&{}, (int64_t)({}));",
+                        tmp, sid
+                    ),
+                ));
+                pre.push(Self::line(depth, &format!("(void){tmp};")));
+                tmp
+            }
+            IrExprKind::PoolAlloc { pool, value, elem_size } => {
+                let hdr = self.emit_header_ptr(pool, depth, &mut pre);
+                let ev = self.emit_expr(value, depth);
+                pre.extend(ev.pre);
+                let htmp = self.tmp_name("palloc_h");
+                pre.push(Self::line(
+                    depth,
+                    &format!("{} {} = {{0}};", self.c_type(e.ty), htmp),
+                ));
+                let val_ptr = if ev.ty == IrType::Unit || ev.ty == IrType::Never || *elem_size == 0 {
+                    if !ev.code.is_empty() {
+                        pre.push(Self::line(depth, &format!("(void)({});", ev.code)));
+                    }
+                    "NULL".to_string()
+                } else {
+                    let vtmp = self.tmp_name("palloc_v");
+                    pre.push(Self::line(
+                        depth,
+                        &format!("{} {} = {};", self.c_type(ev.ty), vtmp, ev.code),
+                    ));
+                    pre.push(Self::line(depth, &format!("(void){};", vtmp)));
+                    format!("&{}", vtmp)
+                };
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "levy_pool_alloc(ctx, (unsigned char *)({}), (unsigned char *)&{}, (const void *)({}), (size_t){}u, __FILE__, __LINE__);",
+                        hdr, htmp, val_ptr, elem_size
+                    ),
+                ));
+                htmp
+            }
+            IrExprKind::PoolGet { pool, handle, elem_size } => {
+                let hdr = self.emit_header_ptr(pool, depth, &mut pre);
+                let hv = self.emit_expr(handle, depth);
+                pre.extend(hv.pre);
+                let htmp = self.tmp_name("pget_h");
+                pre.push(Self::line(
+                    depth,
+                    &format!("{} {} = {};", self.c_type(handle.ty), htmp, hv.code),
+                ));
+                pre.push(Self::line(depth, &format!("(void){};", htmp)));
+                let ptr = self.tmp_name("pget_p");
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "void *{} = levy_pool_get((const unsigned char *)({}), (const unsigned char *)&{}, (size_t){}u);",
+                        ptr, hdr, htmp, elem_size
+                    ),
+                ));
+                let cname = self.c_type(e.ty);
+                let out = self.tmp_name("pget_opt");
+                let z = self.zero_value(e.ty);
+                pre.push(Self::line(depth, &format!("{cname} {out} = {z};")));
+                let po = match e.ty {
+                    IrType::Agg(i) => match self.prog.aggregates.get(i as usize).map(|a| &a.kind) {
+                        Some(IrAggKind::Optional { payload_offset, .. }) => *payload_offset,
+                        _ => 8,
+                    },
+                    _ => 8,
+                };
+                pre.push(Self::line(depth, &format!("if ({} != NULL) {{", ptr)));
+                pre.push(Self::line(
+                    depth + 1,
+                    &format!("levy_write_u8((unsigned char *)&{out}, (uint8_t)1);"),
+                ));
+                pre.push(Self::line(
+                    depth + 1,
+                    &format!("levy_write_cptr((unsigned char *)&{out} + {po}, {});", ptr),
+                ));
+                pre.push(Self::line(depth, "}"));
+                out
+            }
+            IrExprKind::PoolValid { pool, handle, elem_size } => {
+                let hdr = self.emit_header_ptr(pool, depth, &mut pre);
+                let hv = self.emit_expr(handle, depth);
+                pre.extend(hv.pre);
+                let htmp = self.tmp_name("pvalid_h");
+                pre.push(Self::line(
+                    depth,
+                    &format!("{} {} = {};", self.c_type(handle.ty), htmp, hv.code),
+                ));
+                pre.push(Self::line(depth, &format!("(void){};", htmp)));
+                format!(
+                    "levy_pool_valid((const unsigned char *)({}), (const unsigned char *)&{}, (size_t){}u)",
+                    hdr, htmp, elem_size
+                )
+            }
+            IrExprKind::PoolFree { pool, handle, elem_size } => {
+                let hdr = self.emit_header_ptr(pool, depth, &mut pre);
+                let hv = self.emit_expr(handle, depth);
+                pre.extend(hv.pre);
+                let htmp = self.tmp_name("pfree_h");
+                pre.push(Self::line(
+                    depth,
+                    &format!("{} {} = {};", self.c_type(handle.ty), htmp, hv.code),
+                ));
+                pre.push(Self::line(depth, &format!("(void){};", htmp)));
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "(void)levy_pool_free((unsigned char *)({}), (const unsigned char *)&{}, (size_t){}u, true, __FILE__, __LINE__);",
+                        hdr, htmp, elem_size
+                    ),
+                ));
+                String::new()
+            }
+            IrExprKind::PoolTryFree { pool, handle, elem_size } => {
+                let hdr = self.emit_header_ptr(pool, depth, &mut pre);
+                let hv = self.emit_expr(handle, depth);
+                pre.extend(hv.pre);
+                let htmp = self.tmp_name("ptry_h");
+                pre.push(Self::line(
+                    depth,
+                    &format!("{} {} = {};", self.c_type(handle.ty), htmp, hv.code),
+                ));
+                pre.push(Self::line(depth, &format!("(void){};", htmp)));
+                format!(
+                    "levy_pool_free((unsigned char *)({}), (const unsigned char *)&{}, (size_t){}u, false, __FILE__, __LINE__)",
+                    hdr, htmp, elem_size
+                )
+            }
+            IrExprKind::PoolClear { pool, elem_size } => {
+                let hdr = self.emit_header_ptr(pool, depth, &mut pre);
+                pre.push(Self::line(
+                    depth,
+                    &format!(
+                        "levy_pool_clear((unsigned char *)({}), (size_t){}u);",
+                        hdr, elem_size
+                    ),
+                ));
+                String::new()
+            }
             IrExprKind::Sizeof(n) => {
                 format!("(({})(UINT64_C({})))", self.c_type(e.ty), n)
             }
@@ -4167,12 +4395,15 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 };
                 let mut out_code = String::new();
                 match kind {
-                    Some(IrAggKind::Optional { inner, payload_offset, .. }) => {
+                    Some(IrAggKind::Optional { inner, payload_offset, niche, .. }) => {
+                        let is_null = if niche {
+                            format!("levy_read_u32((const unsigned char *)&{rtmp} + 12) == 0")
+                        } else {
+                            format!("levy_read_u8((const unsigned char *)&{rtmp}) == 0")
+                        };
                         pre.push(Self::line(
                             depth,
-                            &format!(
-                                "if (levy_read_u8((const unsigned char *)&{rtmp}) == 0) {{"
-                            ),
+                            &format!("if ({is_null}) {{"),
                         ));
                         if self.cur_ret == IrType::Unit || self.cur_ret == IrType::Never {
                             self.emit_cleanup_and_return(depth + 1, &mut pre, None);
@@ -4267,12 +4498,15 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     _ => None,
                 };
                 let out_code = match kind {
-                    Some(IrAggKind::Optional { inner, payload_offset, .. }) => {
+                    Some(IrAggKind::Optional { inner, payload_offset, niche, .. }) => {
+                        let is_null = if niche {
+                            format!("levy_read_u32((const unsigned char *)&{rtmp} + 12) == 0")
+                        } else {
+                            format!("levy_read_u8((const unsigned char *)&{rtmp}) == 0")
+                        };
                         pre.push(Self::line(
                             depth,
-                            &format!(
-                                "if (levy_read_u8((const unsigned char *)&{rtmp}) == 0) {{"
-                            ),
+                            &format!("if ({is_null}) {{"),
                         ));
                         self.emit_unwrap_failure_format(&rtmp, inner, payload_offset, true, depth + 1, &mut pre);
                         pre.push(Self::line(depth, "}"));
@@ -4322,9 +4556,15 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     _ => (IrType::Unit, 8),
                 };
                 let _ = payload_ty;
+                let present = match &kind {
+                    Some(IrAggKind::Optional { niche: true, .. }) => {
+                        format!("levy_read_u32((const unsigned char *)&{ltmp} + 12) != 0")
+                    }
+                    _ => format!("levy_read_u8((const unsigned char *)&{ltmp}) == 1"),
+                };
                 pre.push(Self::line(
                     depth,
-                    &format!("if (levy_read_u8((const unsigned char *)&{ltmp}) == 1) {{"),
+                    &format!("if ({present}) {{"),
                 ));
                 if !is_result_unit {
                     pre.push(Self::line(

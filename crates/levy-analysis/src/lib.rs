@@ -160,6 +160,7 @@ struct FnWalk<'a> {
     last_use_span: HashMap<u32, Span>,
     first_use: HashMap<u32, usize>,
     shrink_events: Vec<(usize, u32, Span, String, Option<(u32, usize)>)>,
+    pool_free_events: Vec<(usize, u32, Span, String)>,
     len_marks: HashMap<u32, (u32, usize)>,
     view_origin: HashMap<u32, usize>,
     is_recursive_fn: bool,
@@ -198,6 +199,7 @@ impl<'a> Analyzer<'a> {
             last_use_span: HashMap::new(),
             first_use: HashMap::new(),
             shrink_events: Vec::new(),
+            pool_free_events: Vec::new(),
             len_marks: HashMap::new(),
             view_origin: HashMap::new(),
             is_recursive_fn: fn_info.is_recursive,
@@ -342,6 +344,72 @@ impl<'a> Analyzer<'a> {
                 self.diags.push(d);
             }
         }
+        // M13 §5.3 R3: freeing/clearing a pool while a reference rooted at
+        // it is live is a compile-time error.
+        for (idx, pool_id, span, method) in w.pool_free_events.clone() {
+            let pool_meta = match w.metas.get(&pool_id) {
+                Some(m) => m.clone(),
+                None => continue,
+            };
+            let mut culprit: Option<(String, Span, Span)> = None;
+            let mut ids: Vec<u32> = w.roots.keys().copied().collect();
+            ids.sort_unstable();
+            for view_id in ids {
+                let roots = match w.roots.get(&view_id) {
+                    Some(r) => r,
+                    None => continue,
+                };
+                if view_id == pool_id || !roots.contains(&pool_id) {
+                    continue;
+                }
+                let view_meta = match w.metas.get(&view_id) {
+                    Some(m) => m,
+                    None => continue,
+                };
+                if !type_carries_element_view(self.checked, &view_meta.ty) {
+                    continue;
+                }
+                let origin = w.view_origin.get(&view_id).copied().unwrap_or(0);
+                if origin > idx {
+                    continue;
+                }
+                let last = w.last_use.get(&view_id).copied().unwrap_or(0);
+                if last > idx {
+                    let use_span = w
+                        .last_use_span
+                        .get(&view_id)
+                        .copied()
+                        .unwrap_or(view_meta.decl_span);
+                    culprit = Some((view_meta.name.clone(), view_meta.decl_span, use_span));
+                    break;
+                }
+            }
+            if let Some((view_name, decl_span, use_span)) = culprit {
+                let mut d = Diagnostic::error(
+                    "E0104",
+                    format!(
+                        "cannot call `{}` on pool `{}` while reference `{}` is still live",
+                        method, pool_meta.name, view_name
+                    ),
+                    span,
+                )
+                .label(decl_span, format!("`{}` borrows from pool `{}` here", view_name, pool_meta.name))
+                .label(
+                    span,
+                    format!("frees slots of `{}` while `{}` is live", pool_meta.name, view_name),
+                );
+                if !use_span.is_dummy() {
+                    d = d.label(use_span, format!("`{}` is later used here", view_name));
+                }
+                d = d.help(format!(
+                    "finish using `{}` before calling `pool.{}`, or keep using a `{}@` handle instead",
+                    view_name,
+                    method,
+                    "T"
+                ));
+                self.diags.push(d);
+            }
+        }
         self.diags.extend(w.diags);
         let _ = fn_name;
     }
@@ -371,14 +439,12 @@ fn type_carries_element_view(checked: &CheckedProgram, ty: &Ty) -> bool {
         match ty.strip_refined() {
             Ty::Slice { .. } => true,
             Ty::Ref { inner, .. } => {
-                if matches!(
+                !matches!(
                     inner.strip_refined(),
                     Ty::ArraySeq { kind: SeqKindTy::Grow | SeqKindTy::GrowShrink, .. }
-                ) {
-                    false // pointer to the array handle itself
-                } else {
-                    true
-                }
+                        | Ty::Pool(_)
+                        | Ty::Queue(_)
+                ) // pointers to handles themselves are not element views
             }
             Ty::Array { elem, .. } | Ty::ArraySeq { elem, .. } => rec(checked, elem, seen),
             Ty::Tuple(ts) => ts.iter().any(|t| rec(checked, t, seen)),
@@ -647,9 +713,17 @@ impl<'a> FnWalk<'a> {
             }
             ExprKind::Cast { expr, .. } => out.extend(self.stored_roots(*expr)),
             ExprKind::Builtin(Builtin::Copy(e)) => out.extend(self.stored_roots(*e)),
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { callee, args } => {
                 for a in args {
                     out.extend(self.stored_roots(*a));
+                }
+                if let ExprKind::Field { base, name } = ast.expr(*callee) {
+                    let bty = self.checked.node_ty(self.module, *base).clone();
+                    if matches!(bty.deref_for_access().strip_refined(), Ty::Pool(_))
+                        && matches!(name.text.as_str(), "get" | "get_const")
+                    {
+                        out.extend(self.expr_roots(*base));
+                    }
                 }
             }
             ExprKind::Unary { op: UnaryOp::Addr | UnaryOp::AddrConst | UnaryOp::Deref, expr } => {
@@ -699,6 +773,19 @@ impl<'a> FnWalk<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn register_pat_roots(&mut self, pat: NodeId, roots: HashSet<u32>) {
+        let mut ids = Vec::new();
+        self.collect_pat_locals(pat, &mut ids);
+        for id in ids {
+            if let Some(meta) = self.meta_for_local(id) {
+                if is_ref_like(&meta.ty) || self.ty_contains_ref(&meta.ty) {
+                    self.roots.insert(id, roots.clone());
+                    self.view_origin.insert(id, self.stmt_index);
+                }
             }
         }
     }
@@ -770,7 +857,14 @@ impl<'a> FnWalk<'a> {
                 for a in args {
                     out.extend(self.expr_roots(*a));
                 }
-                let _ = callee;
+                if let ExprKind::Field { base, name } = ast.expr(*callee) {
+                    let bty = self.checked.node_ty(self.module, *base).clone();
+                    if matches!(bty.deref_for_access().strip_refined(), Ty::Pool(_))
+                        && matches!(name.text.as_str(), "get" | "get_const")
+                    {
+                        out.extend(self.expr_roots(*base));
+                    }
+                }
             }
             ExprKind::If { cond, then_block, else_branch, .. } => {
                 let _ = self.expr_roots(*cond);
@@ -1190,18 +1284,26 @@ impl<'a> FnWalk<'a> {
                         let sp = ast.span(rhs);
                         self.check_recursive_ref_container("container field/element", &[rhs], sp);
                     }
-                    if let Some(lid) = self.place_root_local(lhs) {
-                        let meta = self.meta_for_local(lid);
-                        if let Some(meta) = meta {
-                            if is_ref_like(&meta.ty) || self.ty_contains_ref(&meta.ty) {
-                                let roots = self.stored_roots(rhs);
-                                self.roots.insert(lid, roots.clone());
-                                self.view_origin.insert(lid, self.stmt_index);
-                                self.check_outlives_roots(&meta.name, meta.depth, roots, self.ast().span(lhs), false);
+                    let lhs_ty = self.checked.node_ty(self.module, lhs).clone();
+                    // Only a direct reference/aggregate rebinding changes a
+                    // local's roots; assigning through `r.field` or `r[i]`
+                    // mutates the pointee and leaves the reference's root set
+                    // intact.
+                    let rebinds_roots = is_ref_like(&lhs_ty)
+                        || matches!(ast.expr(lhs), ExprKind::Path { .. });
+                    if rebinds_roots {
+                        if let Some(lid) = self.place_root_local(lhs) {
+                            let meta = self.meta_for_local(lid);
+                            if let Some(meta) = meta {
+                                if is_ref_like(&meta.ty) || self.ty_contains_ref(&meta.ty) {
+                                    let roots = self.stored_roots(rhs);
+                                    self.roots.insert(lid, roots.clone());
+                                    self.view_origin.insert(lid, self.stmt_index);
+                                    self.check_outlives_roots(&meta.name, meta.depth, roots, self.ast().span(lhs), false);
+                                }
                             }
                         }
                     }
-                    let lhs_ty = self.checked.node_ty(self.module, lhs).clone();
                     let lhs_is_shrinkable = matches!(
                         lhs_ty.strip_refined(),
                         Ty::ArraySeq { kind: SeqKindTy::Grow | SeqKindTy::GrowShrink, .. }
@@ -1248,11 +1350,13 @@ impl<'a> FnWalk<'a> {
             StmtKind::Guard { kind, .. } => match kind {
                 GuardKind::Let { pat, expr, else_block } => {
                     self.walk_expr(expr, fn_info, None);
+                    let roots = self.stored_roots(expr);
                     if let Some(b) = ast.block(else_block).cloned() {
                         self.walk_block(&b, fn_info);
                     }
                     let mut ids = Vec::new();
                     self.collect_pat_locals(pat, &mut ids);
+                    self.register_pat_roots(pat, roots);
                     for id in ids {
                         let meta = self.meta_for_local(id);
                         if let Some(meta) = meta {
@@ -1333,6 +1437,19 @@ impl<'a> FnWalk<'a> {
                                     ast.span(node),
                                     name.text.clone(),
                                     balanced,
+                                ));
+                            }
+                        }
+                    }
+                    if matches!(name.text.as_str(), "free" | "try_free" | "clear") {
+                        let recv_ty = self.checked.node_ty(self.module, base).clone();
+                        if matches!(recv_ty.deref_for_access().strip_refined(), Ty::Pool(_)) {
+                            if let Some(owner) = self.receiver_owner(base) {
+                                self.pool_free_events.push((
+                                    self.stmt_index,
+                                    owner,
+                                    ast.span(node),
+                                    name.text.clone(),
                                 ));
                             }
                         }
@@ -1425,6 +1542,7 @@ impl<'a> FnWalk<'a> {
                 self.walk_expr(cond, fn_info, None);
                 if let Some(pat) = let_pat {
                     self.push_scope();
+                    let roots = self.stored_roots(cond);
                     let mut ids = Vec::new();
                     self.collect_pat_locals(pat, &mut ids);
                     for id in ids {
@@ -1434,6 +1552,7 @@ impl<'a> FnWalk<'a> {
                             self.scopes.last_mut().unwrap().push(id);
                         }
                     }
+                    self.register_pat_roots(pat, roots);
                     if let Some(b) = ast.block(then_block).cloned() {
                         self.walk_inner_block_same_scope(&b, fn_info);
                     }
@@ -1453,6 +1572,7 @@ impl<'a> FnWalk<'a> {
                 self.walk_expr(cond, fn_info, None);
                 if let Some(pat) = let_pat {
                     self.push_scope();
+                    let roots = self.stored_roots(cond);
                     let mut ids = Vec::new();
                     self.collect_pat_locals(pat, &mut ids);
                     for id in ids {
@@ -1462,6 +1582,7 @@ impl<'a> FnWalk<'a> {
                             self.scopes.last_mut().unwrap().push(id);
                         }
                     }
+                    self.register_pat_roots(pat, roots);
                     if let Some(b) = ast.block(body).cloned() {
                         self.walk_inner_block_same_scope(&b, fn_info);
                     }
@@ -1519,6 +1640,7 @@ impl<'a> FnWalk<'a> {
             }
             ExprKind::Match { scrut, arms } => {
                 self.walk_expr(scrut, fn_info, None);
+                let roots = self.stored_roots(scrut);
                 for arm in arms {
                     if let Some(m) = ast.kind(arm).kind_match_arm() {
                         self.push_scope();
@@ -1531,6 +1653,7 @@ impl<'a> FnWalk<'a> {
                                 self.scopes.last_mut().unwrap().push(id);
                             }
                         }
+                        self.register_pat_roots(m.pat, roots.clone());
                         self.walk_expr(m.body, fn_info, None);
                         self.pop_scope();
                     }

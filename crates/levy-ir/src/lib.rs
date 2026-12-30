@@ -112,7 +112,15 @@ pub enum IrAggKind {
     /// header `{ data @0, len @8, cap @16, stack_id @24 }`.
     DynArray { elem: IrType, elem_size: u64, seq: DynSeqKind },
     /// Optional `T?`: tag byte at 0 (`1` = Some), payload at `payload_offset`.
-    Optional { inner: IrType, inner_size: u64, payload_offset: u64 },
+    /// For handle payloads (`T@?`) no tag is stored: the payload occupies the
+    /// whole 16-byte aggregate and `gen == 0` (at offset 12) denotes null.
+    Optional { inner: IrType, inner_size: u64, payload_offset: u64, niche: bool },
+    /// Generational handle `T@`: 16 bytes `{ pool_id u64 @0, index u32 @8,
+    /// gen u32 @12 }`.
+    Handle,
+    /// Pool header: 40 bytes `{ base @0, len @8, free_head @16, pool_id @24,
+    /// stack_idx @32 }`. Element storage lives on the pool's data stack.
+    Pool { elem: IrType, elem_size: u64 },
     /// Error union `T ! E`: tag byte at 0 (`1` = Ok), payload at `payload_offset`.
     ErrorUnion {
         ok: IrType,
@@ -204,6 +212,8 @@ pub enum IrPlace {
     Index { base: Box<IrPlace>, index: Box<IrExpr>, elem_size: u64, checked: bool, ty: IrType },
     /// `*ptr` as an assignable place (through `&T` / `&mut T`).
     Deref { base: Box<IrExpr>, ty: IrType },
+    /// `pool[handle]` as an assignable place (runtime checked lookup).
+    PoolIndex { pool: Box<IrExpr>, handle: Box<IrExpr>, elem_size: u64, ty: IrType },
 }
 
 impl IrPlace {
@@ -214,6 +224,7 @@ impl IrPlace {
             IrPlace::TupleIndex { ty, .. } => *ty,
             IrPlace::Index { ty, .. } => *ty,
             IrPlace::Deref { ty, .. } => *ty,
+            IrPlace::PoolIndex { ty, .. } => *ty,
         }
     }
 }
@@ -411,6 +422,14 @@ pub enum IrExprKind {
     ArrayCapacity { base: Box<IrExpr> },
     ArrayIsEmpty { base: Box<IrExpr> },
     ArrayIndexOf { base: Box<IrExpr>, value: Box<IrExpr> },
+    /// `Pool.[T].new()` allocated on `stack`.
+    PoolNew { agg: u32, elem_size: u64, stack: u32 },
+    PoolAlloc { pool: Box<IrExpr>, value: Box<IrExpr>, elem_size: u64 },
+    PoolGet { pool: Box<IrExpr>, handle: Box<IrExpr>, elem_size: u64 },
+    PoolValid { pool: Box<IrExpr>, handle: Box<IrExpr>, elem_size: u64 },
+    PoolFree { pool: Box<IrExpr>, handle: Box<IrExpr>, elem_size: u64 },
+    PoolTryFree { pool: Box<IrExpr>, handle: Box<IrExpr>, elem_size: u64 },
+    PoolClear { pool: Box<IrExpr>, elem_size: u64 },
     Sizeof(u64),
     Some { agg: u32, value: Box<IrExpr> },
     Null { agg: u32 },
@@ -685,6 +704,13 @@ fn dump_expr_inline(e: &IrExpr) -> String {
         IrExprKind::ArrayCapacity { base } => format!("capacity({})", dump_expr_inline(base)),
         IrExprKind::ArrayIsEmpty { base } => format!("is_empty({})", dump_expr_inline(base)),
         IrExprKind::ArrayIndexOf { base, value } => format!("index_of({}, {})", dump_expr_inline(base), dump_expr_inline(value)),
+        IrExprKind::PoolNew { agg, elem_size, stack } => format!("pool_new#{}[{}]@s{}", agg, elem_size, stack),
+        IrExprKind::PoolAlloc { pool, value, .. } => format!("pool_alloc({}, {})", dump_expr_inline(pool), dump_expr_inline(value)),
+        IrExprKind::PoolGet { pool, handle, .. } => format!("pool_get({}, {})", dump_expr_inline(pool), dump_expr_inline(handle)),
+        IrExprKind::PoolValid { pool, handle, .. } => format!("pool_valid({}, {})", dump_expr_inline(pool), dump_expr_inline(handle)),
+        IrExprKind::PoolFree { pool, handle, .. } => format!("pool_free({}, {})", dump_expr_inline(pool), dump_expr_inline(handle)),
+        IrExprKind::PoolTryFree { pool, handle, .. } => format!("pool_try_free({}, {})", dump_expr_inline(pool), dump_expr_inline(handle)),
+        IrExprKind::PoolClear { pool, .. } => format!("pool_clear({})", dump_expr_inline(pool)),
         IrExprKind::Sizeof(n) => format!("sizeof={}", n),
         IrExprKind::Some { agg, value } => format!("some#{}[{}]", agg, dump_expr_inline(value)),
         IrExprKind::Null { agg } => format!("null#{}", agg),
@@ -762,6 +788,8 @@ enum AggKey {
     DynArray(IrType, DynSeqKind),
     Optional(IrType),
     ErrorUnion(IrType, IrType),
+    Handle,
+    Pool(IrType),
 }
 
 #[derive(Clone, Debug)]
@@ -884,6 +912,9 @@ impl<'a> Lower<'a> {
                 self.type_edges(ok, out);
                 self.type_edges(err, out);
             }
+            // Handles are flat index tokens and pool storage is out-of-line on
+            // a data stack, so neither contributes a recursive inline edge.
+            Ty::Handle(_) | Ty::Pool(_) | Ty::Queue(_) => {}
             _ => {}
         }
     }
@@ -1051,6 +1082,7 @@ impl<'a> Lower<'a> {
             Ty::Array { .. } | Ty::Slice { .. } => "M7",
             Ty::Optional(_) | Ty::ErrorUnion(..) => "M9",
             Ty::Ref { .. } => "M8",
+            Ty::Handle(_) | Ty::Pool(_) => "M13",
             _ => "M6",
         };
         self.not_impl(ms, &format!("values of type `{}` in generated code", name), span);
@@ -1103,6 +1135,11 @@ impl<'a> Lower<'a> {
             Ty::Optional(inner) => {
                 let it = self.ir_type(inner, span)?;
                 self.intern_optional(it, span)
+            }
+            Ty::Handle(_) => Some(self.intern_handle(span)),
+            Ty::Pool(inner) => {
+                let et = self.ir_type(inner, span)?;
+                Some(self.intern_pool(et, span))
             }
             Ty::ErrorUnion(ok, err) => {
                 let o = self.ir_type(ok, span)?;
@@ -1424,14 +1461,26 @@ impl<'a> Lower<'a> {
         self.agg_keys.insert(key.clone(), idx);
         self.building.insert(key.clone());
         let (inner_size, _) = self.ir_size_align(inner);
-        let payload_offset = 8u64;
-        let has_payload = !matches!(inner, IrType::Unit | IrType::Never) && inner_size > 0;
-        let size = if has_payload { payload_offset + inner_size } else { 8 };
+        let is_handle = matches!(
+            inner,
+            IrType::Agg(i)
+                if matches!(
+                    self.aggregates.get(i as usize).map(|a| &a.kind),
+                    Some(IrAggKind::Handle)
+                )
+        );
+        let (payload_offset, size, niche) = if is_handle {
+            (0u64, inner_size.max(16), true)
+        } else {
+            let po = 8u64;
+            let has_payload = !matches!(inner, IrType::Unit | IrType::Never) && inner_size > 0;
+            (po, if has_payload { po + inner_size } else { 8 }, false)
+        };
         self.aggregates.push(IrAgg {
             c_name,
             size,
             align: 1,
-            kind: IrAggKind::Optional { inner, inner_size, payload_offset },
+            kind: IrAggKind::Optional { inner, inner_size, payload_offset, niche },
         });
         self.building.remove(&key);
         Some(IrType::Agg(idx))
@@ -1478,6 +1527,43 @@ impl<'a> Lower<'a> {
         Some(IrType::Agg(idx))
     }
 
+    fn intern_handle(&mut self, span: Span) -> IrType {
+        let key = AggKey::Handle;
+        if let Some(&id) = self.agg_keys.get(&key) {
+            return IrType::Agg(id);
+        }
+        let idx = self.aggregates.len() as u32;
+        let c_name = self.unique_c_name("Handle", idx);
+        self.agg_keys.insert(key, idx);
+        self.aggregates.push(IrAgg {
+            c_name,
+            size: 16,
+            align: 1,
+            kind: IrAggKind::Handle,
+        });
+        let _ = span;
+        IrType::Agg(idx)
+    }
+
+    fn intern_pool(&mut self, elem: IrType, span: Span) -> IrType {
+        let key = AggKey::Pool(elem);
+        if let Some(&id) = self.agg_keys.get(&key) {
+            return IrType::Agg(id);
+        }
+        let _ = span;
+        let (elem_size, _) = self.ir_size_align(elem);
+        let idx = self.aggregates.len() as u32;
+        let c_name = self.unique_c_name(&format!("Pool_{}", idx), idx);
+        self.agg_keys.insert(key, idx);
+        self.aggregates.push(IrAgg {
+            c_name,
+            size: 40,
+            align: 1,
+            kind: IrAggKind::Pool { elem, elem_size },
+        });
+        IrType::Agg(idx)
+    }
+
     fn intern_ref(&mut self, inner: IrType, is_const: bool) -> IrType {
         let key = (inner, is_const);
         if let Some(&id) = self.ref_keys.get(&key) {
@@ -1504,7 +1590,9 @@ impl<'a> Lower<'a> {
                 | IrAggKind::Slice { .. }
                 | IrAggKind::DynArray { .. }
                 | IrAggKind::Optional { .. }
-                | IrAggKind::ErrorUnion { .. } => None,
+                | IrAggKind::ErrorUnion { .. }
+                | IrAggKind::Handle
+                | IrAggKind::Pool { .. } => None,
             },
             _ => None,
         }
@@ -2540,6 +2628,20 @@ impl<'a> Lower<'a> {
                 Some(IrPlace::TupleIndex { base: Box::new(bp), index, offset, ty: fity })
             }
             levy_ast::ExprKind::Index { base, index } => {
+                let raw_bty = self.checked.node_ty(module, base).clone();
+                if let Ty::Pool(_) = raw_bty.deref_for_access().strip_refined() {
+                    let pool = self.lower_expr(module, base)?;
+                    let handle = self.lower_expr(module, index)?;
+                    let fty = self.checked.node_ty(module, node).clone();
+                    let ity = self.ir_type(&fty, span)?;
+                    let (elem_size, _) = self.ir_size_align(ity);
+                    return Some(IrPlace::PoolIndex {
+                        pool: Box::new(pool),
+                        handle: Box::new(handle),
+                        elem_size,
+                        ty: ity,
+                    });
+                }
                 let (bp, bty) = self.lower_base_place(module, base, span)?;
                 let b_ir = self.ir_type(&bty, span)?;
                 let info = self.array_like(b_ir)?;
@@ -2712,8 +2814,103 @@ impl<'a> Lower<'a> {
                 let res = self.checked.resolution(module, callee);
                 let callee_ast = self.checked.loaded.modules[module].ast.expr(callee).clone();
                 if let levy_ast::ExprKind::Field { base, name } = &callee_ast {
+                    // Built-in `Pool.[T].new()`.
+                    if name.text == "new" {
+                        let ast_ref = &self.checked.loaded.modules[module].ast;
+                        if let levy_ast::ExprKind::TypeApply { base: tbase, .. } = ast_ref.expr(*base) {
+                            if let levy_ast::ExprKind::Path { qual, .. } = ast_ref.expr(*tbase) {
+                                if qual.len() == 1 && qual[0].text == "Pool" {
+                                    if let IrType::Agg(aid) = ty {
+                                        if let Some(IrAggKind::Pool { elem, elem_size }) =
+                                            self.aggregates.get(aid as usize).map(|a| a.kind.clone())
+                                        {
+                                            let _ = elem;
+                                            let stack = self.dest_stack.unwrap_or(self.current_temp_stack);
+                                            return Some(IrExpr {
+                                                kind: IrExprKind::PoolNew { agg: aid, elem_size, stack },
+                                                ty,
+                                                span,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let bty = self.checked.node_ty(module, *base).clone();
                     let acc_ty = bty.deref_for_access().clone();
+                    if let Ty::Pool(inner) = acc_ty.strip_refined() {
+                        let elem_sema = (**inner).clone();
+                        let elem_ty = self.ir_type(&elem_sema, span)?;
+                        let (elem_size, _) = self.ir_size_align(elem_ty);
+                        let pool = self.lower_expr(module, *base)?;
+                        let handle_ty = Ty::Handle(Box::new(elem_sema.clone()));
+                        let handle_ir = self.ir_type(&handle_ty, span)?;
+                        let lower_handle = |this: &mut Self,
+                                            module: usize,
+                                            args: &[levy_ast::NodeId],
+                                            span: Span|
+                         -> Option<IrExpr> {
+                            match args.first() {
+                                Some(a) => this.lower_expr_as(module, *a, &handle_ty),
+                                None => Some(this.zero_expr(handle_ir, span)),
+                            }
+                        };
+                        let kind = match name.text.as_str() {
+                            "alloc" => {
+                                let v = match args.first() {
+                                    Some(a) => self.lower_expr_as(module, *a, &elem_sema)?,
+                                    None => self.zero_expr(elem_ty, span),
+                                };
+                                IrExprKind::PoolAlloc {
+                                    pool: Box::new(pool),
+                                    value: Box::new(v),
+                                    elem_size,
+                                }
+                            }
+                            "get" | "get_const" => {
+                                let h = lower_handle(self, module, &args, span)?;
+                                IrExprKind::PoolGet {
+                                    pool: Box::new(pool),
+                                    handle: Box::new(h),
+                                    elem_size,
+                                }
+                            }
+                            "valid" => {
+                                let h = lower_handle(self, module, &args, span)?;
+                                IrExprKind::PoolValid {
+                                    pool: Box::new(pool),
+                                    handle: Box::new(h),
+                                    elem_size,
+                                }
+                            }
+                            "free" => {
+                                let h = lower_handle(self, module, &args, span)?;
+                                IrExprKind::PoolFree {
+                                    pool: Box::new(pool),
+                                    handle: Box::new(h),
+                                    elem_size,
+                                }
+                            }
+                            "try_free" => {
+                                let h = lower_handle(self, module, &args, span)?;
+                                IrExprKind::PoolTryFree {
+                                    pool: Box::new(pool),
+                                    handle: Box::new(h),
+                                    elem_size,
+                                }
+                            }
+                            "clear" => IrExprKind::PoolClear {
+                                pool: Box::new(pool),
+                                elem_size,
+                            },
+                            other => {
+                                self.not_impl("M13", &format!("pool method `.{}()`", other), span);
+                                return None;
+                            }
+                        };
+                        return Some(IrExpr { kind, ty, span });
+                    }
                     if matches!(acc_ty.strip_refined(), Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. }) {
                         if name.text == "len" {
                             let b = self.lower_expr(module, *base)?;
@@ -3076,7 +3273,13 @@ impl<'a> Lower<'a> {
             }
             levy_ast::ExprKind::Index { base, index } => {
                 let bty0 = self.checked.node_ty(module, base).clone();
-                if matches!(bty0.strip_refined(), Ty::Ref { .. }) {
+                if matches!(bty0.deref_for_access().strip_refined(), Ty::Pool(_)) {
+                    let Some(place) = self.lower_place(module, node) else {
+                        self.not_impl("M13", "pool index", span);
+                        return None;
+                    };
+                    IrExprKind::PlaceRead(place)
+                } else if matches!(bty0.strip_refined(), Ty::Ref { .. }) {
                     let Some(place) = self.lower_place(module, node) else {
                         self.not_impl("M8", "index through reference", span);
                         return None;

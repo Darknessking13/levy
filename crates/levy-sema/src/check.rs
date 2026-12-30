@@ -116,6 +116,7 @@ pub struct Sema {
     callable_subst: Vec<HashMap<String, CallableSubst>>,
     closure_counter: usize,
     current_self_target: Option<(DefId, DefId)>,
+    pool_type_checks: Vec<(Ty, Span)>,
 }
 
 pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram {
@@ -176,6 +177,7 @@ impl Sema {
             callable_subst: Vec::new(),
             closure_counter: 0,
             current_self_target: None,
+            pool_type_checks: Vec::new(),
         }
     }
 
@@ -243,10 +245,32 @@ impl Sema {
         self.resolve_generic_params();
         self.resolve_aliases();
         self.resolve_decls();
+        self.check_pool_element_types();
         self.check_defaults_and_bodies();
+        self.check_pool_element_types();
         self.source_def_count = self.defs.len();
         self.process_instantiations();
+        self.check_pool_element_types();
         self.check_m9_rules();
+    }
+
+    fn check_pool_element_types(&mut self) {
+        let checks = std::mem::take(&mut self.pool_type_checks);
+        for (ty, span) in checks {
+            if let Ty::Pool(inner) = ty.strip_refined() {
+                if !self.ty_is_fixed(inner) {
+                    let inner_s = self.ty_string(inner);
+                    self.err(
+                        "E1004",
+                        format!(
+                            "`Pool[T]` requires a fixed-size element type, but `{}` is not Fixed",
+                            inner_s
+                        ),
+                        span,
+                    );
+                }
+            }
+        }
     }
 
     fn register_own_items(&mut self) {
@@ -1082,7 +1106,9 @@ impl Sema {
                 if !args.is_empty() {
                     let inner = self.resolve_type_arg_type(module, args[0]);
                     if builtin == "Pool" {
-                        return Ty::Pool(Box::new(inner));
+                        let ty = Ty::Pool(Box::new(inner));
+                        self.pool_type_checks.push((ty.clone(), span));
+                        return ty;
                     } else if builtin == "Queue" {
                         return Ty::Queue(Box::new(inner));
                     }

@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after M10 generics, const generics, and compile-time non-escaping closures (M11–M18 pending).
+Last updated: after M13 pools and generational handles (M11, M12, M14–M18 pending).
 
 ## Baseline (committed M0–M5)
 
@@ -53,7 +53,7 @@ Remaining from author decisions:
 | M10 | Done | Whole-program generic/const-generic specialization queue, generic structs/enums, closures into `[F: fn(...)]` HOFs with capture refs, E0601 escapes, monomorphized IR names. Tests: `run_m10_generics_fixture`, `run_m10_const_generics_fixture`, `run_m10_closures_fixture`, `m10_monomorphized_ir_names`, `m10_sanitized_with_multiple_c_compilers`, and M10 diagnostics fixtures. |
 | M11 | Not started | Contracts/refinements parse; sema rejects with E1009 M11; runtime contract helpers exist; modes recorded. |
 | M12 | Not started | No fragment evaluator/refinement checks; author decidable-fragment policy recorded. |
-| M13 | Not started | Pool/handles type-checked but not lowered; no runtime pool layout. |
+| M13 | Done | `Pool[T]`/`T@` layouts, generational freelist runtime, checked methods/indexing, compile-time interior-ref checks, fixtures/abort/diagnostic tests; see M13 notes below. |
 | M14 | Not started | Thread/queue runtime safe stubs; no per-thread programs or split senders/receivers. |
 | M15 | Not started | FFI declarations parse but no ABI codegen/header output. |
 | M16 | Not started | `std::str/arr/thread` are declaration stubs; `io` print family and `str` builtins used. |
@@ -386,3 +386,73 @@ M10 test result: 80 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
 lexer 7, parser 6, parser-spec 2, levyc 51). Grammar checker: 31 spec blocks,
 25 parsed, 6 known-informative, 0 unexpected failures. M10 run fixtures compile
 and run under both gcc and clang with strict C11 + ASan/UBSan.
+
+
+## M13 pools and generational handles (landed)
+
+- `T@` is a 16-byte packed handle `{ pool_id: u64 @0, index: u32 @8,
+  gen: u32 @12 }`. `T@?` uses the same 16 bytes with no tag: `gen == 0`
+  denotes `null`, while live generation numbers are odd starting at 1.
+  Handle equality is bytewise over the 16-byte token; handles are Flat values
+  and can be copied, compared, and stored in structs, arrays, optionals, and
+  other pools, including cyclic `Node { next: Node@? }` graphs.
+- `Pool[T]` uses a 40-byte packed header `{ base @0, len @8, free_head @16,
+  pool_id @24, stack_idx @32 }` backed by the pool's compiler-assigned data
+  stack. Slots have `gen` at offset 0 and payload at offset 4 with stride
+  `4 + max(sizeof(T), 4)`; freed slots store `next_free` at offset 4 and push
+  onto an intrusive freelist. Allocation reuses the freelist first, otherwise
+  bumps the grow-only stack. Generations advance `1 -> 2 (free) -> 3 (live)`
+  on reuse; freeing at `>= 0xFFFFFFFE` permanently retires the slot to avoid
+  ABA wraparound. `clear` advances every live generation and rebuilds the
+  freelist while skipping retired slots.
+- Runtime helpers implement the exact §5.3 stale-handle checks:
+  `gen != 0 && (gen & 1) == 1`, matching nonzero `pool_id`, `index < len`, and
+  matching slot generation. Checked indexing and `free` abort with the exact
+  31-byte message `stale or mismatched pool handle`; `get`/`get_const` return
+  `null`, and `valid`/`try_free` return `false` for stale, null, cross-pool,
+  double-freed, or cleared handles.
+- Sema/lowering implement `Pool.[T].new()`, `alloc`, `get`, `get_const`,
+  `valid`, `free`, `try_free`, and `clear`, including `pool[h]` read/write/
+  compound-assignment places and `&const` receiver checks. `Pool[T]` rejects
+  non-Fixed `T` after declarations, bodies, and generic instantiations are
+  checked (E1004). Analysis records pool free/try_free/clear events and tracks
+  `&T` roots produced by `&pool[h]` and `pool.get`/`get_const`, including
+  pattern bindings and references through `&Pool` aliases; calls that free
+  while such a view is live report E0104. `&Pool[T]` handle references are not
+  treated as interior element views.
+- M13 fixtures: `tests/run/m13_pools` covers the exact §10.3 program plus
+  const lookup, copied/optional/stored handles, generation reuse, cross-pool
+  `valid`/`try_free`, `clear`, and function passing through `&Pool[T]` and
+  `&const Pool[T]`; abort fixtures `m13_pool_stale`, `m13_pool_cross`,
+  `m13_pool_double_free`, `m13_pool_null`, and `m13_pool_clear_abort`; and
+  diagnostics `m13_pool_nonfixed`, `m13_pool_free_borrowed`,
+  `m13_pool_get_borrowed`, and `m13_pool_try_free_borrowed`. All run/abort
+  fixtures are also compiled and run with gcc and clang under
+  `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
+  -fno-sanitize-recover=all`.
+
+### M13 commands run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test -q --workspace
+./target/debug/levyc run tests/run/m13_pools/input.levy
+./target/debug/levyc run tests/run/m13_pool_stale/input.levy
+./target/debug/levyc run tests/run/m13_pool_cross/input.levy
+./target/debug/levyc run tests/run/m13_pool_double_free/input.levy
+./target/debug/levyc run tests/run/m13_pool_null/input.levy
+./target/debug/levyc run tests/run/m13_pool_clear_abort/input.levy
+./target/debug/levyc check tests/diagnostics/m13_pool_nonfixed/input.levy
+./target/debug/levyc check tests/diagnostics/m13_pool_free_borrowed/input.levy
+./target/debug/levyc check tests/diagnostics/m13_pool_get_borrowed/input.levy
+./target/debug/levyc check tests/diagnostics/m13_pool_try_free_borrowed/input.levy
+gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_m13_gcc.o
+clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_m13_clang.o
+python3 tools/check_grammar.py
+```
+
+M13 test result: 91 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
+lexer 7, parser 6, parser-spec 2, levyc 62), including 11 new M13 tests.
+Grammar checker: 31 spec blocks, 25 parsed, 6 known-informative, 0 unexpected
+failures. M13 run and abort fixtures compile and run under both gcc and clang
+with strict C11 + ASan/UBSan.

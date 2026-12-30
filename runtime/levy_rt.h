@@ -122,6 +122,31 @@ void levy_dyn_reserve(levy_ctx *ctx, unsigned char *hdr, size_t elem_size,
                       int64_t new_cap, int mode, const char *file, int line);
 
 /* ------------------------------------------------------------------ */
+/* Generational pools and handles (M13)                                */
+/* ------------------------------------------------------------------ */
+
+/* `Pool[T]` header layout is 40 packed bytes:
+ * { void *base @0; int64_t len @8; uint32_t free_head @16; uint64_t pool_id
+ *   @24; int64_t stack_idx @32 }. Slots live on the pool's data stack; each
+ * slot has `gen` at offset 0 and the element payload at offset 4, with slot
+ * stride `4 + max(elem_size, 4)`. `T@` is a 16-byte handle
+ * `{ uint64_t pool_id @0; uint32_t index @8; uint32_t gen @12 }`. */
+void levy_pool_init(unsigned char *pool, int64_t stack_id);
+void levy_pool_alloc(levy_ctx *ctx, unsigned char *pool,
+                     unsigned char *out_handle, const void *val,
+                     size_t elem_size, const char *file, int line);
+void *levy_pool_get(const unsigned char *pool, const unsigned char *handle,
+                    size_t elem_size);
+bool levy_pool_valid(const unsigned char *pool, const unsigned char *handle,
+                     size_t elem_size);
+void *levy_pool_index_checked(unsigned char *pool, const unsigned char *handle,
+                              size_t elem_size, const char *file, int line);
+bool levy_pool_free(unsigned char *pool, const unsigned char *handle,
+                    size_t elem_size, bool abort_on_fail,
+                    const char *file, int line);
+void levy_pool_clear(unsigned char *pool, size_t elem_size);
+
+/* ------------------------------------------------------------------ */
 /* Slices                                                              */
 /* ------------------------------------------------------------------ */
 

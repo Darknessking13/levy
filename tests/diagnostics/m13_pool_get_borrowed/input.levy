@@ -1,0 +1,11 @@
+struct Entity { hp: i32 }
+fn main() {
+    var pool = Pool.[Entity].new();
+    let h = pool.alloc(Entity { hp: 10 });
+    let r = pool.get(h);
+    pool.clear();
+    match r {
+        Some(e) => { e.hp = 5; },
+        null => {},
+    }
+}

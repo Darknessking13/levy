@@ -332,3 +332,47 @@ defaults where they conflict.
   passing closures or function items outside callable generic arguments reports
   E0601 with the spec-style explanation. Diagnostics produced while re-checking
   cloned specialized/closure bodies are deduplicated by code/message/span/data.
+
+
+## M13 implementation notes (landed)
+
+- Handle/pool memory layouts are packed byte aggregates (matching the M6
+  packed-layout architecture): `T@` is 16 bytes `{ u64 pool_id @0, u32 index
+  @8, u32 gen @12 }`; `T@?` is the same 16 bytes with no separate tag and
+  treats `gen == 0` as `null` (live generations are odd starting at 1).
+  `Pool[T]` is a 40-byte header `{ base @0, len @8, free_head @16, pool_id
+  @24, stack_idx @32 }`; slots store `gen` at offset 0 and the element at
+  offset 4, with stride `4 + max(sizeof(T), 4)` so the intrusive freelist
+  `next_free` at offset 4 always fits. Element/header accesses go through the
+  existing `memcpy` load/store helpers.
+- Pool backing storage uses the pool local's compiler-assigned data stack and
+  never calls `malloc`. Allocation pops the intrusive freelist before bumping
+  the grow-only stack. If a pool shares a stack with other allocations and
+  cannot bump contiguously, the runtime allocates a new block and copies old
+  slots; ordinary per-local pools keep contiguous growth so existing `&T`
+  views remain valid across `alloc` (free/clear still require no live views
+  via the compile-time E0104 check). Generations start at 1 (odd live), free
+  increments to even, alloc increments to odd; a free reaching
+  `>= 0xFFFFFFFE` retires the slot instead of queueing it. `clear` increments
+  every live generation and rebuilds the freelist, skipping retired slots.
+  The global monotonic `pool_id` allocator is currently single-threaded; M14
+  will need to make it atomic when shared contexts exist.
+- The §9.5 abort diagnostic uses the exact message
+  `stale or mismatched pool handle` (31 bytes) through the common
+  `levy_runtime_abort` formatter, so it prints
+  `levy runtime error at <file>:<line>: stale or mismatched pool handle`.
+  Existing abort fixtures assert generated-C `#line` positions; M13 abort
+  fixtures follow that convention.
+- Compile-time interior-ref checking extends the M8 root/liveness analysis:
+  `&pool[h]` and `pool.get`/`get_const` results are recorded as views rooted
+  at the owning pool local (including through `&Pool[T]` aliases and pattern
+  bindings), and `free`/`try_free`/`clear` report E0104 if such a view is used
+  later. A reference to the pool handle itself (`&Pool[T]`, analogous to
+  `&[+-]T`) is not counted as an interior element view.
+- To match §10.3's `str(t.name, " hp=", t.hp)` output (`Goblin hp=15`),
+  formatting a bounded `[..N]u8` array now renders its live prefix as a byte
+  string rather than a numeric list (fixed `[u8; N]` arrays retain list
+  formatting as covered by the M7 array fixture). Generic Pool methods,
+  `T@?` pattern/equality/formatting/`!`/`??`/`?`, and handle storage in
+  structs/arrays/pools were added on the existing aggregate paths; global
+  variable codegen remains the pre-existing deferred feature.

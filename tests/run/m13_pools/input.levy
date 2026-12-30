@@ -1,0 +1,99 @@
+import std::io;
+
+struct Entity {
+    name: [..16]u8,
+    hp: i32,
+    target: Entity@?,
+}
+
+struct HandleBag {
+    maybe: Entity@?,
+    pair: [Entity@; 2],
+}
+
+fn read_hp(p: &const Pool[Entity], h: Entity@) -> i32 {
+    if let Some(e) = p.get_const(h) {
+        return e.hp;
+    }
+    return -1;
+}
+
+fn add_entity(p: &Pool[Entity], name: [..16]u8, hp: i32) -> Entity@ {
+    return p.alloc(Entity { name: name, hp: hp, target: null });
+}
+
+fn main() {
+    var pool = Pool.[Entity].new();
+
+    var h_name: [..16]u8 = [];
+    h_name.append("Hero");
+    let hero = pool.alloc(Entity { name: h_name, hp: 100, target: null });
+
+    var g_name: [..16]u8 = [];
+    g_name.append("Goblin");
+    let goblin = pool.alloc(Entity { name: g_name, hp: 30, target: hero });
+
+    pool[hero].target = goblin;
+    pool[goblin].hp -= 15;
+
+    if let Some(t_handle) = pool[hero].target {
+        if let Some(t) = pool.get(t_handle) {
+            io::println(str(t.name, " hp=", t.hp));
+        }
+    }
+
+    pool.free(goblin);
+    let hp_or_default = match pool.get(goblin) {
+        Some(e) => e.hp,
+        null => -1,
+    };
+    io::println(str("stale lookup = ", hp_or_default));
+    io::println(str("try_free again = ", pool.try_free(goblin)));
+
+    // Valid queries, const lookups, copied handles, and optional handles.
+    io::println(str("valid hero=", pool.valid(hero), " goblin=", pool.valid(goblin)));
+    io::println(str("const hp=", read_hp(&pool, hero)));
+    let hero_copy = hero;
+    io::println(str("handle copy eq=", hero == hero_copy));
+    let bag = HandleBag { maybe: Some(hero_copy), pair: [hero, hero] };
+    if let Some(h) = bag.maybe {
+        io::println(str("bag hp=", pool[h].hp));
+    }
+    io::println(str("bag pair=", pool[bag.pair[0]].hp, ",", pool[bag.pair[1]].hp));
+
+    let no_handle: Entity@? = null;
+    match no_handle {
+        Some(h) => io::println(str("unexpected ", pool.valid(h))),
+        null => io::println("empty handle = null"),
+    }
+
+    // Generational slot reuse: the freed goblin slot is reissued with a new gen.
+    let reused = pool.alloc(Entity { name: g_name, hp: 77, target: null });
+    if let Some(e) = pool.get(reused) {
+        io::println(str("reused=", e.hp, " new_valid=", pool.valid(reused), " old_valid=", pool.valid(goblin)));
+    }
+
+    // Cross-pool handles are rejected by non-aborting operations.
+    var other = Pool.[Entity].new();
+    let outsider = other.alloc(Entity { name: g_name, hp: 55, target: null });
+    io::println(str(
+        "cross valid=", pool.valid(outsider),
+        " try_free=", pool.try_free(outsider),
+        " other=", other.valid(outsider),
+        " other_hp=", read_hp(&other, outsider)
+    ));
+
+    // `clear` invalidates every live handle; fresh allocations use new generations.
+    let before_clear = pool.alloc(Entity { name: h_name, hp: 5, target: null });
+    pool.clear();
+    io::println(str("cleared=", pool.valid(hero), ",", pool.valid(before_clear)));
+    let fresh = pool.alloc(Entity { name: h_name, hp: 9, target: null });
+    io::println(str(
+        "fresh valid=", pool.valid(fresh),
+        " old_cleared=", pool.valid(before_clear),
+        " hp=", pool[fresh].hp
+    ));
+
+    let made = add_entity(&pool, h_name, 12);
+    io::println(str("made=", read_hp(&pool, made)));
+}

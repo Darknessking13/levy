@@ -1,0 +1,3 @@
+fn main() {
+    var pool = Pool.[[+]i64].new();
+}

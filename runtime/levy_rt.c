@@ -350,6 +350,206 @@ void levy_dyn_clone(levy_ctx *ctx, unsigned char *dst, int64_t dst_stack,
     levy_dyn_set_len(dst, slen);
 }
 
+/* ------------------------------------------------------------------ */
+/* Generational pools and handles (M13)                                */
+/* ------------------------------------------------------------------ */
+
+static uint64_t levy_next_pool_id = 0;
+
+static inline size_t levy_pool_slot_size(size_t elem_size) {
+    size_t body = elem_size < 4u ? 4u : elem_size;
+    return 4u + body;
+}
+
+static inline void *levy_pool_base(const unsigned char *p) {
+    return (void *)(uintptr_t)levy_load64(p + 0);
+}
+static inline void levy_pool_set_base(unsigned char *p, void *b) {
+    levy_store64(p + 0, (uint64_t)(uintptr_t)b);
+}
+static inline int64_t levy_pool_len(const unsigned char *p) {
+    return (int64_t)levy_load64(p + 8);
+}
+static inline void levy_pool_set_len(unsigned char *p, int64_t v) {
+    levy_store64(p + 8, (uint64_t)v);
+}
+static inline uint32_t levy_pool_free_head(const unsigned char *p) {
+    return levy_load32(p + 16);
+}
+static inline void levy_pool_set_free_head(unsigned char *p, uint32_t v) {
+    levy_store32(p + 16, v);
+}
+static inline uint64_t levy_pool_id(const unsigned char *p) {
+    return levy_load64(p + 24);
+}
+static inline void levy_pool_set_id(unsigned char *p, uint64_t v) {
+    levy_store64(p + 24, v);
+}
+static inline int64_t levy_pool_stack_id(const unsigned char *p) {
+    return (int64_t)levy_load64(p + 32);
+}
+static inline void levy_pool_set_stack_id(unsigned char *p, int64_t v) {
+    levy_store64(p + 32, (uint64_t)v);
+}
+
+static void levy_pool_stale_abort(const char *file, int line) {
+    static const unsigned char msg[] = "stale or mismatched pool handle";
+    levy_slice s;
+    s.data = (void *)msg;
+    s.len = (int64_t)(sizeof(msg) - 1);
+    levy_runtime_abort(s, file, line);
+}
+
+void levy_pool_init(unsigned char *pool, int64_t stack_id) {
+    levy_next_pool_id++;
+    if (levy_next_pool_id == 0) levy_next_pool_id++;
+    levy_pool_set_base(pool, NULL);
+    levy_pool_set_len(pool, 0);
+    levy_pool_set_free_head(pool, UINT32_MAX);
+    levy_pool_set_id(pool, levy_next_pool_id);
+    levy_pool_set_stack_id(pool, stack_id);
+}
+
+static bool levy_pool_slot_for(const unsigned char *pool,
+                               const unsigned char *handle,
+                               size_t elem_size,
+                               unsigned char **out_slot) {
+    if (!pool || !handle) return false;
+    uint64_t h_pool = levy_load64(handle + 0);
+    uint32_t h_index = levy_load32(handle + 8);
+    uint32_t h_gen = levy_load32(handle + 12);
+    if (h_gen == 0u || (h_gen & 1u) == 0u) return false;
+    if (h_pool == 0u || h_pool != levy_pool_id(pool)) return false;
+    int64_t len = levy_pool_len(pool);
+    if (len < 0 || (uint64_t)h_index >= (uint64_t)len) return false;
+    unsigned char *base = (unsigned char *)levy_pool_base(pool);
+    if (!base) return false;
+    size_t stride = levy_pool_slot_size(elem_size);
+    unsigned char *slot = base + (size_t)h_index * stride;
+    if (levy_load32(slot + 0) != h_gen) return false;
+    if (out_slot) *out_slot = slot;
+    return true;
+}
+
+void levy_pool_alloc(levy_ctx *ctx, unsigned char *pool,
+                     unsigned char *out_handle, const void *val,
+                     size_t elem_size, const char *file, int line) {
+    size_t stride = levy_pool_slot_size(elem_size);
+    uint64_t pool_id = levy_pool_id(pool);
+    unsigned char *slot = NULL;
+    uint32_t idx = 0;
+    uint32_t new_gen = 0;
+    uint32_t free_head = levy_pool_free_head(pool);
+    if (free_head != UINT32_MAX) {
+        int64_t len = levy_pool_len(pool);
+        unsigned char *base = (unsigned char *)levy_pool_base(pool);
+        if (!base || (int64_t)free_head >= len) levy_pool_stale_abort(file, line);
+        idx = free_head;
+        slot = base + (size_t)idx * stride;
+        uint32_t old_gen = levy_load32(slot + 0);
+        if (old_gen == 0u || (old_gen & 1u) != 0u || old_gen >= 0xFFFFFFFEu) {
+            levy_pool_stale_abort(file, line);
+        }
+        uint32_t next_free = levy_load32(slot + 4);
+        levy_pool_set_free_head(pool, next_free);
+        new_gen = old_gen + 1u;
+        levy_store32(slot + 0, new_gen);
+    } else {
+        int64_t len = levy_pool_len(pool);
+        if (len < 0 || len >= (int64_t)UINT32_MAX) levy_capacity_abort(file, line);
+        int64_t stack_id = levy_pool_stack_id(pool);
+        if (stack_id < 0) levy_stack_overflow_abort(file, line);
+        if (!levy_stack_ensure(ctx, (size_t)stack_id)) levy_stack_overflow_abort(file, line);
+        levy_stack *st = &ctx->stacks[(size_t)stack_id];
+        unsigned char *base = (unsigned char *)levy_pool_base(pool);
+        unsigned char *nd = base;
+        if (base == NULL) {
+            nd = (unsigned char *)levy_stack_alloc(ctx, (size_t)stack_id, stride, file, line);
+            levy_pool_set_base(pool, nd);
+        } else if (base + (size_t)len * stride == st->top) {
+            (void)levy_stack_alloc(ctx, (size_t)stack_id, stride, file, line);
+            nd = base;
+        } else {
+            size_t total = (size_t)(len + 1) * stride;
+            nd = (unsigned char *)levy_stack_alloc(ctx, (size_t)stack_id, total, file, line);
+            if (len > 0) memcpy(nd, base, (size_t)len * stride);
+            levy_pool_set_base(pool, nd);
+        }
+        slot = nd + (size_t)len * stride;
+        idx = (uint32_t)len;
+        new_gen = 1u;
+        levy_store32(slot + 0, new_gen);
+        levy_pool_set_len(pool, len + 1);
+    }
+    if (elem_size > 0 && val != NULL) memcpy(slot + 4, val, elem_size);
+    levy_store64(out_handle + 0, pool_id);
+    levy_store32(out_handle + 8, idx);
+    levy_store32(out_handle + 12, new_gen);
+}
+
+void *levy_pool_get(const unsigned char *pool, const unsigned char *handle,
+                    size_t elem_size) {
+    unsigned char *slot = NULL;
+    if (!levy_pool_slot_for(pool, handle, elem_size, &slot)) return NULL;
+    return (void *)(slot + 4);
+}
+
+bool levy_pool_valid(const unsigned char *pool, const unsigned char *handle,
+                     size_t elem_size) {
+    return levy_pool_slot_for(pool, handle, elem_size, NULL);
+}
+
+void *levy_pool_index_checked(unsigned char *pool, const unsigned char *handle,
+                              size_t elem_size, const char *file, int line) {
+    unsigned char *slot = NULL;
+    if (!levy_pool_slot_for(pool, handle, elem_size, &slot)) {
+        levy_pool_stale_abort(file, line);
+    }
+    return (void *)(slot + 4);
+}
+
+bool levy_pool_free(unsigned char *pool, const unsigned char *handle,
+                    size_t elem_size, bool abort_on_fail,
+                    const char *file, int line) {
+    unsigned char *slot = NULL;
+    if (!levy_pool_slot_for(pool, handle, elem_size, &slot)) {
+        if (abort_on_fail) levy_pool_stale_abort(file, line);
+        return false;
+    }
+    uint32_t old_gen = levy_load32(slot + 0);
+    uint32_t new_gen = old_gen + 1u;
+    if (new_gen == 0u) new_gen = 0xFFFFFFFEu;
+    levy_store32(slot + 0, new_gen);
+    if (new_gen >= 0xFFFFFFFEu) return true;
+    uint32_t free_head = levy_pool_free_head(pool);
+    levy_store32(slot + 4, free_head);
+    levy_pool_set_free_head(pool, (uint32_t)((const unsigned char *)slot - (const unsigned char *)levy_pool_base(pool)) / levy_pool_slot_size(elem_size));
+    return true;
+}
+
+void levy_pool_clear(unsigned char *pool, size_t elem_size) {
+    levy_pool_set_free_head(pool, UINT32_MAX);
+    int64_t len = levy_pool_len(pool);
+    unsigned char *base = (unsigned char *)levy_pool_base(pool);
+    if (!base || len <= 0) return;
+    size_t stride = levy_pool_slot_size(elem_size);
+    uint32_t head = UINT32_MAX;
+    for (int64_t i = len; i > 0; i--) {
+        uint32_t idx = (uint32_t)(i - 1);
+        unsigned char *slot = base + (size_t)idx * stride;
+        uint32_t gen = levy_load32(slot + 0);
+        if ((gen & 1u) != 0u) {
+            if (gen >= 0xFFFFFFFEu) continue;
+            gen += 1u;
+            levy_store32(slot + 0, gen);
+        }
+        if (gen >= 0xFFFFFFFEu) continue;
+        levy_store32(slot + 4, head);
+        head = idx;
+    }
+    levy_pool_set_free_head(pool, head);
+}
+
 void levy_ctx_destroy(levy_ctx *ctx) {
     if (!ctx) return;
     if (ctx->stacks) {

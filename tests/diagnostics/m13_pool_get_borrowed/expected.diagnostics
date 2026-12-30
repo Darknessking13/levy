@@ -1,0 +1,11 @@
+error[E0104]: cannot call `clear` on pool `pool` while reference `r` is still live
+ --> input.levy:6:5
+  |
+5 |     let r = pool.get(h);
+  |         - `r` borrows from pool `pool` here
+6 |     pool.clear();
+  |     ------------ frees slots of `pool` while `r` is live
+7 |     match r {
+  |           - `r` is later used here
+  |
+  = help: finish using `r` before calling `pool.clear`, or keep using a `T@` handle instead

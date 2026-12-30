@@ -1,0 +1,6 @@
+struct Entity { hp: i32 }
+fn main() {
+    var pool = Pool.[Entity].new();
+    let h: Entity@ = default.[Entity@]();
+    pool[h].hp += 1;
+}
