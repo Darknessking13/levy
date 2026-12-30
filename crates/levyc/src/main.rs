@@ -11,6 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod header;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cmd {
     Check,
@@ -30,6 +32,7 @@ struct Options {
     emit_ast: bool,
     emit_ir: bool,
     emit_c: bool,
+    header: Option<PathBuf>,
 }
 
 fn usage() -> &'static str {
@@ -67,6 +70,7 @@ fn parse_args() -> Result<Options, i32> {
         emit_ast: false,
         emit_ir: false,
         emit_c: false,
+        header: None,
     };
     let mut i = 1;
     while i < args.len() {
@@ -88,6 +92,17 @@ fn parse_args() -> Result<Options, i32> {
                     return Err(2);
                 }
                 opts.root = Some(PathBuf::from(&args[i]));
+            }
+            "--header" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: `--header` expects a path");
+                    return Err(2);
+                }
+                opts.header = Some(PathBuf::from(&args[i]));
+            }
+            other if other.starts_with("--header=") => {
+                opts.header = Some(PathBuf::from(&other["--header=".len()..]));
             }
             "--emit-tokens" => opts.emit_tokens = true,
             "--emit-ast" => opts.emit_ast = true,
@@ -205,6 +220,17 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
     if print_diags(&ir_diags, &sm) || !ir_diags.is_empty() {
         return Err(1);
     }
+    if let Some(hpath) = &opts.header {
+        let hdr = header::generate_header(&checked, &ir);
+        if let Err(e) = fs::write(hpath, hdr) {
+            eprintln!(
+                "error[E0802]: cannot write header `{}`: {}",
+                hpath.display(),
+                e
+            );
+            return Err(1);
+        }
+    }
     if opts.emit_ir {
         println!("{}", dump_ir(&ir));
         return Ok(());
@@ -236,7 +262,7 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
         Cmd::Run => temp_exe_path(),
         Cmd::Check => unreachable!(),
     };
-    compile_c(&c_src, &out_path, opts.release)?;
+    compile_c(&c_src, &out_path, opts.release, &ir.link_libraries())?;
     if opts.cmd == Cmd::Build {
         eprintln!("built {}", out_path.display());
         return Ok(());
@@ -318,7 +344,23 @@ fn command_exists(name: &str) -> bool {
     }
 }
 
-fn compile_c(c_src: &str, out: &Path, release: bool) -> Result<(), i32> {
+fn library_link_arg(lib: &str) -> Option<String> {
+    let l = lib.trim();
+    if l.is_empty() || l == "c" || l == "libc" {
+        return None;
+    }
+    if l.contains('/') || l.contains('\\')
+        || l.ends_with(".a")
+        || l.ends_with(".so")
+        || l.ends_with(".dylib")
+        || l.ends_with(".dll")
+    {
+        return Some(l.to_string());
+    }
+    Some(format!("-l{}", l))
+}
+
+fn compile_c(c_src: &str, out: &Path, release: bool, libs: &[String]) -> Result<(), i32> {
     let cc = find_c_compiler(release).ok_or_else(|| {
         eprintln!(
             "error[E0801]: no C compiler found (looked for tcc, cc, gcc, clang); install one or set PATH"
@@ -350,7 +392,18 @@ fn compile_c(c_src: &str, out: &Path, release: bool) -> Result<(), i32> {
     cmd.arg(&c_path);
     cmd.arg(rt_dir.join("levy_rt.c"));
     cmd.arg(rt_dir.join("levy_contract.c"));
-    cmd.arg("-lm");
+    let mut link_flags: Vec<String> = Vec::new();
+    for lib in libs {
+        if let Some(flag) = library_link_arg(lib) {
+            if !link_flags.contains(&flag) {
+                link_flags.push(flag);
+            }
+        }
+    }
+    if !link_flags.iter().any(|f| f == "-lm") {
+        link_flags.push("-lm".to_string());
+    }
+    cmd.args(&link_flags);
     cmd.arg("-o").arg(out);
     let result = cmd.output();
     let _ = fs::remove_file(&c_path);

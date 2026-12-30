@@ -395,6 +395,42 @@ pub struct ParamInfo {
     pub local: LocalId,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FnLinkage {
+    Normal,
+    /// Declared with `extern fn` / `extern "lib" fn` / inside `extern "lib" { ... }`.
+    Extern {
+        library: Option<String>,
+        symbol: Option<String>,
+    },
+    /// Declared with `export fn` / `export "c_sym" fn`.
+    Export { symbol: Option<String> },
+}
+
+impl FnLinkage {
+    pub fn is_extern(&self) -> bool {
+        matches!(self, FnLinkage::Extern { .. })
+    }
+
+    pub fn is_export(&self) -> bool {
+        matches!(self, FnLinkage::Export { .. })
+    }
+
+    pub fn is_ffi(&self) -> bool {
+        !matches!(self, FnLinkage::Normal)
+    }
+
+    pub fn symbol<'a>(&'a self, fallback: &'a str) -> &'a str {
+        match self {
+            FnLinkage::Normal => fallback,
+            FnLinkage::Extern { symbol: Some(s), .. } => s,
+            FnLinkage::Extern { symbol: None, .. } => fallback,
+            FnLinkage::Export { symbol: Some(s) } => s,
+            FnLinkage::Export { symbol: None } => fallback,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FnInfo {
     pub name: String,
@@ -405,6 +441,7 @@ pub struct FnInfo {
     pub purity: Purity,
     pub span: Span,
     pub signature_span: Span,
+    pub linkage: FnLinkage,
 }
 
 #[derive(Clone, Debug)]

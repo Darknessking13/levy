@@ -1,0 +1,19 @@
+import std::io;
+
+extern fn abs(x: i32) -> i32;
+extern fn abs_renamed(x: i32) -> i32 = "abs";
+
+extern "m" {
+    fn hypot(x: f64, y: f64) -> f64;
+    fn fabs(x: f64) -> f64;
+}
+
+extern "m" fn fmod(x: f64, y: f64) -> f64;
+
+fn main() {
+    io::println(str(abs(-42)));
+    io::println(str(abs_renamed(-7)));
+    io::println(str(hypot(6.0, 8.0)));
+    io::println(str(fabs(-2.5)));
+    io::println(str(fmod(7.5, 2.0)));
+}

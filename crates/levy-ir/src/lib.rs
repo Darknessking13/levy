@@ -6,7 +6,7 @@ use levy_ast::{AssignOp, BinOp, UnaryOp};
 use levy_diag::{Diagnostic, Span};
 use std::collections::{HashMap, HashSet};
 use levy_sema::types::{
-    BuiltinKind, CheckedProgram, DefKind, FnInfo, IntTy, LocalId, Resolution, Ty,
+    BuiltinKind, CheckedProgram, DefKind, FnInfo, FnLinkage, IntTy, LocalId, Resolution, Ty,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -261,6 +261,33 @@ pub struct IrParam {
     pub ty: IrType,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IrLinkage {
+    Normal,
+    Extern {
+        library: Option<String>,
+        symbol: String,
+    },
+    Export {
+        symbol: String,
+    },
+}
+
+impl IrLinkage {
+    pub fn is_extern(&self) -> bool {
+        matches!(self, IrLinkage::Extern { .. })
+    }
+    pub fn is_export(&self) -> bool {
+        matches!(self, IrLinkage::Export { .. })
+    }
+    pub fn symbol(&self) -> Option<&str> {
+        match self {
+            IrLinkage::Normal => None,
+            IrLinkage::Extern { symbol, .. } | IrLinkage::Export { symbol } => Some(symbol),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct IrFunction {
     pub def_id: u32,
@@ -273,6 +300,7 @@ pub struct IrFunction {
     pub span: Span,
     pub signature_span: Span,
     pub is_entry: bool,
+    pub linkage: IrLinkage,
     pub fn_node: u32,
     pub stack_base: u32,
     pub stack_count: u32,
@@ -442,14 +470,38 @@ impl IrProgram {
     pub fn function_by_def(&self, def_id: u32) -> Option<&IrFunction> {
         self.functions.iter().find(|f| f.def_id == def_id)
     }
+    pub fn has_exports(&self) -> bool {
+        self.functions.iter().any(|f| f.linkage.is_export())
+    }
+    pub fn link_libraries(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in &self.functions {
+            if let IrLinkage::Extern { library: Some(lib), .. } = &f.linkage {
+                let lib = lib.trim();
+                if !lib.is_empty() && !out.iter().any(|x: &String| x == lib) {
+                    out.push(lib.to_string());
+                }
+            }
+        }
+        out
+    }
 }
 
 pub fn dump_ir(prog: &IrProgram) -> String {
     let mut out = String::new();
     out.push_str("IrProgram\n");
     for f in &prog.functions {
+        let tag = match &f.linkage {
+            IrLinkage::Normal => String::new(),
+            IrLinkage::Extern { symbol, library } => format!(
+                " ; extern {}{}",
+                symbol,
+                library.as_ref().map(|l| format!(" (lib {})", l)).unwrap_or_default()
+            ),
+            IrLinkage::Export { symbol } => format!(" ; export {}", symbol),
+        };
         out.push_str(&format!(
-            "  fn {} [{}]({}) -> {:?}{}\n",
+            "  fn {} [{}]({}) -> {:?}{}{}\n",
             f.c_name,
             f.name,
             f.params
@@ -458,7 +510,8 @@ pub fn dump_ir(prog: &IrProgram) -> String {
                 .collect::<Vec<_>>()
                 .join(", "),
             f.ret,
-            if f.is_entry { " ; entry" } else { "" }
+            if f.is_entry { " ; entry" } else { "" },
+            tag
         ));
         if let Some(b) = &f.body {
             dump_block(b, 2, &mut out);
@@ -827,7 +880,7 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         if !def.generics.is_empty() {
             continue;
         }
-        if fn_info.body.is_none() {
+        if fn_info.body.is_none() && !fn_info.linkage.is_extern() {
             continue;
         }
         if let Some(func) = l.lower_fn(i as u32, def.module, def.node, &fn_info) {
@@ -1015,12 +1068,37 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// C ABI size/alignment for an FFI boundary type. Fixed arrays have the
+    /// alignment of their element type in C (unlike Levy's packed inline
+    /// arrays); slices are `levy_slice` (16 bytes, 8-byte aligned).
+    fn ffi_size_align(&self, t: IrType) -> (u64, u64) {
+        match t {
+            IrType::Agg(i) => match self.aggregates.get(i as usize) {
+                Some(a) => match &a.kind {
+                    IrAggKind::Array { elem, elem_size, len } => {
+                        let (_, ea) = self.ffi_size_align(*elem);
+                        (elem_size.saturating_mul(*len), ea.max(1))
+                    }
+                    IrAggKind::Slice { .. } => (16, 8),
+                    IrAggKind::Struct { is_extern: true, .. } => (a.size, a.align.max(1)),
+                    _ => (a.size, a.align.max(1)),
+                },
+                None => (0, 1),
+            },
+            _ => Self::scalar_size_align(t),
+        }
+    }
+
     fn layout_fields(&self, tys: &[(String, IrType)], is_extern: bool) -> (Vec<IrField>, u64, u64) {
         let mut fields = Vec::new();
         let mut offset = 0u64;
         let mut max_align = 1u64;
         for (name, ty) in tys {
-            let (size, align) = self.ir_size_align(*ty);
+            let (size, align) = if is_extern {
+                self.ffi_size_align(*ty)
+            } else {
+                self.ir_size_align(*ty)
+            };
             let aligned_align = if is_extern { align.max(1) } else { 1 };
             if is_extern {
                 offset = Self::align_up(offset, aligned_align);
@@ -1612,6 +1690,16 @@ impl<'a> Lower<'a> {
         let stack_base = self.plan.fn_base.get(&fn_node.0).copied().unwrap_or(0);
         let stack_count = self.plan.fn_count.get(&fn_node.0).copied().unwrap_or(1);
         let temp_stack = self.plan.temp_stack.get(&fn_node.0).copied().unwrap_or(stack_base);
+        let linkage = match &info.linkage {
+            FnLinkage::Normal => IrLinkage::Normal,
+            FnLinkage::Extern { library, symbol } => IrLinkage::Extern {
+                library: library.clone(),
+                symbol: symbol.clone().unwrap_or_else(|| info.name.clone()),
+            },
+            FnLinkage::Export { symbol } => IrLinkage::Export {
+                symbol: symbol.clone().unwrap_or_else(|| info.name.clone()),
+            },
+        };
         Some(IrFunction {
             def_id,
             module,
@@ -1623,6 +1711,7 @@ impl<'a> Lower<'a> {
             span,
             signature_span: info.signature_span,
             is_entry,
+            linkage,
             fn_node: fn_node.0,
             stack_base,
             stack_count,
@@ -2595,6 +2684,9 @@ impl<'a> Lower<'a> {
                 IrExprKind::Str(id)
             }
             levy_ast::ExprKind::NullLit => {
+                if ty == IrType::CPtr {
+                    return Some(IrExpr { kind: IrExprKind::Zero, ty, span });
+                }
                 let agg = match ty {
                     IrType::Agg(i) => i,
                     _ => {

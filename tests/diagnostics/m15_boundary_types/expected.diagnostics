@@ -1,0 +1,55 @@
+error[E1004]: field `p` of `extern struct BadRecord` has type `Packed`, which is not allowed across an FFI boundary: packed struct `Packed` is not C-ABI compatible; declare it as `extern struct`
+ --> input.levy:7:5
+  |
+7 |     p: Packed,
+  |     ^
+  |
+
+error[E1004]: parameter `p` of FFI function `uses_packed` has type `Packed`, which is not allowed across an FFI boundary: packed struct `Packed` is not C-ABI compatible; declare it as `extern struct`
+ --> input.levy:15:23
+   |
+15 | extern fn uses_packed(p: Packed) -> i32;
+   |                       ^
+   |
+
+error[E1004]: parameter `k` of FFI function `uses_enum` has type `Kind`, which is not allowed across an FFI boundary: Levy enums are not C-ABI types in v1
+ --> input.levy:16:21
+   |
+16 | extern fn uses_enum(k: Kind) -> i32;
+   |                     ^
+   |
+
+error[E1004]: parameter `t` of FFI function `uses_tuple` has type `(i32, i32)`, which is not allowed across an FFI boundary: tuples are not C-ABI types
+ --> input.levy:17:22
+   |
+17 | extern fn uses_tuple(t: (i32, i32)) -> i32;
+   |                      ^
+   |
+
+error[E1004]: parameter `x` of FFI function `uses_optional` has type `i32?`, which is not allowed across an FFI boundary: optionals are not C-ABI types
+ --> input.levy:18:25
+   |
+18 | extern fn uses_optional(x: i32?) -> i32;
+   |                         ^
+   |
+
+error[E1004]: parameter `xs` of FFI function `uses_dynamic` has type `[]i32`, which is not allowed across an FFI boundary: dynamic/bounded arrays are not fixed C-ABI types
+ --> input.levy:19:24
+   |
+19 | extern fn uses_dynamic(xs: []i32) -> i32;
+   |                        ^
+   |
+
+error[E1004]: parameter `x` of FFI function `uses_unit` has type `()`, which is not allowed across an FFI boundary: unit/never is only allowed as a return type (`void`)
+ --> input.levy:20:21
+   |
+20 | extern fn uses_unit(x: ()) -> i32;
+   |                     ^
+   |
+
+error[E1004]: parameter `r` of FFI function `uses_bad_record` has type `BadRecord`, which is not allowed across an FFI boundary: field `p` of extern struct `BadRecord` is not FFI-compatible: packed struct `Packed` is not C-ABI compatible; declare it as `extern struct`
+ --> input.levy:21:27
+   |
+21 | extern fn uses_bad_record(r: BadRecord) -> i32;
+   |                           ^
+   |

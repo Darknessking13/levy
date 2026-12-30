@@ -116,6 +116,9 @@ pub struct Sema {
     callable_subst: Vec<HashMap<String, CallableSubst>>,
     closure_counter: usize,
     current_self_target: Option<(DefId, DefId)>,
+    /// Linkage metadata for functions declared inside `extern "lib" { ... }`
+    /// blocks (whose member nodes are not top-level AST items).
+    fn_linkage_overrides: HashMap<NodeId, FnLinkage>,
 }
 
 pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram {
@@ -176,6 +179,7 @@ impl Sema {
             callable_subst: Vec::new(),
             closure_counter: 0,
             current_self_target: None,
+            fn_linkage_overrides: HashMap::new(),
         }
     }
 
@@ -243,6 +247,7 @@ impl Sema {
         self.resolve_generic_params();
         self.resolve_aliases();
         self.resolve_decls();
+        self.check_ffi_boundaries();
         self.check_defaults_and_bodies();
         self.source_def_count = self.defs.len();
         self.process_instantiations();
@@ -256,6 +261,7 @@ impl Sema {
                 continue;
             }
             let items = self.loaded.modules[m].ast.items.clone();
+            let mut register_defs: Vec<(NodeId, String, bool, Span, Option<FnLinkage>)> = Vec::new();
             for id in items {
                 let (name, is_pub) = {
                     let ast = &self.loaded.modules[m].ast;
@@ -265,10 +271,39 @@ impl Sema {
                         NodeKind::Enum(e) => (e.name.text.clone(), e.is_pub),
                         NodeKind::TypeAlias(t) => (t.name.text.clone(), t.is_pub),
                         NodeKind::Global(g) => (g.name.text.clone(), g.is_pub),
+                        NodeKind::ExternBlock(eb) => {
+                            let block = eb.clone();
+                            let ast = &self.loaded.modules[m].ast;
+                            for mid in block.members {
+                                let NodeKind::Fn(f) = ast.kind(mid) else { continue };
+                                let symbol = match &f.body {
+                                    FnBody::ExternString(s, _) => Some(s.clone()),
+                                    _ => None,
+                                };
+                                let linkage = FnLinkage::Extern {
+                                    library: Some(block.abi.text.clone()),
+                                    symbol,
+                                };
+                                register_defs.push((
+                                    mid,
+                                    f.name.text.clone(),
+                                    true,
+                                    ast.span(mid),
+                                    Some(linkage),
+                                ));
+                            }
+                            continue;
+                        }
                         _ => continue,
                     }
                 };
                 let span = self.loaded.modules[m].ast.span(id);
+                register_defs.push((id, name, is_pub, span, None));
+            }
+            for (id, name, is_pub, span, linkage) in register_defs {
+                if let Some(l) = linkage {
+                    self.fn_linkage_overrides.insert(id, l);
+                }
                 let def_id = DefId(self.defs.len() as u32);
                 self.defs.push(Def {
                     module: m,
@@ -433,7 +468,6 @@ impl Sema {
                 let span = self.loaded.modules[m].ast.span(id);
                 match self.loaded.modules[m].ast.kind(id) {
                     NodeKind::Impl(_) => self.not_impl("M6", "`impl` blocks and methods", span),
-                    NodeKind::ExternBlock(_) => self.not_impl("M15", "`extern` blocks", span),
                     _ => {}
                 }
             }
@@ -772,9 +806,7 @@ impl Sema {
         };
         match &decl.modifier {
             FnModifier::None => {}
-            FnModifier::Extern(_, sp) | FnModifier::Export(_, sp) => {
-                self.not_impl("M15", "`extern`/`export` functions", *sp);
-            }
+            FnModifier::Extern(_, _) | FnModifier::Export(_, _) => {}
             FnModifier::Thread(sp) => {
                 self.not_impl("M14", "`thread fn` workers", *sp);
             }
@@ -833,11 +865,66 @@ impl Sema {
             let ret = decl.ret.map(|r| s.resolve_type(module, r)).unwrap_or(Ty::Unit);
             (params, ret)
         });
-        let body = match &decl.body {
-            FnBody::Block(b) => Some(*b),
-            _ => None,
+        let linkage = if let Some(l) = self.fn_linkage_overrides.get(&node).cloned() {
+            l
+        } else {
+            match &decl.modifier {
+                FnModifier::None | FnModifier::Thread(_) => FnLinkage::Normal,
+                FnModifier::Extern(lib, _) => {
+                    let symbol = match &decl.body {
+                        FnBody::ExternString(s, _) => Some(s.clone()),
+                        _ => None,
+                    };
+                    FnLinkage::Extern { library: lib.clone(), symbol }
+                }
+                FnModifier::Export(sym, _) => FnLinkage::Export { symbol: sym.clone() },
+            }
         };
-        if body.is_none() && matches!(decl.modifier, FnModifier::None) {
+        if !decl.generics.is_empty() && linkage.is_ffi() {
+            self.err(
+                "E1004",
+                format!("FFI function `{}` cannot be generic", decl.name.text),
+                decl.name.span,
+            );
+        }
+        let body = match &decl.body {
+            FnBody::Block(b) => {
+                if linkage.is_extern() {
+                    self.err(
+                        "E1004",
+                        format!("`extern` function `{}` cannot have a Levy body", decl.name.text),
+                        decl.span,
+                    );
+                    None
+                } else {
+                    Some(*b)
+                }
+            }
+            FnBody::ExternString(_, sp) => {
+                if !linkage.is_extern() {
+                    self.err(
+                        "E1004",
+                        format!(
+                            "symbol body `= \"...\"` is only allowed on `extern fn` (`{}`)",
+                            decl.name.text
+                        ),
+                        *sp,
+                    );
+                }
+                None
+            }
+            FnBody::None => {
+                if linkage.is_export() {
+                    self.err(
+                        "E1004",
+                        format!("`export` function `{}` must have a body", decl.name.text),
+                        decl.span,
+                    );
+                }
+                None
+            }
+        };
+        if body.is_none() && !linkage.is_ffi() && !matches!(decl.body, FnBody::ExternString(..)) {
             self.err(
                 "E1001",
                 format!("function `{}` has no body", decl.name.text),
@@ -853,7 +940,153 @@ impl Sema {
             purity: decl.purity,
             span: decl.span,
             signature_span: decl.signature_span,
+            linkage,
         }))
+    }
+
+    fn check_ffi_boundaries(&mut self) {
+        let count = self.defs.len();
+        for i in 0..count {
+            let kind = self.defs[i].kind.clone();
+            match kind {
+                DefKind::Struct(info) if info.is_extern => {
+                    for f in &info.fields {
+                        if f.ty.is_error() {
+                            continue;
+                        }
+                        let mut seen = std::collections::HashSet::new();
+                        if let Some(reason) = self.ffi_type_error(&f.ty, &mut seen) {
+                            self.err(
+                                "E1004",
+                                format!(
+                                    "field `{}` of `extern struct {}` has type `{}`, which is not allowed across an FFI boundary: {}",
+                                    f.name,
+                                    info.name,
+                                    ty_to_string(&f.ty, &self.defs),
+                                    reason
+                                ),
+                                f.span,
+                            );
+                        }
+                    }
+                }
+                DefKind::Fn(info) if info.linkage.is_ffi() => {
+                    for p in &info.params {
+                        if p.ty.is_error() {
+                            continue;
+                        }
+                        let mut seen = std::collections::HashSet::new();
+                        if let Some(reason) = self.ffi_type_error(&p.ty, &mut seen) {
+                            self.err(
+                                "E1004",
+                                format!(
+                                    "parameter `{}` of FFI function `{}` has type `{}`, which is not allowed across an FFI boundary: {}",
+                                    p.name,
+                                    info.name,
+                                    ty_to_string(&p.ty, &self.defs),
+                                    reason
+                                ),
+                                p.span,
+                            );
+                        }
+                    }
+                    let ret_ok = matches!(info.ret.strip_refined(), Ty::Unit | Ty::Error);
+                    if !ret_ok {
+                        let mut seen = std::collections::HashSet::new();
+                        if let Some(reason) = self.ffi_type_error(&info.ret, &mut seen) {
+                            self.err(
+                                "E1004",
+                                format!(
+                                    "return type `{}` of FFI function `{}` is not allowed across an FFI boundary: {}",
+                                    ty_to_string(&info.ret, &self.defs),
+                                    info.name,
+                                    reason
+                                ),
+                                info.signature_span,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Return a reason string when `ty` is not permitted across an
+    /// `extern`/`export` C ABI boundary. `seen` breaks recursive extern-struct
+    /// traversal (cycles are separately rejected by layout/IR).
+    fn ffi_type_error(
+        &self,
+        ty: &Ty,
+        seen: &mut std::collections::HashSet<DefId>,
+    ) -> Option<String> {
+        match ty.strip_refined() {
+            Ty::Bool
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::CPtr
+            | Ty::Error => None,
+            Ty::Ref { inner, .. } => match self.ffi_type_error(inner, seen) {
+                None => None,
+                Some(r) => Some(format!("reference target is not FFI-compatible: {}", r)),
+            },
+            Ty::Slice { inner, .. } => match self.ffi_type_error(inner, seen) {
+                None => None,
+                Some(r) => Some(format!("slice element is not FFI-compatible: {}", r)),
+            },
+            Ty::Array { elem, len } => {
+                let n = len.eval();
+                if n.is_none() {
+                    return Some("array length is not a compile-time constant".to_string());
+                }
+                if n.unwrap_or(0) <= 0 {
+                    return Some("fixed array length must be positive".to_string());
+                }
+                match self.ffi_type_error(elem, seen) {
+                    None => None,
+                    Some(r) => Some(format!("array element is not FFI-compatible: {}", r)),
+                }
+            }
+            Ty::Struct { def, args } => {
+                if !args.is_empty() {
+                    return Some("generic struct instantiations are not C-ABI stable".to_string());
+                }
+                let info = match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+                    Some(DefKind::Struct(i)) => i,
+                    _ => return Some("unresolved struct type".to_string()),
+                };
+                if !info.is_extern {
+                    return Some(format!(
+                        "packed struct `{}` is not C-ABI compatible; declare it as `extern struct`",
+                        info.name
+                    ));
+                }
+                if !seen.insert(*def) {
+                    return Some("recursive extern struct".to_string());
+                }
+                let mut result = None;
+                for f in &info.fields {
+                    if let Some(r) = self.ffi_type_error(&f.ty, seen) {
+                        result = Some(format!(
+                            "field `{}` of extern struct `{}` is not FFI-compatible: {}",
+                            f.name, info.name, r
+                        ));
+                        break;
+                    }
+                }
+                seen.remove(def);
+                result
+            }
+            Ty::Enum { .. } => Some("Levy enums are not C-ABI types in v1".to_string()),
+            Ty::Tuple(_) => Some("tuples are not C-ABI types".to_string()),
+            Ty::Optional(_) => Some("optionals are not C-ABI types".to_string()),
+            Ty::ErrorUnion(..) => Some("error unions are not C-ABI types".to_string()),
+            Ty::ArraySeq { .. } => {
+                Some("dynamic/bounded arrays are not fixed C-ABI types".to_string())
+            }
+            Ty::Unit | Ty::Never => Some("unit/never is only allowed as a return type (`void`)".to_string()),
+            other => Some(format!("`{}` is not a C-ABI type", ty_to_string(other, &self.defs))),
+        }
     }
 
     fn resolve_global(&mut self, module: usize, node: NodeId) -> Option<DefKind> {

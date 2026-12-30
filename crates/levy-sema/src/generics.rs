@@ -345,6 +345,7 @@ impl Sema {
                 purity: template.purity,
                 span: template.span,
                 signature_span: template.signature_span,
+                linkage: FnLinkage::Normal,
             }),
             generics: Vec::new(),
         });
@@ -563,6 +564,7 @@ impl Sema {
             purity: Purity::Ordinary,
             span,
             signature_span: span,
+            linkage: FnLinkage::Normal,
         };
         let synthetic_node = self.make_synthetic_fn_decl(cmodule, &template_fn, helper_block);
         let mut helper_params: Vec<ParamInfo> = Vec::new();
@@ -623,6 +625,7 @@ impl Sema {
                 purity: Purity::Ordinary,
                 span,
                 signature_span: span,
+                linkage: FnLinkage::Normal,
             }),
             generics: Vec::new(),
         });

@@ -1,0 +1,80 @@
+struct InternalOnly {
+    a: i32,
+    b: i32,
+}
+
+pub struct PublicPacked {
+    x: i32,
+    y: u16,
+}
+
+pub enum PublicMode {
+    Off,
+    On,
+}
+
+extern struct CPoint {
+    tag: u8,
+    x: i32,
+    y: i64,
+}
+
+extern struct CRecord {
+    flags: bool,
+    values: [i32; 2],
+    view: [:]const i32,
+}
+
+extern fn c_point_shift(p: CPoint, dx: i32) -> CPoint;
+extern fn c_sum(xs: [:]const i32) -> i64;
+extern fn c_arr_sum(xs: [i32; 2]) -> i32;
+extern fn c_bool_flip(b: bool) -> bool;
+extern fn c_record_sum(r: CRecord) -> i32;
+extern fn c_make_pair() -> [i32; 2];
+extern fn c_is_null(p: c_ptr) -> bool;
+extern fn c_touch(p: &const i32) -> i32;
+
+export "levy_add" fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+export "levy_shift" fn shift(p: CPoint, dx: i32) -> CPoint {
+    let q = c_point_shift(p, dx);
+    return CPoint { tag: q.tag, x: q.x, y: q.y + 1 };
+}
+
+export "levy_sum" fn sum(xs: [:]const i32) -> i64 {
+    return c_sum(xs);
+}
+
+export "levy_scale" fn scale(xs: [i32; 2], k: i32) -> i32 {
+    return c_arr_sum(xs) * k;
+}
+
+export "levy_flip" fn flip(b: bool) -> bool {
+    return !c_bool_flip(b);
+}
+
+export "levy_record" fn record(flag: bool, a: i32, b: i32) -> i32 {
+    let vals: [i32; 2] = [a, b];
+    let extra: [i32; 2] = [10, 20];
+    let r = CRecord { flags: flag, values: vals, view: extra[..] };
+    return c_record_sum(r);
+}
+
+export "levy_make_pair" fn make_pair() -> [i32; 2] {
+    return c_make_pair();
+}
+
+export "levy_is_null" fn is_null(p: c_ptr) -> bool {
+    let q: c_ptr = null;
+    return c_is_null(p) && c_is_null(q);
+}
+
+export "levy_deref" fn deref(p: &const i32) -> i32 {
+    return c_touch(p);
+}
+
+export "levy_slice_id" fn slice_id(xs: [:]const i32) -> [:]const i32 {
+    return xs;
+}

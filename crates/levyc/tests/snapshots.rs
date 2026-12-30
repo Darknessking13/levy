@@ -872,3 +872,139 @@ fn m9_sanitized_with_multiple_c_compilers() {
         );
     }
 }
+
+#[test]
+fn run_ffi_libc_fixture() {
+    let rel = "tests/run/ffi_libc";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn m15_boundary_types_diagnostic() {
+    check_diagnostic_snapshot("tests/diagnostics/m15_boundary_types");
+}
+
+#[test]
+fn m15_declaration_errors_diagnostic() {
+    check_diagnostic_snapshot("tests/diagnostics/m15_declaration_errors");
+}
+
+fn ffi_temp_dir(tag: &str) -> PathBuf {
+    let base = if Path::new("/tmp/opencode").is_dir() {
+        PathBuf::from("/tmp/opencode")
+    } else {
+        std::env::temp_dir()
+    };
+    let dir = base.join(format!("levy-ffi-{}-{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn ffi_header_snapshot() {
+    let rel = "tests/ffi/interop";
+    let dir = ffi_temp_dir("header");
+    let header_path = dir.join("out.h");
+    let out = levyc()
+        .arg("check")
+        .arg(format!("{}/input.levy", rel))
+        .arg("--header")
+        .arg(&header_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let actual = std::fs::read_to_string(&header_path).unwrap();
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.h")).unwrap();
+    assert_eq!(actual, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_interop_sanitized_with_multiple_c_compilers() {
+    let rel = "tests/ffi/interop";
+    let dir = ffi_temp_dir("interop");
+    let c_path = dir.join("gen.c");
+    let header_path = dir.join("out.h");
+    let out = levyc()
+        .arg("check")
+        .arg(format!("{}/input.levy", rel))
+        .arg("--emit-c")
+        .arg("--header")
+        .arg(&header_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    std::fs::write(&c_path, &out.stdout).unwrap();
+    let rt = root().join("runtime");
+    let helper = fixture(rel).join("helper.c");
+    let driver = fixture(rel).join("driver.c");
+    let expected_out = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    let mut ran = 0usize;
+    let mut last_err = String::new();
+    for cc in ["gcc", "clang"] {
+        if Command::new(cc).arg("--version").output().is_err() {
+            continue;
+        }
+        let exe = dir.join(format!("interop-{}", cc));
+        let comp = Command::new(cc)
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-DLEVY_NO_MAIN",
+                "-I",
+            ])
+            .arg(&rt)
+            .arg("-I")
+            .arg(&dir)
+            .arg(&c_path)
+            .arg(&helper)
+            .arg(&driver)
+            .arg(rt.join("levy_rt.c"))
+            .arg(rt.join("levy_contract.c"))
+            .args(["-lm", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        if !comp.status.success() {
+            last_err = format!(
+                "{} rejected FFI interop C:\n{}",
+                cc,
+                String::from_utf8_lossy(&comp.stderr)
+            );
+            continue;
+        }
+        let run = Command::new(&exe).output().unwrap();
+        if !run.status.success() {
+            last_err = format!(
+                "{} FFI interop run failed:\n{}",
+                cc,
+                String::from_utf8_lossy(&run.stderr)
+            );
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+        if stdout != expected_out {
+            last_err = format!(
+                "{} FFI interop output mismatch:\nexpected:\n{}\nactual:\n{}",
+                cc, expected_out, stdout
+            );
+            continue;
+        }
+        ran += 1;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        ran >= 2,
+        "expected gcc and clang sanitizer builds, only {} compiler(s) available:\n{}",
+        ran,
+        last_err
+    );
+}

@@ -339,7 +339,9 @@ impl<'a> Parser<'a> {
                         if self.peek_at(1) == TokenKind::KwStruct {
                             self.advance();
                             self.parse_struct(true, true)
-                        } else if self.peek_at(1) == TokenKind::StrLit {
+                        } else if self.peek_at(1) == TokenKind::StrLit
+                            && self.peek_at(2) == TokenKind::LCurly
+                        {
                             self.error_here("`pub` is not allowed on an `extern` block");
                             self.parse_extern_block()
                         } else {
@@ -377,7 +379,9 @@ impl<'a> Parser<'a> {
                     self.advance();
                     self.parse_struct(false, true)
                 }
-                TokenKind::StrLit => self.parse_extern_block(),
+                TokenKind::StrLit if self.peek_at(2) == TokenKind::LCurly => {
+                    self.parse_extern_block()
+                }
                 _ => self.parse_fn_decl(false, false),
             },
             TokenKind::KwLet | TokenKind::KwVar | TokenKind::KwConst => self.parse_global(false),
