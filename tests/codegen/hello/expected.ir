@@ -1,4 +1,36 @@
 IrProgram
   fn levy_fn_m0_main [main]() -> Unit ; entry
-    expr io::println[str[str#0]]
+    expr call#3[slicefrom(str[str#0])]
+  fn levy_fn_m1_print [print](l0:SliceU8) -> Unit
+    expr io::print[l0]
+  fn levy_fn_m1_println [println](l1:SliceU8) -> Unit
+    expr io::println[l1]
+  fn levy_fn_m1_eprintln [eprintln](l2:SliceU8) -> Unit
+    expr io::eprintln[l2]
+  fn levy_fn_m1_read_file [read_file](l3:SliceU8) -> Agg(2)
+    let l8 = dynarray#0[]@s4
+    let l9 = __levy_io_read_file[l3, addr(place)]
+    expr if (l9 == 0:i64) {......}
+    expr if (l9 == 1:i64) {......}
+    expr if (l9 == 2:i64) {......}
+    return err#2[enum#1#2()]
+  fn levy_fn_m1_write_file [write_file](l4:SliceU8, l5:SliceU8) -> Agg(3)
+    let l10 = __levy_io_write_file[l4, l5]
+    expr if (l10 == 0:i64) {......}
+    expr if (l10 == 1:i64) {......}
+    expr if (l10 == 2:i64) {......}
+    return err#3[enum#1#2()]
+  fn levy_fn_m1_append_file [append_file](l6:SliceU8, l7:SliceU8) -> Agg(3)
+    let l11 = __levy_io_append_file[l6, l7]
+    expr if (l11 == 0:i64) {......}
+    expr if (l11 == 1:i64) {......}
+    expr if (l11 == 2:i64) {......}
+    return err#3[enum#1#2()]
+  fn levy_fn_m1_read_line [read_line]() -> Agg(2)
+    let l12 = dynarray#0[]@s8
+    let l13 = __levy_io_read_line[addr(place)]
+    expr if (l13 == 0:i64) {......}
+    expr if (l13 == 1:i64) {......}
+    expr if (l13 == 2:i64) {......}
+    return err#2[enum#1#2()]
 
