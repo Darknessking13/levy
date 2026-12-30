@@ -121,3 +121,58 @@ added to satisfy the headers and link M5 programs.
   for generated C helpers (`INTPTR_MIN/MAX`, `UINTPTR_MAX`).
 - Float `%` behavior is not explicitly defined; currently diagnosed as
   not-yet-implemented rather than guessed.
+
+
+## Author decisions (decided by author)
+
+Recorded from the M6–M18 continuation brief. These supersede earlier M0–M5
+defaults where they conflict.
+
+1. **Module root — decided by author.** Module resolution root is the nearest
+   folder containing `levy.toml` walking up from the entry file, else the entry
+   file's folder; CLI `--root <dir>` overrides. `std/` ships with the compiler.
+   Implemented in `levy-sema::loader::load_program_with_root` and `levyc --root`.
+2. **Pointer-width integers and literal default — decided by author.**
+   `usize`/`isize` have target pointer width (`core::mem::size_of::<usize>()*8`
+   in sema; `uintptr_t`/`intptr_t` in C). Untyped integer literals default to
+   `i32`; literals outside `i32` fall back to `u32`, then `i64`, then `u64`.
+   Test fixtures were updated for the new default (`[i32; 3]`; loop total changed
+   to `i32`). This replaces earlier decision 5's `i64` default.
+3. **Printing — decided by author.** Rust-debug style for composites:
+   `Point { x: 1, y: 2 }`, `Circle(2.5)`, `(1, 2)`, `[1, 2, 3]`; floats use
+   `%.17g` (f64) and `%.9g` (f32). Floating formatting updated in codegen;
+   composite formatting depends on M6/M7 values (and runtime `str` builder in M16).
+4. **Casts and wrapping — decided by author.** `as` casts trap on loss in
+   debug/`full` mode and wrap deterministically in release; add `to[T](x)`
+   (always checked) and `wrap[T](x)` (always wrapping). Float-to-int saturates,
+   NaN becomes 0. Float `%` follows Euclidean integer `%`. (Partial in this
+   continuation: float `%` still rejected pending cast/float lowering; see
+   `docs/PROGRESS.md`.)
+5. **Contract default by build — decided by author.** Debug defaults to
+   `--contracts=full`, release defaults to `--contracts=requires`; explicit flag
+   wins. Spec §12.4/§12.7 text was edited to say this; this is the lone content
+   edit to `spec/LEVY_SPEC.md` from this decision pass.
+6. **Queue API — decided by author.** M14 uses split `Sender[T]` / `Receiver[T]`
+   endpoints, moved not copied, internally refcounted, closed when all senders
+   drop. Header/API work pending M14.
+7. **`assert` in `prove` mode — decided by author.** Try to prove; if proven
+   drop runtime check, else keep check and warn. v1 still rejects
+   `--contracts=prove` with E0809 per spec §12.4; this policy applies when the
+   v2 verifier exists. Marked `NEEDS-AUTHOR-REVIEW` for interaction with E0809.
+8. **Decidable type-level fragment — decided by author.** Linear integer
+   arithmetic, comparisons, boolean connectives, `len`, `min`/`max`, constants;
+   reject nonlinear terms in types with a clear diagnostic. To be implemented
+   with M12.
+9. **M0–M5 baseline verified before changes:** `cargo test --workspace` passed
+   all 30 tests (diag 2, lexer 7, parser 6, parser-spec 2, levyc 13). Logged in
+   `docs/PROGRESS.md`.
+
+### NEEDS-AUTHOR-REVIEW
+
+- **`assert` in `prove` mode vs v1 E0809 rejection.** The brief says prove mode
+  should try to prove assertions, while spec §12.4 says v1 must reject
+  `--contracts=prove` with E0809. We keep E0809 in v1 and document the future
+  policy.
+- **Literal fallback outside `i32`.** Brief says untyped literals default to
+  `i32`; we chose deterministic fallback `i32 -> u32 -> i64 -> u64` for values
+  that do not fit `i32` so existing large literals remain expressible.

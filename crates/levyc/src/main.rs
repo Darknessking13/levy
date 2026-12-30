@@ -5,7 +5,7 @@ use levy_diag::{render_all, Diagnostic, Severity, SourceMap, Span};
 use levy_ir::{dump_ir, lower};
 use levy_lexer::lex;
 use levy_parser::parse;
-use levy_sema::analyze;
+use levy_sema::analyze_with_root;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,8 @@ struct Options {
     output: Option<PathBuf>,
     release: bool,
     contracts: ContractMode,
+    contracts_explicit: bool,
+    root: Option<PathBuf>,
     emit_tokens: bool,
     emit_ast: bool,
     emit_ir: bool,
@@ -31,7 +33,7 @@ struct Options {
 }
 
 fn usage() -> &'static str {
-    "usage: levyc <check|build|run> <file.levy> [options]\n  build options: -o <out> [--release] [--contracts=off|requires|full]\n  debug: --emit-tokens --emit-ast --emit-ir --emit-c"
+    "usage: levyc <check|build|run> <file.levy> [options]\n  build options: -o <out> [--release] [--contracts=off|requires|full] [--root <dir>]\n  debug: --emit-tokens --emit-ast --emit-ir --emit-c"
 }
 
 fn parse_args() -> Result<Options, i32> {
@@ -59,6 +61,8 @@ fn parse_args() -> Result<Options, i32> {
         output: None,
         release: false,
         contracts: ContractMode::Full,
+        contracts_explicit: false,
+        root: None,
         emit_tokens: false,
         emit_ast: false,
         emit_ir: false,
@@ -77,12 +81,21 @@ fn parse_args() -> Result<Options, i32> {
                 opts.output = Some(PathBuf::from(&args[i]));
             }
             "--release" => opts.release = true,
+            "--root" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: `--root` expects a directory");
+                    return Err(2);
+                }
+                opts.root = Some(PathBuf::from(&args[i]));
+            }
             "--emit-tokens" => opts.emit_tokens = true,
             "--emit-ast" => opts.emit_ast = true,
             "--emit-ir" => opts.emit_ir = true,
             "--emit-c" => opts.emit_c = true,
             other if other.starts_with("--contracts=") => {
                 let mode = &other["--contracts=".len()..];
+                opts.contracts_explicit = true;
                 opts.contracts = match mode {
                     "off" => ContractMode::Off,
                     "requires" => ContractMode::Requires,
@@ -117,6 +130,11 @@ fn parse_args() -> Result<Options, i32> {
     if opts.input.is_none() {
         eprintln!("error: missing input file\n{}", usage());
         return Err(2);
+    }
+    // Author decision: debug builds default to full contracts, release builds
+    // default to requires; an explicit --contracts flag always wins.
+    if !opts.contracts_explicit {
+        opts.contracts = if opts.release { ContractMode::Requires } else { ContractMode::Full };
     }
     Ok(opts)
 }
@@ -175,7 +193,7 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
     if opts.emit_tokens || opts.emit_ast {
         return Ok(());
     }
-    let checked = analyze(path, &mut sm);
+    let checked = analyze_with_root(path, &mut sm, opts.root.as_deref());
     if print_diags(&checked.diagnostics, &sm) || checked.has_errors() {
         return Err(1);
     }

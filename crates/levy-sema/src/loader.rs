@@ -47,10 +47,38 @@ pub fn load_program(
     entry_path: &Path,
     sm: &mut SourceMap,
 ) -> (LoadedProgram, Vec<Diagnostic>) {
-    let root = entry_path
+    load_program_with_root(entry_path, sm, None)
+}
+
+pub fn load_program_with_root(
+    entry_path: &Path,
+    sm: &mut SourceMap,
+    root_override: Option<&Path>,
+) -> (LoadedProgram, Vec<Diagnostic>) {
+    // Author decision: module root is --root if given, else the nearest folder
+    // containing levy.toml while walking up from the entry file, else the
+    // entry file's own folder.
+    let entry_dir = entry_path
         .parent()
         .map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() })
         .unwrap_or_else(|| PathBuf::from("."));
+    let root = if let Some(r) = root_override {
+        r.to_path_buf()
+    } else {
+        let abs = std::fs::canonicalize(entry_path).ok();
+        let start = abs.as_ref().and_then(|p| p.parent().map(|x| x.to_path_buf()))
+            .unwrap_or_else(|| entry_dir.clone());
+        let mut found = None;
+        let mut cur = Some(start.as_path());
+        while let Some(d) = cur {
+            if d.join("levy.toml").is_file() {
+                found = Some(d.to_path_buf());
+                break;
+            }
+            cur = d.parent();
+        }
+        found.unwrap_or(entry_dir)
+    };
     let mut loader = Loader {
         sm,
         root,

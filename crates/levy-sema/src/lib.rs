@@ -5,7 +5,7 @@ pub mod check;
 pub mod loader;
 pub mod types;
 
-pub use loader::{load_program, LoadedProgram};
+pub use loader::{load_program, load_program_with_root, LoadedProgram};
 pub use types::*;
 
 use levy_diag::SourceMap;
@@ -13,6 +13,10 @@ use std::path::Path;
 
 /// Load, parse, and type-check a Levy entry file and all modules it imports.
 pub fn analyze(entry_path: &Path, sm: &mut SourceMap) -> CheckedProgram {
-    let (loaded, diags) = load_program(entry_path, sm);
+    analyze_with_root(entry_path, sm, None)
+}
+
+pub fn analyze_with_root(entry_path: &Path, sm: &mut SourceMap, root: Option<&Path>) -> CheckedProgram {
+    let (loaded, diags) = load_program_with_root(entry_path, sm, root);
     check::check(loaded, diags)
 }

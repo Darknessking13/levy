@@ -297,10 +297,10 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
             }
             let v = self.lit_value(module, node);
             let ty = match v {
-                Some(v) if v >= i64::MIN as i128 && v <= i64::MAX as i128 => {
-                    Ty::Int(IntTy::I64)
-                }
-                Some(v) if v >= 0 && v <= u64::MAX as i128 => Ty::Int(IntTy::U64),
+                Some(v) if IntTy::I32.fits(v) => Ty::Int(IntTy::I32),
+                Some(v) if IntTy::U32.fits(v) => Ty::Int(IntTy::U32),
+                Some(v) if IntTy::I64.fits(v) => Ty::Int(IntTy::I64),
+                Some(v) if IntTy::U64.fits(v) => Ty::Int(IntTy::U64),
                 Some(_) => {
                     self.err_pub("E1004", "integer literal does not fit in i64 or u64", span);
                     Ty::Error

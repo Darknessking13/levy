@@ -48,7 +48,8 @@ impl IntTy {
             IntTy::I8 | IntTy::U8 => 8,
             IntTy::I16 | IntTy::U16 => 16,
             IntTy::I32 | IntTy::U32 => 32,
-            IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize => 64,
+            IntTy::I64 | IntTy::U64 => 64,
+            IntTy::Isize | IntTy::Usize => (core::mem::size_of::<usize>() * 8) as u32,
         }
     }
 

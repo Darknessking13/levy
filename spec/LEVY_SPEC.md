@@ -1876,7 +1876,7 @@ The mode is selected **at compile time** by one flag, never at link time:
 |---|---|---|---|
 | **off** | `--contracts=off` | No contract checks, no `old` snapshots, no refinement checks; `assert` still checked; all purity/type/fragment diagnostics still enforced in the front end | `LEVY_CHECK` expands to `((void)0)`; table still emitted for introspection |
 | **requires** | `--contracts=requires` | Parameter refinements and `requires` clauses only; no `ensures`/`ensures_err`/`invariant`/`decreases` and no other refinement boundaries. `assert` statements are always kept (C14) | Only precondition/parameter-refinement check sites emitted |
-| **full** (default) | `--contracts=full` | All `requires`, `ensures`, `ensures_err`, loop `invariant`/`decreases`, quantifiers, and all refinement checks; `assert` | All `LEVY_CHECK` sites and snapshots emitted |
+| **full** (debug default; release default is `requires`, author decision) | `--contracts=full` | All `requires`, `ensures`, `ensures_err`, loop `invariant`/`decreases`, quantifiers, and all refinement checks; `assert` | All `LEVY_CHECK` sites and snapshots emitted |
 | **prove** | `--contracts=prove` | **v2 only** static verification; v1 compiler rejects this flag with E0809 "contract mode `prove` requires the v2 verifier" | No runtime contract checks (v2); in v1 the flag is an error |
 
 - **Binary recording**: the compiler emits, in the generated C11 translation unit (and
@@ -2123,8 +2123,8 @@ C there includes the contract table and the `LEVY_CONTRACT_MODE` declaration.
 
 ### 12.7 Worked Contract Programs [v-contracts]
 
-All programs below use only current Levy surface syntax. Unless noted, compile with
-`--contracts=full`.
+All programs below use only current Levy surface syntax. Unless noted, debug builds
+compile with the default `--contracts=full` (release builds default to `requires`).
 
 #### 12.7.1 Refinement alias, `pure fn`, `requires` / `ensures` (`bank.levy`)
 

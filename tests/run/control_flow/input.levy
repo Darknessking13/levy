@@ -4,7 +4,7 @@ fn fib(n: i64) -> i64 {
     return fib(n - 1) + fib(n - 2);
 }
 fn main() {
-    var total: i64 = 0;
+    var total: i32 = 0;
     for i in 0..5 { total += i; }
     var n: i64 = 0;
     loop {

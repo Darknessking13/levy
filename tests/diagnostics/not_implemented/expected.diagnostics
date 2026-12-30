@@ -1,4 +1,4 @@
-error[E1009]: not yet implemented (milestone M7): values of type `[i64; 3]` in generated code
+error[E1009]: not yet implemented (milestone M7): values of type `[i32; 3]` in generated code
  --> input.levy:2:5
   |
 2 |     let xs = [1, 2, 3];

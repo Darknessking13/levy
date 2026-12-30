@@ -312,7 +312,7 @@ static inline int levy_buf_append_u64(char *dst, size_t cap, int pos, uint64_t v
 
 static inline int levy_buf_append_f64(char *dst, size_t cap, int pos, double v) {
     if ((size_t)pos >= cap) return pos;
-    int n = snprintf(dst + pos, cap - (size_t)pos, "%.15g", v);
+    int n = snprintf(dst + pos, cap - (size_t)pos, "%.17g", v);
     if (n < 0) return pos;
     if ((size_t)n >= cap - (size_t)pos) return (int)(cap - 1u);
     return pos + n;
