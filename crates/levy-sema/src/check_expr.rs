@@ -188,8 +188,64 @@ fn collect_let_pattern(
                 self.set_expr_res(ctx.module, pat, Resolution::Local(LocalId(u32::MAX)));
                 // Correct resolution is filled when the local is inserted.
                 let _ = (mutable, is_const, span);
-            } else if let PatternKind::Tuple(_) = PatternKind::Error {
-                let _ = span;
+            } else if let PatternSub::Struct { fields, rest } = &sub {
+                let module = ctx.module;
+                let def = match ty.strip_refined() {
+                    Ty::Struct(def) => *def,
+                    Ty::Error => return,
+                    other => {
+                        self.err_pub(
+                            "E1004",
+                            format!("struct pattern cannot match value of type `{}`", self.ty_str(other)),
+                            self.span_of(module, pat),
+                        );
+                        return;
+                    }
+                };
+                let info = match self.def_clone(def).kind {
+                    DefKind::Struct(s) => s,
+                    _ => return,
+                };
+                let mut seen: Vec<String> = Vec::new();
+                for &fp in fields {
+                    let fpv = match self.loaded.modules[module].ast.kind(fp).clone() {
+                        NodeKind::FieldPat(f) => f,
+                        _ => continue,
+                    };
+                    let Some(finfo) = info.fields.iter().find(|f| f.name == fpv.name.text) else {
+                        self.err_pub(
+                            "E1004",
+                            format!("struct `{}` has no field `{}`", info.name, fpv.name.text),
+                            fpv.name.span,
+                        );
+                        continue;
+                    };
+                    seen.push(fpv.name.text.clone());
+                    if let Some(p) = fpv.pat {
+                        self.collect_let_pattern(ctx, p, &finfo.ty, mutable, is_const, out, span);
+                    } else {
+                        out.push(PatBind {
+                            name: fpv.name.text.clone(),
+                            ty: finfo.ty.clone(),
+                            span: fpv.name.span,
+                            node: Some(fp),
+                        });
+                    }
+                }
+                if !*rest {
+                    for f in &info.fields {
+                        if !seen.contains(&f.name) {
+                            self.err_pub(
+                                "E1004",
+                                format!(
+                                    "pattern for `{}` is missing field `{}`; add `{}` or `..`",
+                                    info.name, f.name, f.name
+                                ),
+                                self.span_of(module, pat),
+                            );
+                        }
+                    }
+                }
             } else {
                 self.err_pub(
                     "E1004",
@@ -255,9 +311,7 @@ fn insert_local(
         ctx.scopes.last_mut().unwrap().insert(name.to_string(), id);
     }
     if let Some(n) = node {
-        if self.loaded.modules[ctx.module].ast.pattern(n).is_some() {
-            self.set_expr_res(ctx.module, n, Resolution::Local(id));
-        }
+        self.set_expr_res(ctx.module, n, Resolution::Local(id));
     }
     id
 }
@@ -1310,10 +1364,13 @@ fn check_struct_lit(
             }
         }
     }
-    let ty = if let Some((def, _, _, _)) = enum_ctor {
+    let ty = if let Some((def, vi, _, _)) = enum_ctor {
+        self.set_expr_res(module, node, Resolution::EnumVariant { def, variant: vi as u32 });
         Ty::Enum { def, var_mode: false }
     } else {
-        Ty::Struct(struct_id.unwrap())
+        let sid = struct_id.unwrap();
+        self.set_expr_res(module, node, Resolution::Def(sid));
+        Ty::Struct(sid)
     };
     self.set_expr_ty(module, node, ty.clone());
     ty
@@ -1758,7 +1815,7 @@ fn check_builtin_call(
                     self.err_pub(
                         "E1004",
                         format!(
-                            "`str` cannot format value of type `{}` (supported: integers, floats, bool, char, strings)",
+                            "`str` cannot format value of type `{}` (supported: integers, floats, bool, char, strings, structs, enums, tuples)",
                             self.ty_str(&t)
                         ),
                         self.span_of(module, a),
@@ -1863,9 +1920,22 @@ fn check_builtin_call(
 
 fn is_printable(&self, t: &Ty) -> bool {
     match t.strip_refined() {
-        Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Bool | Ty::Never | Ty::Error => true,
+        Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Bool | Ty::Unit | Ty::Never | Ty::Error => true,
         Ty::Slice { inner, .. } => matches!(inner.as_ref(), Ty::Int(IntTy::U8)),
         Ty::Refined(_) => true,
+        Ty::Tuple(ts) => ts.iter().all(|x| self.is_printable(x)),
+        Ty::Struct(def) => match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+            Some(DefKind::Struct(s)) => s.fields.iter().all(|f| self.is_printable(&f.ty)),
+            _ => false,
+        },
+        Ty::Enum { def, .. } => match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+            Some(DefKind::Enum(e)) => e.variants.iter().all(|v| match &v.kind {
+                VariantKindInfo::Unit => true,
+                VariantKindInfo::Tuple(ts) => ts.iter().all(|x| self.is_printable(x)),
+                VariantKindInfo::Struct(fs) => fs.iter().all(|f| self.is_printable(&f.ty)),
+            }),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -2003,11 +2073,13 @@ fn check_builtin_expr(
             Ty::Error
         }
         Builtin::Default { type_args } => {
-            self.not_impl_pub("M6", "`default.[T]()`", span);
-            for a in type_args {
-                let _ = self.resolve_type_arg_type(module, a);
+            match type_args.first().map(|&a| self.loaded.modules[module].ast.kind(a).clone()) {
+                Some(NodeKind::TypeArg(levy_ast::TypeArgKind::Type(t))) => self.resolve_type_pub(module, t),
+                _ => {
+                    self.err_pub("E1006", "`default` expects one type argument, e.g. `default.[T]()`", span);
+                    Ty::Error
+                }
             }
-            Ty::Error
         }
         Builtin::Sizeof(t) => {
             let _ = self.resolve_type_pub(module, t);
@@ -2408,7 +2480,8 @@ fn check_match_pattern(
                     }
                     for (i, e) in elems.iter().enumerate() {
                         let et = ts.get(i).cloned().unwrap_or(Ty::Error);
-                        self.check_match_pattern(ctx, *e, &et, binds, cov);
+                        let mut elem_cov = Coverage::default();
+                        self.check_match_pattern(ctx, *e, &et, binds, &mut elem_cov);
                     }
                 }
                 Ty::Unit if elems.is_empty() => {}
@@ -2700,7 +2773,7 @@ fn bind_variant_subpattern(
                         name: fpv.name.text.clone(),
                         ty: finfo.ty.clone(),
                         span: fpv.name.span,
-                        node: None,
+                        node: Some(fp),
                     });
                 }
             }

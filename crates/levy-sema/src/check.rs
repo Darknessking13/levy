@@ -1440,25 +1440,36 @@ impl Sema {
     // ------------------------------------------------------------------
 
     fn check_defaults_and_bodies(&mut self) {
-        // Struct field defaults.
+        // Struct and enum-variant field defaults.
         for i in 0..self.defs.len() {
             let (module, node) = (self.defs[i].module, self.defs[i].node);
-            if let DefKind::Struct(info) = self.defs[i].kind.clone() {
-                for f in info.fields {
-                    if let Some(default_node) = f.default {
-                        let mut ctx = FnCtx {
-                            module,
-                            fn_node: node,
-                            ret: Ty::Unit,
-                            loop_depth: 0,
-                            scopes: Vec::new(),
-                            in_contract: false,
-                        };
-                        let ty = self.check_expr(&mut ctx, default_node, Some(f.ty.clone()));
-                        if !self.coerce_node(&mut ctx, default_node, &ty, &f.ty) {
-                            let sp = self.loaded.modules[module].ast.span(default_node);
-                            self.type_mismatch(sp, &f.ty, &ty);
+            let fields = match self.defs[i].kind.clone() {
+                DefKind::Struct(info) => info.fields,
+                DefKind::Enum(info) => {
+                    let mut fs = Vec::new();
+                    for v in info.variants {
+                        if let VariantKindInfo::Struct(vfs) = v.kind {
+                            fs.extend(vfs);
                         }
+                    }
+                    fs
+                }
+                _ => continue,
+            };
+            for f in fields {
+                if let Some(default_node) = f.default {
+                    let mut ctx = FnCtx {
+                        module,
+                        fn_node: node,
+                        ret: Ty::Unit,
+                        loop_depth: 0,
+                        scopes: Vec::new(),
+                        in_contract: false,
+                    };
+                    let ty = self.check_expr(&mut ctx, default_node, Some(f.ty.clone()));
+                    if !self.coerce_node(&mut ctx, default_node, &ty, &f.ty) {
+                        let sp = self.loaded.modules[module].ast.span(default_node);
+                        self.type_mismatch(sp, &f.ty, &ty);
                     }
                 }
             }

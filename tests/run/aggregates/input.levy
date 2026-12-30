@@ -1,0 +1,153 @@
+import std::io;
+
+struct Point {
+    x: i32,
+    y: i32 = 7,
+}
+struct Packed {
+    a: u8,
+    b: i64,
+    c: u16,
+}
+struct Nested {
+    p: u8,
+    inner: Packed,
+    q: u32,
+}
+extern struct ExtPoint {
+    tag: u8,
+    x: i64,
+    y: u16,
+}
+enum Shape {
+    Dot,
+    Circle(f64),
+    Rect { w: f64, h: f64 },
+}
+enum Tree {
+    Leaf(i32),
+    Pair((i32, i32)),
+    Node { left: i32, right: i32 },
+}
+enum Defaults {
+    V { x: i32 = 5, y: i32 = 6 },
+}
+struct Rec {
+    tag: u8,
+    name: [:]const u8,
+    ok: bool,
+}
+
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape.Dot => 0.0,
+        Shape.Circle(r) => 3.0 * r * r,
+        Shape.Rect { w, h } => w * h,
+    }
+}
+
+fn guard_leaf(t: Tree) -> i32 {
+    match t {
+        Tree.Leaf(n) if n > 10 => 100,
+        Tree.Leaf(n) => n,
+        _ => 0,
+    }
+}
+
+fn tree_value(t: Tree) -> i32 {
+    match t {
+        Tree.Leaf(n) | Tree.Pair((n, _)) => n,
+        Tree.Node { left, right } => left + right,
+    }
+}
+
+fn classify(n: i32) -> i32 {
+    match n {
+        0 => 1,
+        1..=5 => 2,
+        x if x < 0 => 3,
+        _ => 4,
+    }
+}
+
+fn main() {
+    let p = Point { x: 1, .. };
+    let q = Point { y: 4, x: 3 };
+    var m = Point { x: 1, y: 2 };
+    m.x = 9;
+    m.x += 1;
+    let (a, b) = (p.x, q.y);
+    let t = (a, b, 3);
+    let one = (11,);
+    io::println(str(p));
+    io::println(str(q));
+    io::println(str(m));
+    io::println(str(t));
+    io::println(str(one));
+
+    var packed = Packed { a: 1, b: 2, c: 3 };
+    packed.b = 1234567890123;
+    packed.c = 65535;
+    io::println(str(packed));
+    io::println(str(packed.b));
+    let nested = Nested { p: 9, inner: packed, q: 42 };
+    io::println(str(nested));
+    io::println(str(nested.inner.b));
+    io::println(str(nested.q));
+    var ext = ExtPoint { tag: 7, x: -5, y: 9 };
+    ext.y = 100;
+    io::println(str(ext));
+    io::println(str(ext.x + (ext.y as i64)));
+
+    var tuple = (1, 2);
+    tuple.0 = 8;
+    tuple.1 += 5;
+    io::println(str(tuple));
+
+    var sh: Shape = Shape.Dot;
+    sh = Shape.Circle(1.5);
+    io::println(str(sh));
+    sh = Shape.Rect { h: 4.0, w: 3.0 };
+    io::println(str(sh));
+    io::println(str(area(Shape.Circle(2.0))));
+
+    io::println(str(tree_value(Tree.Leaf(7))));
+    io::println(str(tree_value(Tree.Pair((3, 4)))));
+    io::println(str(tree_value(Tree.Node { left: 5, right: 6 })));
+    io::println(str(guard_leaf(Tree.Leaf(11))));
+    io::println(str(guard_leaf(Tree.Leaf(7))));
+    io::println(str(classify(0)));
+    io::println(str(classify(5)));
+    io::println(str(classify(-2)));
+    io::println(str(classify(99)));
+
+    let leaf = Tree.Leaf(8);
+    if let Tree.Leaf(v) = leaf {
+        io::println(str("iflet=", v));
+    }
+    let Point { x: px, y: py } = p;
+    io::println(str(px + py));
+    let Point { x, .. } = q;
+    io::println(str(x));
+    let ((ta, tb), tc) = ((1, 2), 3);
+    io::println(str(ta, tb, tc));
+    let z = default.[Point]();
+    io::println(str(z));
+    let chosen = match classify(2) {
+        1 => Point { x: 1, y: 2 },
+        _ => Point { x: 3, y: 4 },
+    };
+    io::println(str(chosen));
+    io::println(str(Defaults.V { .. }));
+    io::println(str(Defaults.V { x: 9, .. }));
+    let rec = Rec { tag: 1, name: "hi", ok: true };
+    io::println(str(rec));
+    io::println(str(rec.name));
+    let tuple_scrut = (true, 5);
+    let tuple_val = match tuple_scrut {
+        (true, n) => n,
+        (false, _) => 0,
+        _ => 9,
+    };
+    io::println(str(tuple_val));
+}

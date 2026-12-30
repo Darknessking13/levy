@@ -1,0 +1,6 @@
+error[E1001]: recursive type `Loop` has infinite size
+ --> input.levy:1:1
+  |
+1 | struct Loop { x: Loop }
+  | ^
+  |

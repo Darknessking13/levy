@@ -90,6 +90,11 @@ fn sema_nonexhaustive_diagnostic() {
 }
 
 #[test]
+fn sema_recursive_value_diagnostic() {
+    check_diagnostic_snapshot("tests/diagnostics/recursive_value");
+}
+
+#[test]
 fn not_implemented_diagnostic() {
     check_diagnostic_snapshot("tests/diagnostics/not_implemented");
 }
@@ -118,6 +123,89 @@ fn run_arithmetic_fixture() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn run_aggregates_fixture() {
+    let rel = "tests/run/aggregates";
+    let out = run_fixture(rel);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn aggregates_sanitized_with_multiple_c_compilers() {
+    let rel = "tests/run/aggregates";
+    let out = levyc()
+        .arg("check")
+        .arg(format!("{}/input.levy", rel))
+        .arg("--emit-c")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let c_path = format!("/tmp/opencode/levy-test-aggregates-{}.c", std::process::id());
+    std::fs::write(&c_path, &out.stdout).unwrap();
+    let expected = std::fs::read_to_string(fixture(rel).join("expected.stdout")).unwrap();
+    let rt = root().join("runtime");
+    let mut ran = 0usize;
+    let mut last_err = String::new();
+    for cc in ["gcc", "clang"] {
+        let probe = Command::new(cc).arg("--version").output();
+        if probe.is_err() {
+            continue;
+        }
+        let exe = format!(
+            "/tmp/opencode/levy-test-aggregates-{}-{}",
+            std::process::id(),
+            cc
+        );
+        let comp = Command::new(cc)
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-I",
+            ])
+            .arg(&rt)
+            .arg(&c_path)
+            .arg(rt.join("levy_rt.c"))
+            .arg(rt.join("levy_contract.c"))
+            .args(["-lm", "-o", &exe])
+            .output()
+            .unwrap();
+        if !comp.status.success() {
+            last_err = format!(
+                "{} rejected generated C:\n{}",
+                cc,
+                String::from_utf8_lossy(&comp.stderr)
+            );
+            continue;
+        }
+        let run = Command::new(&exe).output().unwrap();
+        if !run.status.success() {
+            last_err = format!(
+                "{} sanitized run failed:\n{}",
+                cc,
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let _ = std::fs::remove_file(&exe);
+            continue;
+        }
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected);
+        let _ = std::fs::remove_file(&exe);
+        ran += 1;
+    }
+    let _ = std::fs::remove_file(&c_path);
+    assert!(last_err.is_empty(), "{}", last_err);
+    assert!(
+        ran >= 2,
+        "expected gcc and clang sanitizer builds, only {} compiler(s) available",
+        ran
+    );
 }
 
 #[test]

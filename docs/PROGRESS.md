@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after author-decision pass / M5 hardening (M6–M18 incomplete).
+Last updated: after M6 aggregate layouts/match lowering (M7–M18 pending).
 
 ## Baseline (committed M0–M5)
 
@@ -46,7 +46,7 @@ Remaining from author decisions:
 | Milestone | Status | Notes |
 |---|---|---|
 | M0–M5 | Done | Baseline tests pass; casts/root/contract defaults strengthened. |
-| M6 | Partial/not landed | Parser/sema cover structs/enums/tuples/match typing and diagnostics, but IR still maps only scalar types and rejects aggregate values/fields/match/struct literals with E1009 M6. No packed layout/codegen yet. |
+| M6 | Done | Aggregate type table in `levy-ir`, packed/tuple/fixed-enum layouts, extern natural layout, defaults/`..`, safe byte access, composite debug printing/equality, match bindings/guards, recursive-value rejection. Tests: `run_aggregates_fixture`, `aggregates_sanitized_with_multiple_c_compilers`, `sema_recursive_value_diagnostic`. |
 | M7 | Not started | Arrays/slices/indexing rejected with E1009 M7; no bounds codegen/BCE. |
 | M8 | Not started | Data stacks/root inference/runtime `[+]` methods not implemented; queue stubs only. |
 | M9 | Not started | Optionals/error unions/`?`/`??`/`!`/defer/bail rejected with E1009 M9. |
@@ -60,21 +60,58 @@ Remaining from author decisions:
 | M17 | Not started | Only listed E0205/E0302/E0401/E0809 exact texts verified; multi-label rendering simplified. |
 | M18 | Not started | No bootstrap plan/gap list/self-host subset beyond docs. |
 
-## Blocking issue for M6+
+## M6 aggregate architecture (landed)
 
-`levy-ir::IrType` and codegen locals are scalar-only (`Copy`, scalar C
-types). M6 requires replacing this with an aggregate type table (structs with
-packed byte-array layout, enums with tags/payloads, tuples) and dynamic C type
-naming, plus pattern-binding lowering for `match` (currently sema match
-bindings are not materialized as locals for lowering). M7–M10 build directly on
-that representation, and M11–M16 build on M6–M10. This architectural rewrite
-was not completed in this run; no later milestone was claimed.
+- `levy-ir` now carries `IrProgram::aggregates` and `IrType::Agg(u32)`:
+  - default structs/tuples are packed declaration-order byte layouts
+    (`unsigned char _b[N]`, alignment 1);
+  - fixed enums use `u8` tag for <=256 variants (`u16` beyond), packed payload
+    at `payload_offset`, max payload size;
+  - `extern struct` uses C natural alignment/padding and generated
+    `_Static_assert`s for size and field offsets.
+- Codegen emits named aggregate typedefs and `memcpy`-based field/argument
+  helpers (`levy_read_*`/`levy_write_*`, plus `levy_load8`/`levy_store8`);
+  all field reads/writes, aggregate copies, and accesses through nested packed
+  layouts avoid unaligned direct C accesses. `str` renders Rust-debug style
+  composites; `==`/`!=` use generated recursive equality helpers.
+- Lowering supports struct/tuple/enum literals, declaration-order field
+  defaults and `..` fill (structs and enum struct variants), field and tuple
+  assignment/compound assignment, let destructuring (tuple/nested/struct),
+  `if let`, `match` with enum/tuple/int/range/string/bool patterns, guarded
+  arms, bindings, or-pattern expansion, and `default.[T]()` (type zero value).
+- Sema checks struct and enum-variant field defaults, resolves struct literal
+  definitions/variants and shorthand pattern fields, allows composite `str`
+  formatting, and rejects direct infinite-size recursive value types (IR also
+  guards interning). Fixed-mode enums only: variable-mode `Enum..` remains an
+  honest E1009 M7 diagnostic.
+- Tests:
+  - `cargo test --workspace`: 37 passed, 0 failed
+    (diag 2, lexer 7, parser 6, parser-spec 2, levyc 20).
+  - `aggregates_sanitized_with_multiple_c_compilers` compiles the aggregate
+    fixture with both `gcc` and `clang` under
+    `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
+    -fno-sanitize-recover=all`, runs it, and checks output. It covers
+    unaligned `i64`/`u16`/slice access in packed nested structs, extern layout
+    offset asserts, fixed enums, tuples, defaults, match guards/bindings, and
+    composite `str`.
+  - `sema_recursive_value_diagnostic` checks E1001.
+- Known M6 limits (honest diagnostics or deferred milestones):
+  - variable-mode enums (`Shape..`) -> E1009 M7;
+  - arrays/slices (`[..]`, indexing, `.len`) -> E1009 M7;
+  - references/roots (`&`) -> M8; optionals/error unions/bail -> M9;
+  - composite `str` uses the existing fixed 1024-byte buffer (truncates
+    safely; real builder in M16). `default.[T]()` returns the spec type
+    default (e.g. `0`), not declared struct field defaults; `..` uses declared
+    defaults.
+  - `str` rejects unsupported field types with normal sema E1004; several
+    types are only printable once their milestone lands.
 
 ## Commands run (latest)
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --workspace
+cargo run -q -p levyc -- run tests/run/aggregates/input.levy
 cc -std=c11 -Wall -Wextra -Werror -c runtime/levy_rt.c -o /tmp/opencode/levy_rt_check.o
 cc -std=c11 -Wall -Wextra -Werror -c runtime/levy_contract.c -o /tmp/opencode/levy_contract_check.o
 ./target/debug/levyc run examples/01_hello.levy

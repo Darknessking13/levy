@@ -1,0 +1,2 @@
+struct Loop { x: Loop }
+fn main() {}

@@ -32,9 +32,10 @@ added to satisfy the headers and link M5 programs.
    built-in modules. Cycle/missing/duplicate/visibility diagnostics are emitted
    with spans. This keeps resolution isolated in `levy-sema::loader`.
 5. **`isize`/`usize` mapping and literal defaults.** `isize`/`usize` map to
-   `intptr_t`/`uintptr_t` in C (assumed 64-bit on test targets). Untyped integer
-   literals default to `i64`, or `u64` when above `i64::MAX` and within
-   `u64::MAX`. Character literals are untyped integer constants per spec.
+   `intptr_t`/`uintptr_t` in C (pointer-width). Untyped integer literals
+   default to `i32` with fallback `u32 -> i64 -> u64` per author decision 2
+   below (superseding the earlier default). Character literals are untyped
+   integer constants per spec.
 6. **Block-ended statement boundary (CS-1).** If a block-ended expression is
    followed by `;`, it is a statement; if followed by `}` it acts as the block
    tail; otherwise it is treated as a statement and parsing continues. Trimmed
@@ -48,9 +49,11 @@ added to satisfy the headers and link M5 programs.
    itself awaits M11. `--contracts=prove` is rejected with exact E0809 text.
 8. **Unsupported later-milestone constructs** parse into the AST and are
    rejected with `E1009 not yet implemented (milestone Mx): <what>` at sema or
-   lower. Examples: arrays/slices/indexing (M7), structs/enums/match codegen
-   (M6), generics/closures (M10), optionals/error unions/bail (M9), concurrency
-   (M14), stdlib `str`/`arr`/`thread` items (M16). No silent miscompilation.
+   lower. Examples: arrays/slices/indexing and variable-mode enums (M7),
+   generics/closures (M10), optionals/error unions/bail (M9), references/roots
+   (M8), concurrency (M14), stdlib `str`/`arr`/`thread` items (M16), contracts
+   and assertions (M11). M6 aggregate values/fields/match/struct literals are
+   now implemented. No silent miscompilation.
 9. **`std::io` print family** is built into sema/codegen as `io::print`,
    `io::println`, `io::eprintln` (and global `str`/`abort`/`exit`). Other
    `std::*` modules exist as empty builtin modules with declaration stubs in
@@ -70,10 +73,11 @@ added to satisfy the headers and link M5 programs.
     through unsigned arithmetic/`memcpy`. Unsigned arithmetic wraps in all
     builds. `/` truncates toward zero and aborts on zero in all builds. `%` is
     Euclidean and handles `MIN % -1` without UB. Shifts mask the count. Explicit
-    wrap operators (`+%` etc.) wrap in all builds. **Known gap:** narrowing /
-    signedness-change casts do not yet perform debug range checks (plain C
-    casts are used); float remainder is rejected as not-yet-implemented instead
-    of silently miscompiled.
+    wrap operators (`+%` etc.) wrap in all builds. Narrowing/signedness casts
+    are range-checked in debug/`full` and wrap deterministically in release;
+    `as!`/`wrap.[T]` always wrap; `to.[T]` always checks. Float-to-int casts
+    saturate (NaN -> 0), and float `%` is Euclidean with div-by-zero abort and
+    `-lm` linkage.
 13. **Generated C `main`.** The header comment on `levy_main` says a C `main`
     wrapper is generated; codegen emits `int main(...)` that initializes and
     destroys `levy_ctx` and calls `levy_main`. This avoids requiring the
@@ -119,8 +123,8 @@ added to satisfy the headers and link M5 programs.
   approximate.
 - `isize`/`usize` width/ABI on 32-bit targets is unspecified; assumed 64-bit
   for generated C helpers (`INTPTR_MIN/MAX`, `UINTPTR_MAX`).
-- Float `%` behavior is not explicitly defined; currently diagnosed as
-  not-yet-implemented rather than guessed.
+- Float `%` behavior is not explicitly defined in the spec; resolved by author
+  decision as Euclidean modulo with `-lm` linkage and div-by-zero abort.
 
 
 ## Author decisions (decided by author)
@@ -143,13 +147,12 @@ defaults where they conflict.
    `%.17g` (f64) and `%.9g` (f32). Floating formatting updated in codegen;
    composite formatting depends on M6/M7 values (and runtime `str` builder in M16).
 4. **Casts and wrapping — decided by author.** `as` casts trap on loss in
-   debug/`full` mode and wrap deterministically in release; add `to[T](x)`
-   (always checked) and `wrap[T](x)` (always wrapping). Float-to-int saturates,
-   NaN becomes 0. Float `%` follows Euclidean integer `%`. Implemented for
-   primitive numeric/bool casts. Levy's grammar spells type application `.[T]`,
-   so source syntax is `to.[i32](x)` / `wrap.[i32](x)`; `NEEDS-AUTHOR-REVIEW`
-   whether bare `to[T](x)` should also be accepted (it currently parses as index
-   syntax).
+   debug/`full` mode and wrap deterministically in release; `as!` always wraps;
+   `to.[T](x)` always checks and `wrap.[T](x)` always wraps. Float-to-int
+   saturates, NaN becomes 0. Float `%` follows Euclidean integer `%`. The
+   grammar type-application form `to.[T](x)` / `wrap.[T](x)` is adopted; bare
+   `to[T](x)` is not adopted (it remains index syntax). Implemented for
+   primitive numeric/bool casts.
 5. **Contract default by build — decided by author.** Debug defaults to
    `--contracts=full`, release defaults to `--contracts=requires`; explicit flag
    wins. Spec §12.4/§12.7 text was edited to say this; this is the lone content
@@ -171,13 +174,12 @@ defaults where they conflict.
 
 ### NEEDS-AUTHOR-REVIEW
 
-- **`assert` in `prove` mode vs v1 E0809 rejection.** The brief says prove mode
-  should try to prove assertions, while spec §12.4 says v1 must reject
-  `--contracts=prove` with E0809. We keep E0809 in v1 and document the future
-  policy.
-- **Literal fallback outside `i32`.** Brief says untyped literals default to
-  `i32`; we chose deterministic fallback `i32 -> u32 -> i64 -> u64` for values
-  that do not fit `i32` so existing large literals remain expressible.
+- **`assert` in `prove` mode vs v1 E0809 rejection (still deferred to M11/v2
+  verifier).** The brief says prove mode should try to prove assertions, while
+  spec §12.4 says v1 must reject `--contracts=prove` with E0809. We keep E0809
+  in v1 and document the future policy.
+- **Literal fallback outside `i32`** was approved as deterministic
+  `i32 -> u32 -> i64 -> u64`; no longer open.
 
 
 ## Continuation status
