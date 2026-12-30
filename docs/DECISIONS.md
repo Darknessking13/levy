@@ -294,6 +294,17 @@ defaults where they conflict.
   the diagnostic test active without weakening it.
 
 
+## M11 preparatory test fixture retarget (landed)
+
+- `tests/diagnostics/not_implemented/input.levy` and its expected diagnostic
+  were retargeted in a separate preparatory commit from the now-implemented
+  M11 `assert true;` fixture to `thread fn worker() {}`, a genuinely
+  unimplemented later feature (M14 workers) that emits `E1009: not yet
+  implemented (milestone M14): \`thread fn\` workers`. This preserves the
+  diagnostic regression without weakening or skipping it. (M11 also needs the
+  basic refinement alias form from §12.7.1, so M12 refinement types are no
+  longer a suitable not-implemented fixture target.)
+
 ## M10 implementation notes and test fixture retarget (landed)
 
 - `tests/diagnostics/not_implemented/input.levy` and its expected diagnostic

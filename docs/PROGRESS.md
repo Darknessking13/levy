@@ -386,3 +386,10 @@ M10 test result: 80 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
 lexer 7, parser 6, parser-spec 2, levyc 51). Grammar checker: 31 spec blocks,
 25 parsed, 6 known-informative, 0 unexpected failures. M10 run fixtures compile
 and run under both gcc and clang with strict C11 + ASan/UBSan.
+
+### M11 preparatory fixture retarget
+
+`tests/diagnostics/not_implemented` was retargeted in a separate commit from
+the now-implemented M11 `assert true;` fixture to the still-unimplemented M14
+`thread fn` worker declaration, preserving the E1009 regression without
+weakening or skipping it.

@@ -1,3 +1,5 @@
 fn main() {
-    assert true;
+}
+
+thread fn worker() {
 }
