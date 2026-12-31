@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: after M11 contracts, M13 pools, M14 threads, M15 FFI, and M16 standard library (M12, M17–M18 pending).
+Last updated: M0–M16 integrated. M17 and M18 are paused for benchmarking.
 
 ## Baseline (committed M0–M5)
 
@@ -34,7 +34,7 @@ Verification after pass:
   (diag 2, lexer 7, parser 6, parser-spec 2, levyc 17).
 - Generated C still compiles under `-std=c11 -Wall -Wextra -Werror`.
 
-Remaining from author decisions:
+Remaining from author decisions at baseline:
 - Composite Rust-debug formatting (`Point { .. }`, `Circle(..)`, tuples,
   arrays) awaits M6/M7 value codegen and M16 `str` builder.
 - `Sender`/`Receiver` queue split awaits M14.
@@ -52,7 +52,7 @@ Remaining from author decisions:
 | M9 | Done | Optionals/error unions/`?`/`??`/`!`/defer/multi-frame bail, fixtures and abort tests; see M9 notes below. |
 | M10 | Done | Whole-program generic/const-generic specialization queue, generic structs/enums, closures into `[F: fn(...)]` HOFs with capture refs, E0601 escapes, monomorphized IR names. Tests: `run_m10_generics_fixture`, `run_m10_const_generics_fixture`, `run_m10_closures_fixture`, `m10_monomorphized_ir_names`, `m10_sanitized_with_multiple_c_compilers`, and M10 diagnostics fixtures. |
 | M11 | Done | Contract/refinement/purity checker, loop invariants/decreases, `assert`, `spec fn` inlining/erasure, contract table and `LEVY_CHECK` sites, `old` snapshots, `result`/`err`, `ensures_err`, modes off/requires/full, exact violation output, E0801–E0808/E0810/E0811. Tests: `run_m11_contracts_fixture`, `m11_contract_diagnostics`, `m11_examples_12_7_programs`, `m11_contract_mode_matrix`, `m11_binary_mode_tag_inspection`, `m11_spec_fn_erasure_and_generic_contract_table`, `m11_sanitized_with_multiple_c_compilers`. |
-| M12 | Not started | No fragment evaluator/refinement checks; author decidable-fragment policy recorded. |
+| M12 | Done | Exact-width fragment evaluation, refined aliases and destination checks, value-indexed arrays, const-generic substitution, E0804 diagnostics and contract mode tests. See M12 integration notes below. |
 | M13 | Done | `Pool[T]`/`T@` layouts, generational freelist runtime, checked methods/indexing, compile-time interior-ref checks, fixtures/abort/diagnostic tests; see M13 notes below. |
 | M14 | Done | Isolated `thread fn` programs, `spawn`/`spawn_contained`/`wait`/`wait_msg`, mutex/condvar queues with refcounted split `Sender[T]`/`Receiver[T]` endpoints, Flat/cyclic checks, flat serialization of non-fixed values, per-worker mutable-global snapshots, contained abort capture, and strict gcc+clang sanitizer coverage. See M14 notes below. |
 | M15 | Done | `extern fn`, `extern "lib"` blocks/direct declarations, `= "symbol"` renames, `export fn`/`export "c_sym"`, C-ABI boundary diagnostics, ABI wrapper codegen for primitives/structs/arrays/refs/slices/bools/`c_ptr`, `levy_init`/`levy_exit`, `--header`, and link-library flags. Tests: `run_ffi_libc_fixture`, `ffi_header_snapshot`, `ffi_interop_sanitized_with_multiple_c_compilers`, `m15_boundary_types_diagnostic`, `m15_declaration_errors_diagnostic`. |
@@ -438,8 +438,8 @@ weakening or skipping it.
 - Known M11 limits (honest/deferred): `--contracts=prove` remains rejected with
   E0809 until the v2 verifier; contract/refinement diagnostics are compile-time
   checks in all modes but runtime assumptions are only enforced according to the
-  selected mode; `verification`/proof obligations and full static refinement
-  checking await M12; closure and generic edge-case bail paths remain limited
+  selected mode. M12 validates refinement expressions and checks values at
+  runtime. Static proofs are deferred to v2. Closure and generic bail paths remain limited
   to the existing M9/M10 semantics.
 
 ### M11 commands run
@@ -747,8 +747,7 @@ the `ffi_libc` fixture; runtime sources compiled strictly cleanly with both.
   ordinary Levy wrappers for `print`/`println`/`eprintln`, and
   `read_file`/`write_file`/`append_file`/`read_line` mapping status codes to
   `Ok`/`Err(IoErr.*)`. `std::thread` exposes `hardware_threads` and
-  `sleep_ms` through minimal runtime primitives; spawn/queue operations
-  remain gated on M14.
+  `sleep_ms` through minimal runtime primitives; M14 provides spawn and queue operations.
 - `str(args...)` now returns a growable `[+]u8` builder and `format(out,
   args...)` appends directly into an existing `&[+]u8` destination. The
   formatter uses a dynamic builder (`levy_builder` + `levy_dyn_append_bytes`)
@@ -772,11 +771,9 @@ the `ffi_libc` fixture; runtime sources compiled strictly cleanly with both.
 - `tests/codegen/hello/expected.ir` was retargeted in a separate documented
   commit to reflect real `std::io` module lowering; the `codegen_ir_snapshot`
   test still runs the built binary and asserts `hello, Levy!`.
-- Known M16 limits/blockers: `std::thread` owned worker `spawn`/`Thread` and
-  `Queue[T]` await M14; `std::io` uses stdio/errno without a distinct EOF
-  error (EOF `read_line` yields an empty successful buffer); `str`/`format`
-  `pure` attributes await M11 contracts; `std::str`/`arr` query functions are
-  ordinary functions in v1.
+- Known M16 limits: `std::io` uses stdio/errno without a distinct EOF
+  error (EOF `read_line` yields an empty successful buffer). `str`/`format`
+  lack `pure` attributes; `std::str`/`arr` query functions are ordinary functions in v1.
 
 ### M16 commands run
 
@@ -804,3 +801,48 @@ M16 test result: 88 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
 lexer 7, parser 6, parser-spec 2, levyc 59). Grammar checker: 31 spec blocks,
 25 parsed, 6 known-informative, 0 unexpected failures. M16 fixtures compile and
 run under both gcc and clang with strict C11 + ASan/UBSan.
+
+## M12 — Refinement types and value-indexed arrays (integrated with M13–M16)
+
+Implemented fragment validation, exact-width constant evaluation, alias and
+const-generic substitution, and runtime destination checks. Added evaluation
+and E0804 snapshots, a 15-case boundary matrix in all three modes, and a
+generated-C fixture covering wrapping arithmetic and single evaluation of an
+indexed compound assignment. Existing fixtures are unchanged.
+
+Global initializer checks run once in `levy_init`, before the value enters
+the main context. The integration tests exercise global mutations in a
+contained worker, verify that the parent retains its own copy, and call
+`levy_init` twice from C to check that the initializer runs once. Type-level
+`sizeof` accounts for the tagless `T@?` layout and fixed thread/queue handles.
+
+- The M12 branch passed 94 tests before integration.
+- `cargo build -q --workspace` and `cargo build -q --release -p levyc` passed.
+  `target/release/levyc run tests/run/m12_refinements/input.levy --release
+  --contracts=<mode>` matched the fixture in `off`, `requires` and `full`.
+- Integrated `cargo test -q --workspace`: 131 passed, 0 failed, 0 ignored
+  (analysis 10, diag 2, IR 2, lexer 7, parser 6, parser-spec 2, sema 2,
+  levyc 100 including 7 M12 tests).
+- `cargo test -q -p levyc --test m12 sanitized_refinements`: both tests passed.
+  All 18 builds and runs matched expected stdout: GCC and Clang, each in
+  `off`, `requires` and `full`, for the M12 fixture, the worker program, and
+  the C host. For each mode the fixture test saves `levyc check
+  tests/run/m12_refinements/input.levy --emit-c --contracts=<mode>` output
+  as `program.c` and runs this command:
+
+  ```sh
+  "$CC" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -I runtime program.c runtime/levy_rt.c \
+    runtime/levy_contract.c -pthread -lm -o program
+  ./program
+  ```
+
+- The C host test also uses `--header out.h` and `-DLEVY_NO_MAIN host.c`.
+  Both runtime files compiled separately under GCC and Clang with the same
+  strict C11 and sanitizer flags and `-pthread -c`.
+- `python3 tools/check_grammar.py`: 126 rules; 25 of 31 spec blocks parsed,
+  6 known informative, 0 unexpected failures. Documented LALR conflicts remain.
+
+Limits: type-level helper calls require non-generic, non-recursive `pure` or
+`spec` bodies in the fragment; evaluation has a depth guard of 96. `sizeof`
+requires a concrete fixed layout. Proof mode remains reserved for v2 (E0809).

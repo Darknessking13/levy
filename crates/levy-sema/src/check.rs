@@ -141,14 +141,6 @@ struct PatBind {
     node: Option<NodeId>,
 }
 
-#[derive(Clone, Debug)]
-enum GenericBinding {
-    Type { owner: DefId, index: u32, name: String },
-    Const { owner: DefId, index: u32, name: String },
-    ConcreteType(Ty),
-    ConcreteConst(ConstVal),
-}
-
 pub struct Sema {
     loaded: LoadedProgram,
     defs: Vec<Def>,
@@ -174,6 +166,15 @@ pub struct Sema {
     /// Linkage metadata for functions declared inside `extern "lib" { ... }`
     /// blocks (whose member nodes are not top-level AST items).
     fn_linkage_overrides: HashMap<NodeId, FnLinkage>,
+    fragment_bad_reason: Option<&'static str>,
+    resolving_defs: HashSet<DefId>,
+    fragment_depth: usize,
+    fragment_locals: HashMap<String, LocalId>,
+    local_constants: HashMap<LocalId, FragAtom>,
+    fragment_results: Vec<FragmentResult>,
+    struct_instantiations: HashMap<String, Vec<FieldInfo>>,
+    enum_instantiations: HashMap<String, Vec<VariantInfo>>,
+    refinement_inst_cache: HashMap<String, u32>,
 }
 
 pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram {
@@ -197,6 +198,9 @@ pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram 
         diagnostics: s.diagnostics,
         refinements: s.refinements,
         thread_globals: s.computed_thread_globals,
+        fragment_results: s.fragment_results,
+        struct_instantiations: s.struct_instantiations,
+        enum_instantiations: s.enum_instantiations,
     }
 }
 
@@ -243,6 +247,15 @@ impl Sema {
             pool_type_checks: Vec::new(),
             computed_thread_globals: std::collections::HashMap::new(),
             fn_linkage_overrides: HashMap::new(),
+            fragment_bad_reason: None,
+            resolving_defs: HashSet::new(),
+            fragment_depth: 0,
+            fragment_locals: HashMap::new(),
+            local_constants: HashMap::new(),
+            fragment_results: Vec::new(),
+            struct_instantiations: HashMap::new(),
+            enum_instantiations: HashMap::new(),
+            refinement_inst_cache: HashMap::new(),
         }
     }
 
@@ -315,6 +328,7 @@ impl Sema {
         self.check_ffi_boundaries();
         self.check_defaults_and_bodies();
         self.validate_m14_locals();
+        self.validate_all_spec_bodies();
         self.check_refinements();
         self.source_def_count = self.defs.len();
         self.process_instantiations();
@@ -322,6 +336,7 @@ impl Sema {
         // (cloned ASTs resolve new RefinementInfo entries); validate them too
         // now that const/value parameters are concrete. Identical diagnostics
         // are deduplicated by the caller.
+        self.validate_all_spec_bodies();
         self.check_refinements();
         self.check_pool_element_types();
         self.check_contract_error_rules();
@@ -581,12 +596,24 @@ impl Sema {
     fn resolve_generic_params(&mut self) {
         let count = self.defs.len();
         for i in 0..count {
-            let def_id = DefId(i as u32);
-            let module = self.defs[i].module;
-            let nodes = self.def_generic_nodes(def_id);
-            if nodes.is_empty() {
-                continue;
-            }
+            self.resolve_generic_params_for(DefId(i as u32));
+        }
+    }
+
+    fn resolve_generic_params_for(&mut self, def_id: DefId) {
+        let idx = def_id.0 as usize;
+        if idx >= self.defs.len() {
+            return;
+        }
+        if !self.defs[idx].generics.is_empty() {
+            return;
+        }
+        let module = self.defs[idx].module;
+        let nodes = self.def_generic_nodes(def_id);
+        if nodes.is_empty() {
+            return;
+        }
+        {
             let mut names: Vec<(String, GenericBinding, Span)> = Vec::new();
             for (idx, &g) in nodes.iter().enumerate() {
                 let gp = match self.loaded.modules[module].ast.kind(g) {
@@ -610,6 +637,7 @@ impl Sema {
                             owner: def_id,
                             index: idx as u32,
                             name: name.text.clone(),
+                            ty: IntTy::Usize,
                         },
                     ),
                 };
@@ -666,7 +694,7 @@ impl Sema {
             }
             self.allow_fn_type = saved_allow;
             self.generic_scope = saved;
-            self.defs[i].generics = infos;
+            self.defs[idx].generics = infos;
         }
     }
 
@@ -686,10 +714,11 @@ impl Sema {
                     index: idx as u32,
                     name: g.name.clone(),
                 },
-                GenericParamKindInfo::Const { .. } => GenericBinding::Const {
+                GenericParamKindInfo::Const { ty } => GenericBinding::Const {
                     owner: def_id,
                     index: idx as u32,
                     name: g.name.clone(),
+                    ty: ty.strip_refined().as_int().unwrap_or(IntTy::Usize),
                 },
             };
             scope.insert(g.name.clone(), binding);
@@ -1093,37 +1122,42 @@ impl Sema {
         for i in 0..count {
             let id = DefId(i as u32);
             if matches!(self.defs[i].kind, DefKind::Pending) {
-                let module = self.defs[i].module;
-                let node = self.defs[i].node;
-                match self.loaded.modules[module].ast.kind(node).clone() {
-                    NodeKind::Fn(_) => {
-                        if let Some(kind) = self.resolve_fn_sig(id, module, node) {
-                            self.defs[i].kind = kind;
-                        }
-                    }
-                    NodeKind::Struct(_) => {
-                        if let Some(kind) = self.resolve_struct(id, module, node) {
-                            self.defs[i].kind = kind;
-                        }
-                    }
-                    NodeKind::Enum(_) => {
-                        if let Some(kind) = self.resolve_enum(id, module, node) {
-                            self.defs[i].kind = kind;
-                        }
-                    }
-                    NodeKind::TypeAlias(_) => {
-                        let t = self.resolve_alias_def(id);
-                        self.defs[i].kind = DefKind::Alias(t);
-                    }
-                    NodeKind::Global(_) => {
-                        if let Some(kind) = self.resolve_global(module, node) {
-                            self.defs[i].kind = kind;
-                        }
-                    }
-                    _ => {}
-                }
+                self.ensure_def_resolved(id);
             }
         }
+    }
+
+    fn ensure_def_resolved(&mut self, def_id: DefId) {
+        let idx = def_id.0 as usize;
+        if idx >= self.defs.len() {
+            return;
+        }
+        if !matches!(self.defs[idx].kind, DefKind::Pending) {
+            return;
+        }
+        if !self.resolving_defs.insert(def_id) {
+            return;
+        }
+        self.resolve_generic_params_for(def_id);
+        let module = self.defs[idx].module;
+        let node = self.defs[idx].node;
+        let kind = match self.loaded.modules[module].ast.kind(node).clone() {
+            NodeKind::Fn(_) => self.resolve_fn_sig(def_id, module, node).map(|k| (idx, k)),
+            NodeKind::Struct(_) => self.resolve_struct(def_id, module, node).map(|k| (idx, k)),
+            NodeKind::Enum(_) => self.resolve_enum(def_id, module, node).map(|k| (idx, k)),
+            NodeKind::TypeAlias(_) => {
+                let t = self.resolve_alias_def(def_id);
+                Some((idx, DefKind::Alias(t)))
+            }
+            NodeKind::Global(_) => self.resolve_global(module, node).map(|k| (idx, k)),
+            _ => None,
+        };
+        if let Some((slot, k)) = kind {
+            if matches!(self.defs[slot].kind, DefKind::Pending) {
+                self.defs[slot].kind = k;
+            }
+        }
+        self.resolving_defs.remove(&def_id);
     }
 
     fn resolve_struct(&mut self, def_id: DefId, module: usize, node: NodeId) -> Option<DefKind> {
@@ -1604,7 +1638,11 @@ impl Sema {
             }
             TypeNode::ArrayFixed { elem, len } => {
                 let t = self.resolve_type(module, elem);
-                let val = self.eval_const_val(module, len).unwrap_or_else(|| {
+                let evaluated = self.eval_const_val(module, len);
+                if let Some(v) = &evaluated {
+                    self.record_fragment_result(module, "array-length", self.loaded.modules[module].ast.span(len), v);
+                }
+                let val = evaluated.unwrap_or_else(|| {
                     let sp = self.loaded.modules[module].ast.span(len);
                     self.err(
                         "E0804",
@@ -1632,7 +1670,11 @@ impl Sema {
                     SeqKind::GrowShrink => SeqKindTy::GrowShrink,
                     SeqKind::Bounded(None) => SeqKindTy::Bounded(None),
                     SeqKind::Bounded(Some(n)) => {
-                        let val = self.eval_const_val(module, n).unwrap_or_else(|| {
+                        let evaluated = self.eval_const_val(module, n);
+                        if let Some(v) = &evaluated {
+                            self.record_fragment_result(module, "array-bound", self.loaded.modules[module].ast.span(n), v);
+                        }
+                        let val = evaluated.unwrap_or_else(|| {
                             let sp = self.loaded.modules[module].ast.span(n);
                             self.err(
                                 "E0804",
@@ -1705,6 +1747,7 @@ impl Sema {
                     span: pred_span,
                     pred_span,
                     extra_locals: self.type_locals.clone(),
+                    generic_scope: self.generic_scope.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 });
                 Ty::Refined(Box::new(base), rid)
             }
@@ -1714,6 +1757,238 @@ impl Sema {
         };
         self.set_ty(module, node, ty.clone());
         ty
+    }
+
+    // Recheck symbolic lengths after substitution. A valid template can
+    // specialize to a negative length or to division by zero.
+    fn validate_instantiated_lengths(&mut self, ty: &Ty, span: Span) {
+        match ty.strip_refined() {
+            Ty::Array { elem, len } | Ty::ArraySeq { elem, kind: SeqKindTy::Bounded(Some(len)) } => {
+                if !len.has_param() && len.eval().and_then(|n| usize::try_from(n).ok()).is_none() {
+                    self.err("E0804", "array length must be a non-negative compile-time integer fitting `usize`", span);
+                }
+                self.validate_instantiated_lengths(elem, span);
+            }
+            Ty::Ref { inner, .. } | Ty::Slice { inner, .. } | Ty::Optional(inner)
+            | Ty::ArraySeq { elem: inner, .. } => self.validate_instantiated_lengths(inner, span),
+            Ty::Tuple(ts) => {
+                for t in ts { self.validate_instantiated_lengths(t, span); }
+            }
+            Ty::ErrorUnion(ok, err) => {
+                self.validate_instantiated_lengths(ok, span);
+                self.validate_instantiated_lengths(err, span);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn subst_ty_inst(
+        &mut self,
+        ty: &Ty,
+        owner: DefId,
+        args: &[GenericArg],
+    ) -> Ty {
+        match ty {
+            Ty::TypeParam { owner: o, index, name: _ } => {
+                if *o == owner {
+                    if let Some(GenericArg::Type(t)) = args.get(*index as usize) {
+                        return t.clone();
+                    }
+                }
+                ty.clone()
+            }
+            Ty::Refined(base, rid) => {
+                let nb = self.subst_ty_inst(base, owner, args);
+                let nrid = self.instantiate_refinement(*rid, nb.clone(), owner, args);
+                Ty::Refined(Box::new(nb), nrid)
+            }
+            Ty::Ref { is_const, inner } => Ty::Ref {
+                is_const: *is_const,
+                inner: Box::new(self.subst_ty_inst(inner, owner, args)),
+            },
+            Ty::Slice { is_const, inner } => Ty::Slice {
+                is_const: *is_const,
+                inner: Box::new(self.subst_ty_inst(inner, owner, args)),
+            },
+            Ty::Array { elem, len } => Ty::Array {
+                elem: Box::new(self.subst_ty_inst(elem, owner, args)),
+                len: len.subst(owner, args),
+            },
+            Ty::ArraySeq { elem, kind } => Ty::ArraySeq {
+                elem: Box::new(self.subst_ty_inst(elem, owner, args)),
+                kind: match kind {
+                    SeqKindTy::Bounded(Some(n)) => SeqKindTy::Bounded(Some(n.subst(owner, args))),
+                    other => other.clone(),
+                },
+            },
+            Ty::Optional(inner) => Ty::Optional(Box::new(self.subst_ty_inst(inner, owner, args))),
+            Ty::ErrorUnion(ok, err) => Ty::ErrorUnion(
+                Box::new(self.subst_ty_inst(ok, owner, args)),
+                Box::new(self.subst_ty_inst(err, owner, args)),
+            ),
+            Ty::Tuple(ts) => Ty::Tuple(
+                ts.iter().map(|t| self.subst_ty_inst(t, owner, args)).collect(),
+            ),
+            Ty::Struct { def, args: gargs } => Ty::Struct {
+                def: *def,
+                args: gargs
+                    .iter()
+                    .map(|a| subst_generic_arg_inst(self, a, owner, args))
+                    .collect(),
+            },
+            Ty::Enum { def, var_mode, args: gargs } => Ty::Enum {
+                def: *def,
+                var_mode: *var_mode,
+                args: gargs
+                    .iter()
+                    .map(|a| subst_generic_arg_inst(self, a, owner, args))
+                    .collect(),
+            },
+            Ty::Handle(inner) => Ty::Handle(Box::new(self.subst_ty_inst(inner, owner, args))),
+            Ty::Pool(inner) => Ty::Pool(Box::new(self.subst_ty_inst(inner, owner, args))),
+            Ty::Queue(inner) => Ty::Queue(Box::new(self.subst_ty_inst(inner, owner, args))),
+            Ty::Fn { params, ret } => Ty::Fn {
+                params: params
+                    .iter()
+                    .map(|t| self.subst_ty_inst(t, owner, args))
+                    .collect(),
+                ret: Box::new(self.subst_ty_inst(ret, owner, args)),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn instantiate_refinement(
+        &mut self,
+        rid: u32,
+        new_base: Ty,
+        owner: DefId,
+        args: &[GenericArg],
+    ) -> u32 {
+        let Some(info) = self.refinements.get(rid as usize).cloned() else {
+            return rid;
+        };
+        let mut changed = false;
+        for (_, binding) in &info.generic_scope {
+            match binding {
+                GenericBinding::ConcreteConst(cv, _) if cv.has_param() => changed = true,
+                GenericBinding::Const { owner: o, index, .. }
+                | GenericBinding::Type { owner: o, index, .. }
+                    if *o == owner && (*index as usize) < args.len() =>
+                {
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            return rid;
+        }
+        let key = format!("{}:{}:{:?}", rid, owner.0, args);
+        if let Some(&existing) = self.refinement_inst_cache.get(&key) {
+            return existing;
+        }
+        let mut new_scope = Vec::new();
+        for (name, binding) in &info.generic_scope {
+            let nb = match binding {
+                GenericBinding::ConcreteConst(cv, ty) => GenericBinding::ConcreteConst(cv.subst(owner, args), *ty),
+                GenericBinding::Const { owner: o, index, ty, .. } if *o == owner => {
+                    match args.get(*index as usize) {
+                        Some(GenericArg::Const(cv)) => {
+                            GenericBinding::ConcreteConst(cv.clone(), *ty)
+                        }
+                        Some(GenericArg::Type(t)) => GenericBinding::ConcreteType(t.clone()),
+                        None => binding.clone(),
+                    }
+                }
+                GenericBinding::Type { owner: o, index, .. } if *o == owner => {
+                    match args.get(*index as usize) {
+                        Some(GenericArg::Type(t)) => GenericBinding::ConcreteType(t.clone()),
+                        _ => binding.clone(),
+                    }
+                }
+                other => other.clone(),
+            };
+            new_scope.push((name.clone(), nb));
+        }
+        let mut node_map = HashMap::new();
+        let new_pred = self.clone_ast_node(info.module, info.pred, &mut node_map);
+        self.grow_node_tables(info.module);
+        let bound = self.new_local(
+            info.module,
+            None,
+            info.var_name.clone(),
+            new_base.clone(),
+            false,
+            true,
+            info.var_span,
+        );
+        let nrid = self.refinements.len() as u32;
+        self.refinements.push(RefinementInfo {
+            base: new_base,
+            pred: new_pred,
+            module: info.module,
+            bound_local: bound,
+            var_name: info.var_name.clone(),
+            var_span: info.var_span,
+            span: info.span,
+            pred_span: info.pred_span,
+            extra_locals: info.extra_locals.clone(),
+            generic_scope: new_scope,
+        });
+        self.refinement_inst_cache.insert(key, nrid);
+        nrid
+    }
+
+    pub(crate) fn fields_with_args_inst(
+        &mut self,
+        fields: &[FieldInfo],
+        owner: DefId,
+        args: &[GenericArg],
+    ) -> Vec<FieldInfo> {
+        let out: Vec<FieldInfo> = fields
+            .iter()
+            .map(|f| {
+                let mut nf = f.clone();
+                nf.ty = self.subst_ty_inst(&f.ty, owner, args);
+                self.validate_instantiated_lengths(&nf.ty, f.span);
+                nf
+            })
+            .collect();
+        let key = agg_inst_key(owner, args);
+        self.struct_instantiations.entry(key).or_insert_with(|| out.clone());
+        out
+    }
+
+    pub(crate) fn variants_with_args_inst(
+        &mut self,
+        variants: &[VariantInfo],
+        owner: DefId,
+        args: &[GenericArg],
+    ) -> Vec<VariantInfo> {
+        let mut out = Vec::new();
+        for v in variants {
+            let kind = match &v.kind {
+                VariantKindInfo::Unit => VariantKindInfo::Unit,
+                VariantKindInfo::Tuple(ts) => VariantKindInfo::Tuple(
+                    ts.iter().map(|t| self.subst_ty_inst(t, owner, args)).collect(),
+                ),
+                VariantKindInfo::Struct(fs) => VariantKindInfo::Struct(
+                    fs.iter()
+                        .map(|f| {
+                            let mut nf = f.clone();
+                            nf.ty = self.subst_ty_inst(&f.ty, owner, args);
+                            self.validate_instantiated_lengths(&nf.ty, f.span);
+                            nf
+                        })
+                        .collect(),
+                ),
+            };
+            out.push(VariantInfo { name: v.name.clone(), kind, span: v.span });
+        }
+        let key = agg_inst_key(owner, args);
+        self.enum_instantiations.entry(key).or_insert_with(|| out.clone());
+        out
     }
 
     fn resolve_type_path(
@@ -1733,7 +2008,7 @@ impl Sema {
                         Ty::TypeParam { owner, index, name }
                     }
                     GenericBinding::ConcreteType(t) => return t,
-                    GenericBinding::ConcreteConst(v) => {
+                    GenericBinding::ConcreteConst(v, _) => {
                         self.err(
                             "E1004",
                             format!("`{}` is a const generic argument, not a type", v),
@@ -1805,6 +2080,14 @@ impl Sema {
             Some(id) => id,
             None => return Ty::Error,
         };
+        if matches!(
+            self.loaded.modules[self.defs[def_id.0 as usize].module]
+                .ast
+                .kind(self.defs[def_id.0 as usize].node),
+            NodeKind::Struct(_) | NodeKind::Enum(_)
+        ) {
+            self.ensure_def_resolved(def_id);
+        }
         if let Some(n) = node {
             self.set_res(module, n, Resolution::Def(def_id));
         }
@@ -1852,7 +2135,9 @@ impl Sema {
         let kind_is_alias = matches!(self.defs[def_id.0 as usize].kind, DefKind::Alias(_));
         if kind_is_alias {
             let template = self.resolve_alias_def(def_id);
-            return subst_ty(&template, def_id, &resolved_args);
+            let ty = self.subst_ty_inst(&template, def_id, &resolved_args);
+            self.validate_instantiated_lengths(&ty, span);
+            return ty;
         }
         match self.loaded.modules[self.defs[def_id.0 as usize].module]
             .ast
@@ -1862,7 +2147,7 @@ impl Sema {
             NodeKind::Enum(_) => Ty::Enum { def: def_id, var_mode, args: resolved_args },
             NodeKind::TypeAlias(_) => {
                 let template = self.resolve_alias_def(def_id);
-                subst_ty(&template, def_id, &resolved_args)
+                self.subst_ty_inst(&template, def_id, &resolved_args)
             }
             _ => {
                 self.err(
@@ -1905,17 +2190,47 @@ impl Sema {
                 NodeKind::TypeArg(TypeArgKind::Const(e)) => {
                     match expected {
                         Some(GenericParamKindInfo::Const { .. }) | None => {
-                            let v = match self.eval_const_val(module, e) {
+                            let expected_ty = match expected {
+                                Some(GenericParamKindInfo::Const { ty }) => Some(ty.clone()),
+                                _ => None,
+                            };
+                            let mut evaluated_ty = None;
+                            let mut val = None;
+                            if let Some(et) = &expected_ty {
+                                if let Some((cv, ty)) = self.eval_const_val_expected(module, e, et) {
+                                    evaluated_ty = Some(ty);
+                                    val = Some(cv);
+                                }
+                            }
+                            if val.is_none() {
+                                val = self.eval_const_val(module, e);
+                            }
+                            let v = match val {
                                 Some(v) => match v.eval() {
                                     Some(n) => {
-                                        if n < 0 {
+                                        if n < 0 && !expected_ty.as_ref().and_then(Ty::as_int).is_some_and(|i| i.is_signed()) {
                                             let sp = self.loaded.modules[module].ast.span(e);
                                             self.err(
                                                 "E0804",
                                                 "const generic argument cannot be negative",
                                                 sp,
                                             );
+                                        } else if let Some(GenericParamKindInfo::Const { ty }) = expected {
+                                            if let Some(decl) = ty.strip_refined().as_int() {
+                                                if !decl.fits(n) {
+                                                    let sp = self.loaded.modules[module].ast.span(e);
+                                                    self.err(
+                                                        "E0804",
+                                                        format!(
+                                                            "const generic argument does not fit in `{}`",
+                                                            decl.name()
+                                                        ),
+                                                        sp,
+                                                    );
+                                                }
+                                            }
                                         }
+                                        let _ = &evaluated_ty;
                                         ConstVal::Lit(n)
                                     }
                                     None if v.has_param() => v,
@@ -1939,6 +2254,14 @@ impl Sema {
                                     ConstVal::Lit(0)
                                 }
                             };
+                            if matches!(v, ConstVal::Lit(_)) {
+                                self.record_fragment_result(
+                                    module,
+                                    "const-argument",
+                                    self.loaded.modules[module].ast.span(e),
+                                    &v,
+                                );
+                            }
                             out.push(GenericArg::Const(v));
                         }
                         Some(GenericParamKindInfo::Type { .. }) => {
@@ -2084,79 +2407,7 @@ impl Sema {
     }
 
     pub(crate) fn eval_const_val(&mut self, module: usize, node: NodeId) -> Option<ConstVal> {
-        if let Some(v) = self.module_infos[module].node_consts.get(node.0 as usize).and_then(|x| x.clone()) {
-            return Some(v);
-        }
-        let kind = self.loaded.modules[module].ast.kind(node).clone();
-        let val = match kind {
-            NodeKind::Expr(ExprKind::IntLit { value, .. }) => {
-                if value <= i64::MAX as u64 {
-                    Some(ConstVal::Lit(value as i64))
-                } else {
-                    None
-                }
-            }
-            NodeKind::Expr(ExprKind::CharLit(v)) => Some(ConstVal::Lit(v as i64)),
-            NodeKind::Expr(ExprKind::Unary { op, expr }) => {
-                let inner = self.eval_const_val(module, expr)?;
-                let un = ConstVal::Unary { op, expr: Box::new(inner) };
-                Some(un.eval().map(ConstVal::Lit).unwrap_or(un))
-            }
-            NodeKind::Expr(ExprKind::Binary { op, lhs, rhs, .. }) => {
-                let a = self.eval_const_val(module, lhs)?;
-                let b = self.eval_const_val(module, rhs)?;
-                let bin = ConstVal::Binary {
-                    op,
-                    lhs: Box::new(a),
-                    rhs: Box::new(b),
-                };
-                Some(bin.eval().map(ConstVal::Lit).unwrap_or(bin))
-            }
-            NodeKind::Expr(ExprKind::Path { qual, .. }) if qual.len() == 1 => {
-                let name = &qual[0].text;
-                if let Some(binding) = self.generic_scope.get(name).cloned() {
-                    match binding {
-                        GenericBinding::Const { owner, index, name } => {
-                            Some(ConstVal::param(owner, index, name))
-                        }
-                        GenericBinding::ConcreteConst(v) => Some(v),
-                        GenericBinding::Type { .. } | GenericBinding::ConcreteType(_) => None,
-                    }
-                } else {
-                    let found = self.module_scopes[module].own.get(name).copied().or_else(|| {
-                        match self.module_scopes[module].imported_items.get(name) {
-                            Some(ScopeItem::Def(id)) => Some(*id),
-                            _ => None,
-                        }
-                    });
-                    if let Some(def_id) = found {
-                        if let DefKind::Global(g) = self.defs[def_id.0 as usize].kind.clone() {
-                            if g.kind == BindingKind::Const {
-                                if let Some(init) = g.init {
-                                    let gm = self.defs[def_id.0 as usize].module;
-                                    self.eval_const_val(gm, init)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-        if let Some(v) = &val {
-            if (node.0 as usize) < self.module_infos[module].node_consts.len() {
-                self.module_infos[module].node_consts[node.0 as usize] = Some(v.clone());
-            }
-        }
-        val
+        self.eval_const_val_m12(module, node)
     }
 
     // ------------------------------------------------------------------
@@ -2657,9 +2908,6 @@ impl Sema {
                 if fn_info.purity == Purity::Pure {
                     s.check_pure_fn_escapes(module, node, body, &fn_info.params);
                 }
-                if fn_info.purity == Purity::Spec {
-                    s.validate_spec_fn_body(module, body);
-                }
                 if !matches!(fn_info.ret, Ty::Unit | Ty::Never)
                     && body_ty != Ty::Unit
                     && !s.can_coerce(&body_ty, &fn_info.ret)
@@ -2936,6 +3184,18 @@ impl Sema {
 
 }
 
+fn subst_generic_arg_inst(
+    s: &mut Sema,
+    arg: &GenericArg,
+    owner: DefId,
+    args: &[GenericArg],
+) -> GenericArg {
+    match arg {
+        GenericArg::Type(t) => GenericArg::Type(s.subst_ty_inst(t, owner, args)),
+        GenericArg::Const(c) => GenericArg::Const(c.subst(owner, args)),
+    }
+}
+
 fn node_of_type(
     module: usize,
     loaded: &LoadedProgram,
@@ -2948,6 +3208,8 @@ fn node_of_type(
 }
 
 include!("check_expr.rs");
+
+include!("check_fragment.rs");
 
 include!("check_contracts.rs");
 

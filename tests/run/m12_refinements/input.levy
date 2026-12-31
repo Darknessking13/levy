@@ -1,0 +1,35 @@
+import std::io;
+
+const MAX: u8 = 255;
+const ENABLED: bool = true;
+pure fn positive(n: i32) -> bool { return n > 0; }
+spec fn small(n: i32) -> bool { return n < 10; }
+type Pos = { x: i32 | ENABLED && positive(x) };
+type Digit = { d: Pos | small(d) };
+type Alias = Digit;
+type Wrapped = { x: i8 | x + 1 == -128 };
+type Minimum = { x: i8 | x / -1 == -128 && x % -1 == 0 };
+type Pair = [i32; MAX + 3];
+type Nonempty = { a: Pair | len(a) > 0 && a.len == 2 };
+struct Box { n: Alias }
+
+fn pick[T, const N: usize](a: [T; N]) -> T requires N > 0 { return a[0]; }
+fn bounded[const N: i32](n: { x: i32 | x < N }) -> Digit { return n; }
+fn index() -> i32 { io::println("index"); return 0; }
+fn main() {
+    let high: Wrapped = 127;
+    let low: Minimum = -128;
+    const count: usize = 2;
+    let repeated: [Digit; count] = [1; count];
+    let empty: [i32; 0] = [];
+    const init: Alias = 2;
+    var b = Box { n: init };
+    b.n += 1;
+    let a: Nonempty = [b.n, 4];
+    let x = pick(a);
+    let y = pick.[i32, const 1 + 1](a);
+    var digits: [Digit; 2] = [1, 2];
+    digits[index()] += 1;
+    let z: Digit = bounded.[const 8](x + y);
+    io::println(str(x, ",", y, ",", z, ",", digits[0]));
+}

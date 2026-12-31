@@ -1,0 +1,13 @@
+array-length: BYTE + 2 = 1
+array-length: -SIGNED - 2 = 127
+array-length: WIDE + 3 = 2
+array-length: -7 % 3 = 2
+array-length: BYTE >> 9 = 127
+array-length: 3 = 3
+array-length: sizeof([i32; 3]) = 12
+array-length: increment(double(3)) = 7
+array-length: min(9, max(3, 4)) = 4
+array-length: 0 = 0
+array-length: N = N
+array-length: len(a) = N
+const-argument: 2 + 1 = 3

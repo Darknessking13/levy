@@ -93,56 +93,86 @@ impl FloatTy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ConstVal {
-    Lit(i64),
-    Param { owner: DefId, index: u32, name: String },
-    Unary { op: UnaryOp, expr: Box<ConstVal> },
-    Binary { op: BinOp, lhs: Box<ConstVal>, rhs: Box<ConstVal> },
+    /// A concrete integer value. `i128` represents every exact-width Levy
+    /// integer including `u64::MAX`/`usize::MAX`.
+    Lit(i128),
+    Param { owner: DefId, index: u32, name: String, ty: IntTy },
+    Unary { op: UnaryOp, ty: IntTy, expr: Box<ConstVal> },
+    Binary { op: BinOp, ty: IntTy, lhs: Box<ConstVal>, rhs: Box<ConstVal> },
+    MinMax { is_max: bool, ty: IntTy, lhs: Box<ConstVal>, rhs: Box<ConstVal> },
 }
 
 impl ConstVal {
-    pub fn lit(v: i64) -> Self { ConstVal::Lit(v) }
+    pub fn lit(v: i128) -> Self { ConstVal::Lit(v) }
     pub fn param(owner: DefId, index: u32, name: impl Into<String>) -> Self {
-        ConstVal::Param { owner, index, name: name.into() }
+        Self::param_typed(owner, index, name, IntTy::Usize)
     }
-    pub fn as_i64(&self) -> Option<i64> { self.eval() }
-    pub fn eval(&self) -> Option<i64> {
+    pub fn param_typed(owner: DefId, index: u32, name: impl Into<String>, ty: IntTy) -> Self {
+        ConstVal::Param { owner, index, name: name.into(), ty }
+    }
+    pub fn unary(op: UnaryOp, ty: IntTy, expr: ConstVal) -> Self {
+        let raw = ConstVal::Unary { op, ty, expr: Box::new(expr) };
+        raw.eval().map(Self::Lit).unwrap_or(raw)
+    }
+    pub fn binary(op: BinOp, ty: IntTy, lhs: ConstVal, rhs: ConstVal) -> Self {
+        let raw = ConstVal::Binary {
+            op,
+            ty,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        };
+        raw.eval().map(Self::Lit).unwrap_or(raw)
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        self.eval().and_then(|v| i64::try_from(v).ok())
+    }
+    pub fn as_i128(&self) -> Option<i128> { self.eval() }
+    /// Evaluate this type-level constant with v1 exact-width two's-complement
+    /// arithmetic (see `fragment.rs`). Returns `None` if it still contains a
+    /// symbolic `const` generic parameter or is not an integer expression.
+    pub fn eval(&self) -> Option<i128> {
+        use crate::fragment::{eval_binary, eval_unary, FragInt, FragValue};
+        let to_frag = |ty: IntTy, v: i128| FragValue::Int(FragInt::from_i128(ty, v));
+        let from_frag = |v: FragValue| match v {
+            FragValue::Int(i) => Some(i.to_i128()),
+            FragValue::Bool(_) => None,
+        };
         match self {
             ConstVal::Lit(v) => Some(*v),
             ConstVal::Param { .. } => None,
-            ConstVal::Unary { op, expr } => {
+            ConstVal::Unary { op, ty, expr } => {
                 let v = expr.eval()?;
-                match op {
-                    UnaryOp::Neg => v.checked_neg(),
-                    UnaryOp::BitNot => Some(!v),
-                    _ => None,
-                }
+                let r = eval_unary(*op, to_frag(*ty, v)).ok()?;
+                from_frag(r)
             }
-            ConstVal::Binary { op, lhs, rhs } => {
+            ConstVal::Binary { op, ty, lhs, rhs } => {
                 let a = lhs.eval()?;
                 let b = rhs.eval()?;
-                match op {
-                    BinOp::Add => a.checked_add(b),
-                    BinOp::Sub => a.checked_sub(b),
-                    BinOp::Mul => a.checked_mul(b),
-                    BinOp::Div => if b == 0 { None } else { a.checked_div(b) },
-                    BinOp::Rem => if b == 0 { None } else { a.checked_rem(b) },
-                    BinOp::Shl => a.checked_shl(b as u32),
-                    BinOp::Shr => a.checked_shr(b as u32),
-                    BinOp::BitAnd => Some(a & b),
-                    BinOp::BitOr => Some(a | b),
-                    BinOp::BitXor => Some(a ^ b),
-                    _ => None,
-                }
+                let r = eval_binary(*op, to_frag(*ty, a), to_frag(*ty, b)).ok()?;
+                from_frag(r)
+            }
+            ConstVal::MinMax { is_max, ty, lhs, rhs } => {
+                let a = lhs.eval()?;
+                let b = rhs.eval()?;
+                let fa = FragInt::from_i128(*ty, a);
+                let fb = FragInt::from_i128(*ty, b);
+                let pick_a = if ty.is_signed() {
+                    if *is_max { fa.to_i128() >= fb.to_i128() } else { fa.to_i128() <= fb.to_i128() }
+                } else {
+                    if *is_max { fa.raw() >= fb.raw() } else { fa.raw() <= fb.raw() }
+                };
+                Some(if pick_a { a } else { b })
             }
         }
     }
-    pub fn is_symbolic(&self) -> bool { self.eval().is_none() && !matches!(self, ConstVal::Param { .. }) || matches!(self, ConstVal::Param { .. }) }
+    pub fn is_symbolic(&self) -> bool { self.eval().is_none() }
     pub fn has_param(&self) -> bool {
         match self {
             ConstVal::Param { .. } => true,
             ConstVal::Lit(_) => false,
             ConstVal::Unary { expr, .. } => expr.has_param(),
             ConstVal::Binary { lhs, rhs, .. } => lhs.has_param() || rhs.has_param(),
+            ConstVal::MinMax { lhs, rhs, .. } => lhs.has_param() || rhs.has_param(),
         }
     }
     pub fn subst(&self, owner: DefId, args: &[GenericArg]) -> ConstVal {
@@ -156,16 +186,52 @@ impl ConstVal {
                 }
                 self.clone()
             }
-            ConstVal::Unary { op, expr } => {
+            ConstVal::Unary { op, ty, expr } => {
                 let e = expr.subst(owner, args);
-                let folded = ConstVal::Unary { op: *op, expr: Box::new(e.clone()) };
-                folded.eval().map(ConstVal::Lit).unwrap_or(folded)
+                ConstVal::Unary { op: *op, ty: *ty, expr: Box::new(e) }
+                    .eval()
+                    .map(ConstVal::Lit)
+                    .unwrap_or_else(|| ConstVal::Unary {
+                        op: *op,
+                        ty: *ty,
+                        expr: Box::new(expr.subst(owner, args)),
+                    })
             }
-            ConstVal::Binary { op, lhs, rhs } => {
+            ConstVal::Binary { op, ty, lhs, rhs } => {
                 let l = lhs.subst(owner, args);
                 let r = rhs.subst(owner, args);
-                let folded = ConstVal::Binary { op: *op, lhs: Box::new(l), rhs: Box::new(r) };
-                folded.eval().map(ConstVal::Lit).unwrap_or(folded)
+                ConstVal::Binary {
+                    op: *op,
+                    ty: *ty,
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(r.clone()),
+                }
+                .eval()
+                .map(ConstVal::Lit)
+                .unwrap_or(ConstVal::Binary {
+                    op: *op,
+                    ty: *ty,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                })
+            }
+            ConstVal::MinMax { is_max, ty, lhs, rhs } => {
+                let l = lhs.subst(owner, args);
+                let r = rhs.subst(owner, args);
+                ConstVal::MinMax {
+                    is_max: *is_max,
+                    ty: *ty,
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(r.clone()),
+                }
+                .eval()
+                .map(ConstVal::Lit)
+                .unwrap_or(ConstVal::MinMax {
+                    is_max: *is_max,
+                    ty: *ty,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                })
             }
         }
     }
@@ -176,8 +242,11 @@ impl std::fmt::Display for ConstVal {
         match self {
             ConstVal::Lit(v) => write!(f, "{}", v),
             ConstVal::Param { name, .. } => write!(f, "{}", name),
-            ConstVal::Unary { op, expr } => write!(f, "({:?} {})", op, expr),
-            ConstVal::Binary { op, lhs, rhs } => write!(f, "({} {} {})", lhs, op.symbol(), rhs),
+            ConstVal::Unary { op, expr, .. } => write!(f, "({:?} {})", op, expr),
+            ConstVal::Binary { op, lhs, rhs, .. } => write!(f, "({} {} {})", lhs, op.symbol(), rhs),
+            ConstVal::MinMax { is_max, lhs, rhs, .. } => {
+                write!(f, "{}({}, {})", if *is_max { "max" } else { "min" }, lhs, rhs)
+            }
         }
     }
 }
@@ -561,6 +630,14 @@ pub enum Resolution {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum GenericBinding {
+    Type { owner: DefId, index: u32, name: String },
+    Const { owner: DefId, index: u32, name: String, ty: IntTy },
+    ConcreteType(Ty),
+    ConcreteConst(ConstVal, IntTy),
+}
+
+#[derive(Clone, Debug)]
 pub struct RefinementInfo {
     pub base: Ty,
     pub pred: NodeId,
@@ -572,6 +649,10 @@ pub struct RefinementInfo {
     pub pred_span: Span,
     /// Value-parameter locals visible at the type's declaration point.
     pub extra_locals: Vec<(String, LocalId)>,
+    /// Generic bindings visible at the type's declaration point (const
+    /// generic parameters used by the predicate, or concrete values after
+    /// monomorphization).
+    pub(crate) generic_scope: Vec<(String, GenericBinding)>,
 }
 
 #[derive(Clone, Debug)]
@@ -611,6 +692,21 @@ pub struct CheckedProgram {
     /// Mutable globals transitively referenced by each `thread fn` (keyed by
     /// function DefId). Used by IR/codegen to snapshot each worker's copy.
     pub thread_globals: std::collections::HashMap<u32, Vec<u32>>,
+    pub fragment_results: Vec<FragmentResult>,
+    /// Specialized generic struct field types (with concrete refinement
+    /// descriptor ids) keyed by `(def, generic args)`.
+    pub struct_instantiations: std::collections::HashMap<String, Vec<FieldInfo>>,
+    /// Specialized generic enum variant types keyed by `(def, generic args)`.
+    pub enum_instantiations: std::collections::HashMap<String, Vec<VariantInfo>>,
+}
+
+/// Deterministic record of a compile-time type-level fragment evaluation.
+#[derive(Clone, Debug)]
+pub struct FragmentResult {
+    pub module: usize,
+    pub kind: &'static str,
+    pub span: Span,
+    pub value: String,
 }
 
 impl CheckedProgram {
@@ -636,6 +732,28 @@ impl CheckedProgram {
 
     pub fn node_const(&self, module: usize, node: NodeId) -> Option<&ConstVal> {
         self.modules.get(module)?.node_consts.get(node.0 as usize)?.as_ref()
+    }
+
+    pub fn struct_fields(&self, def: DefId, args: &[GenericArg]) -> Vec<FieldInfo> {
+        let key = agg_inst_key(def, args);
+        if let Some(fs) = self.struct_instantiations.get(&key) {
+            return fs.clone();
+        }
+        match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+            Some(DefKind::Struct(info)) => fields_with_args(&info.fields, def, args),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn enum_variants(&self, def: DefId, args: &[GenericArg]) -> Vec<VariantInfo> {
+        let key = agg_inst_key(def, args);
+        if let Some(vs) = self.enum_instantiations.get(&key) {
+            return vs.clone();
+        }
+        match self.defs.get(def.0 as usize).map(|d| &d.kind) {
+            Some(DefKind::Enum(info)) => variants_with_args(&info.variants, def, args),
+            _ => Vec::new(),
+        }
     }
 
     pub fn generic_args(&self, module: usize, node: NodeId) -> Option<&[GenericArg]> {
@@ -824,6 +942,10 @@ pub fn subst_ty(ty: &Ty, owner: DefId, args: &[GenericArg]) -> Ty {
     }
 }
 
+pub fn agg_inst_key(def: DefId, args: &[GenericArg]) -> String {
+    format!("{}:{:?}", def.0, args)
+}
+
 pub fn fields_with_args(fields: &[FieldInfo], owner: DefId, args: &[GenericArg]) -> Vec<FieldInfo> {
     fields
         .iter()
@@ -878,10 +1000,11 @@ pub fn fn_bound_of_ty(defs: &[Def], ty: &Ty) -> Option<Ty> {
                                 index: i as u32,
                                 name: g.name.clone(),
                             }),
-                            GenericParamKindInfo::Const { .. } => GenericArg::Const(ConstVal::param(
+                            GenericParamKindInfo::Const { ty } => GenericArg::Const(ConstVal::param_typed(
                                 *owner,
                                 i as u32,
                                 g.name.clone(),
+                                ty.strip_refined().as_int().unwrap_or(IntTy::Usize),
                             )),
                         })
                         .collect();

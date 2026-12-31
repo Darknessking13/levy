@@ -1,0 +1,47 @@
+error[E0804]: array length cannot be negative
+ --> input.levy:5:22
+  |
+5 | type Negative = [u8; -1];
+  |                      ^
+  |
+
+error[E0804]: array length is not a compile-time constant from the decidable fragment
+ --> input.levy:6:34
+  |
+6 | fn runtime(n: i32) { var a: [u8; n]; }
+  |                                  ^
+  |
+
+error[E0804]: refinement predicate is outside the decidable fragment
+ --> input.levy:1:23
+  |
+1 | type Bad = { x: i32 | x / (2 - 2) > 0 };
+  |                       ^^^^^^^^^^ denominator is not a compile-time non-zero constant
+  |
+  = note: allowed: integer arithmetic, comparisons, boolean logic, `len`, `sizeof`, and non-recursive `pure`/`spec` calls (§12.5.1)
+  = help: mark the helper `spec fn` and restrict it to the fragment, or move the check into a `requires` clause
+
+error[E0804]: refinement predicate is outside the decidable fragment
+ --> input.levy:2:25
+  |
+2 | type Quant = { x: i32 | forall i in 0..1 : x > i };
+  |                         ^^^^^^^^^^^^^^^^^^^^^^^^ quantifiers are not allowed in the type-level decidable fragment
+  |
+  = note: allowed: integer arithmetic, comparisons, boolean logic, `len`, `sizeof`, and non-recursive `pure`/`spec` calls (§12.5.1)
+  = help: mark the helper `spec fn` and restrict it to the fragment, or move the check into a `requires` clause
+
+error[E0804]: refinement predicate is outside the decidable fragment
+ --> input.levy:3:29
+  |
+3 | type Nonlinear = { x: i32 | x * x > 0 };
+  |                             ^^^^^ nonlinear arithmetic is not allowed in the decidable fragment
+  |
+  = note: allowed: integer arithmetic, comparisons, boolean logic, `len`, `sizeof`, and non-recursive `pure`/`spec` calls (§12.5.1)
+  = help: mark the helper `spec fn` and restrict it to the fragment, or move the check into a `requires` clause
+
+error[E0804]: refinement predicate must have type `bool`, found `i32`
+ --> input.levy:4:26
+  |
+4 | type Number = { x: i32 | x + 1 };
+  |                          ^
+  |

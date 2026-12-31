@@ -1,0 +1,7 @@
+type Bad = { x: i32 | x / (2 - 2) > 0 };
+type Quant = { x: i32 | forall i in 0..1 : x > i };
+type Nonlinear = { x: i32 | x * x > 0 };
+type Number = { x: i32 | x + 1 };
+type Negative = [u8; -1];
+fn runtime(n: i32) { var a: [u8; n]; }
+fn main() {}

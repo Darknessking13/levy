@@ -167,8 +167,7 @@ defaults where they conflict.
    v2 verifier exists. Marked `NEEDS-AUTHOR-REVIEW` for interaction with E0809.
 8. **Decidable type-level fragment — decided by author.** Linear integer
    arithmetic, comparisons, boolean connectives, `len`, `min`/`max`, constants;
-   reject nonlinear terms in types with a clear diagnostic. To be implemented
-   with M12.
+   reject nonlinear terms in types with a clear diagnostic. Implemented in M12.
 9. **M0–M5 baseline verified before changes:** `cargo test --workspace` passed
    all 30 tests (diag 2, lexer 7, parser 6, parser-spec 2, levyc 13). Logged in
    `docs/PROGRESS.md`.
@@ -621,3 +620,23 @@ skipping it.
 - `runtime/levy_rt.c` keeps the M14/M15 pthread/Windows/setjmp preamble plus
   M16's std primitives and dynamic byte append. Sanitizer fixture commands link
   with `-pthread -lm`.
+
+## M12 — Refinements and value-indexed arrays
+
+- Reuse the expression parser. Sema validates the narrower §12.5 fragment in
+  every contract mode. Following author decision 8, allow `min`/`max` and
+  linear multiplication; reject nonlinear products and variable shifts.
+  Division and remainder require a compile-time nonzero divisor.
+- Keep exact-width integer operations in `levy-sema/src/fragment.rs`. Retain
+  symbolic bounds until substitution, then check that lengths fit `usize`.
+  Fixed arrays admit zero elements. A local runtime name shadows an outer
+  constant even when that makes the bound invalid.
+- Refined aliases share the base layout. Check nested predicates from the
+  base outward. Save the stored value for assignment checks so an index with
+  side effects runs once. Check global values during `levy_init`, so both C
+  hosts and Levy executables evaluate each initializer exactly once.
+- §3.12 supersedes the M11 blame convention: every active refinement failure
+  reports `refinement`. Check parameters in declaration order before `requires`;
+  `full` also checks bindings, assignments, fields and returns. `off` disables
+  runtime refinement checks. Wrapping arithmetic in generated predicates leaves ordinary
+  debug assertions and contracts under their existing overflow policy.

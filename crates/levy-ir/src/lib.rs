@@ -452,7 +452,7 @@ pub enum IrStmt {
         span: Span,
     },
     Loop { body: IrBlock, span: Span },
-    AssignPlace { place: IrPlace, op: AssignOp, rhs: IrExpr, span: Span },
+    AssignPlace { place: IrPlace, op: AssignOp, rhs: IrExpr, saved_value: Option<u32>, span: Span },
     Break { span: Span },
     Continue { span: Span },
     Defer { id: u32, body: IrBlock, span: Span },
@@ -539,6 +539,8 @@ pub enum IrExprKind {
     Move(Box<IrExpr>),
     Unary { op: UnaryOp, expr: Box<IrExpr> },
     Binary { op: BinOp, lhs: Box<IrExpr>, rhs: Box<IrExpr> },
+    /// Type-level/contract `min(a, b)` / `max(a, b)` intrinsic.
+    MinMax { is_max: bool, lhs: Box<IrExpr>, rhs: Box<IrExpr> },
     Cast { expr: Box<IrExpr>, from: IrType, to: IrType, mode: CastMode },
     Call { def_id: u32, args: Vec<IrExpr>, dst_stack: Option<u32> },
     Builtin { kind: BuiltinKind, args: Vec<IrExpr>, stack: u32 },
@@ -833,6 +835,12 @@ fn dump_expr_inline(e: &IrExpr) -> String {
             op.symbol(),
             dump_expr_inline(rhs)
         ),
+        IrExprKind::MinMax { is_max, lhs, rhs } => format!(
+            "{}({}, {})",
+            if *is_max { "max" } else { "min" },
+            dump_expr_inline(lhs),
+            dump_expr_inline(rhs)
+        ),
         IrExprKind::Cast { expr, to, mode, .. } => format!(
             "(cast{:?} {} -> {:?})",
             mode,
@@ -1023,6 +1031,7 @@ struct Lower<'a> {
     building: HashSet<AggKey>,
     failed: bool,
     current_fn_node: u32,
+    in_refinement: bool,
     current_ret_ty: Option<Ty>,
     added_locals: HashSet<u32>,
     next_synthetic_local: u32,
@@ -1092,6 +1101,7 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         building: HashSet::new(),
         failed: false,
         current_fn_node: u32::MAX,
+        in_refinement: false,
         current_ret_ty: None,
         added_locals: HashSet::new(),
         next_synthetic_local: checked.locals.len() as u32,
@@ -1136,6 +1146,7 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         let DefKind::Global(info) = def.kind else { continue };
         let Some(ty) = info.ty.clone() else { continue };
         l.current_fn_node = def.node.0;
+        l.current_fn_name = "levy_init".to_string();
         l.current_temp_stack = 0;
         l.current_ret_ty = None;
         l.dest_stack = None;
@@ -1144,7 +1155,9 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
         let Some(ity) = l.ir_type(&ty, span) else { l.failed = false; continue; };
         let init = match info.init {
             Some(n) => {
-                let r = l.lower_expr_as(def.module, n, &ty);
+                let r = l.lower_expr_as(def.module, n, &ty).and_then(|value| {
+                    l.wrap_refined_value(def.module, value, &ty, &info.name, span)
+                });
                 l.failed = false;
                 r
             }
@@ -1449,14 +1462,14 @@ impl<'a> Lower<'a> {
             }
             Ty::Array { elem, len } => {
                 let et = self.ir_type(elem, span)?;
-                let n = len.as_i64().unwrap_or(0).max(0) as u64;
+                let n = self.array_length(len, span)?;
                 self.intern_array(et, n, span)
             }
             Ty::ArraySeq { elem, kind } => {
                 let et = self.ir_type(elem, span)?;
                 match kind {
                     levy_sema::types::SeqKindTy::Bounded(Some(cap)) => {
-                        let capv = cap.as_i64().unwrap_or(0).max(0) as u64;
+                        let capv = self.array_length(cap, span)?;
                         self.intern_bounded(et, capv, span)
                     }
                     levy_sema::types::SeqKindTy::Frozen => {
@@ -1554,7 +1567,7 @@ impl<'a> Lower<'a> {
             },
         });
         let mut field_tys = Vec::new();
-        for f in &levy_sema::types::fields_with_args(&info.fields, def_id, args) {
+        for f in &self.checked.struct_fields(def_id, args) {
             let Some(ity) = self.ir_type(&f.ty, f.span) else {
                 self.building.remove(&key);
                 return None;
@@ -1660,7 +1673,7 @@ impl<'a> Lower<'a> {
         let payload_offset = tag_size;
         let mut variants = Vec::new();
         let mut max_payload = 0u64;
-        let variants_sub = levy_sema::types::variants_with_args(&info.variants, def_id, args);
+        let variants_sub = self.checked.enum_variants(def_id, args);
         for v in &variants_sub {
             let mut field_tys: Vec<(String, IrType)> = Vec::new();
             match &v.kind {
@@ -1722,6 +1735,15 @@ impl<'a> Lower<'a> {
         };
         self.building.remove(&key);
         Some(IrType::Agg(idx))
+    }
+
+    fn array_length(&mut self, len: &levy_sema::ConstVal, span: Span) -> Option<u64> {
+        let n = len.eval().and_then(|n| u64::try_from(n).ok());
+        if n.is_none() {
+            self.failed = true;
+            self.diags.push(Diagnostic::error("E0804", "array length is not a non-negative compile-time constant", span));
+        }
+        n
     }
 
     fn intern_array(&mut self, elem: IrType, len: u64, span: Span) -> Option<IrType> {
@@ -2087,8 +2109,11 @@ impl<'a> Lower<'a> {
         }
         // Parameter refinements, in declaration order.
         for p in &info.params {
-            if let Ty::Refined(_, rid) = &p.ty {
-                let (cond, text, _, _cspan) = match self.lower_refinement_pred(*rid, p.local) {
+            for rid in Self::refinement_ids(&p.ty) {
+                if !self.refinement_available(rid) {
+                    continue;
+                }
+                let (cond, text, _, _cspan) = match self.lower_refinement_pred(rid, p.local) {
                     Some(x) => x,
                     None => return None,
                 };
@@ -2244,8 +2269,11 @@ impl<'a> Lower<'a> {
                 levy_ast::ContractKind::Requires => {}
             }
         }
-        if let Some(rid) = ret_refinement {
-            if let Some(dest) = self.cur_result_local {
+        for rid in Self::refinement_ids(&info.ret) {
+            if !self.refinement_available(rid) {
+                // Externally declared return predicates are checked by the
+                // defining boundary when available.
+            } else if let Some(dest) = self.cur_result_local {
                 let (cond, text, _m, _cspan) = match self.lower_refinement_pred_named(rid, LocalId(dest), "result") {
                     Some(x) => x,
                     None => return None,
@@ -2473,6 +2501,7 @@ impl<'a> Lower<'a> {
         if let Ty::Optional(to_inner) = to_s {
             if !matches!(from_s, Ty::Optional(_)) {
                 let inner_expr = self.coerce_to(module, e, from, to_inner, span)?;
+                let inner_expr = self.wrap_refined_value(module, inner_expr, to_inner, "value", span)?;
                 let target_ty = self.ir_type(to, span)?;
                 let agg = match target_ty {
                     IrType::Agg(i) => i,
@@ -2488,6 +2517,7 @@ impl<'a> Lower<'a> {
         if let Ty::ErrorUnion(ok, _err) = to_s {
             if !matches!(from_s, Ty::ErrorUnion(..)) {
                 let ok_expr = self.coerce_to(module, e, from, ok, span)?;
+                let ok_expr = self.wrap_refined_value(module, ok_expr, ok, "value", span)?;
                 let target_ty = self.ir_type(to, span)?;
                 let agg = match target_ty {
                     IrType::Agg(i) => i,
@@ -2537,7 +2567,7 @@ impl<'a> Lower<'a> {
     fn const_int(&self, module: usize, node: levy_ast::NodeId) -> Option<i64> {
         if let Some(v) = self.checked.node_const(module, node) {
             if let Some(n) = v.eval() {
-                return Some(n);
+                return i64::try_from(n).ok();
             }
         }
         let ast = &self.checked.loaded.modules[module].ast;
@@ -2608,7 +2638,7 @@ impl<'a> Lower<'a> {
         match &loopc.end {
             BceEnd::Const(n) => {
                 if let Ty::Array { len, .. } = base_ty.strip_refined() {
-                    *n <= len.as_i64().unwrap_or(0).max(0) as u64
+                    *n <= len.eval().and_then(|v| u64::try_from(v).ok()).unwrap_or(0)
                 } else {
                     false
                 }
@@ -2782,13 +2812,52 @@ impl<'a> Lower<'a> {
         let saved_map = std::mem::take(&mut self.local_remap);
         self.local_remap.insert(info.bound_local, dest_local.0);
         let pred_ty = self.checked.node_ty(info.module, info.pred).clone();
+        let saved = std::mem::replace(&mut self.in_refinement, true);
         let expr = self.lower_expr(info.module, info.pred);
+        self.in_refinement = saved;
         self.local_remap = saved_map;
         let expr = expr?;
         let span = info.span;
         let expr = self.coerce_to(info.module, expr, &pred_ty, &Ty::Bool, span)?;
         let text = self.rename_ident_in_source_span(info.module, info.pred_span, &info.var_name, dest_name);
         Some((expr, text, info.module, span))
+    }
+
+    // A refinement of an alias must enforce the entire chain, base first.
+    fn refinement_ids(mut ty: &Ty) -> Vec<u32> {
+        let mut ids = Vec::new();
+        while let Ty::Refined(base, rid) = ty {
+            ids.push(*rid);
+            ty = base;
+        }
+        ids.reverse();
+        ids
+    }
+
+    fn wrap_refined_value(
+        &mut self, module: usize, mut value: IrExpr,
+        target: &Ty, dest_name: &str, span: Span,
+    ) -> Option<IrExpr> {
+        for rid in Self::refinement_ids(target) {
+            value = self.wrap_refined_expr(module, value, rid, dest_name, span)?;
+        }
+        Some(value)
+    }
+
+    fn refinement_available(&self, rid: u32) -> bool {
+        let Some(info) = self.checked.refinements.get(rid as usize) else {
+            return false;
+        };
+        for (_, lid) in &info.extra_locals {
+            if let Some(l) = self.checked.locals.get(lid.0 as usize) {
+                if let Some(fnode) = l.fn_node {
+                    if fnode.0 != self.current_fn_node {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn wrap_refined_expr(
@@ -2799,6 +2868,9 @@ impl<'a> Lower<'a> {
         dest_name: &str,
         span: Span,
     ) -> Option<IrExpr> {
+        if !self.refinement_available(rid) {
+            return Some(value);
+        }
         let val_ty = value.ty;
         let tmp = self.new_synthetic_local(val_ty, &format!("__ref_{}", dest_name), span);
         let (cond, text, _m, _cspan) = self.lower_refinement_pred_named(rid, LocalId(tmp), dest_name)?;
@@ -2934,7 +3006,7 @@ impl<'a> Lower<'a> {
     ) -> Option<IrExpr> {
         let def = self.checked.def(def).clone();
         let levy_sema::types::DefKind::Fn(f) = def.kind.clone() else { return None };
-        if f.purity != Purity::Spec {
+        if f.purity != Purity::Spec && !(self.in_refinement && f.purity == Purity::Pure) {
             return None;
         }
         let spec_mod = def.module;
@@ -3184,7 +3256,7 @@ impl<'a> Lower<'a> {
         };
         let span = ast.span(sid);
         match sk {
-            levy_ast::StmtKind::Let { kind, pat, init, .. } => {
+            levy_ast::StmtKind::Let { kind, pat, init, ty, .. } => {
                 let resolution = self.checked.resolution(module, pat);
                 if let Resolution::Local(local) = resolution {
                     let lty = self.checked.local(local).ty.clone();
@@ -3218,8 +3290,9 @@ impl<'a> Lower<'a> {
                     let init_ir = init_ir.map(|e| self.mark_moved_expr(e));
                     let _ = (kind, ity);
                     out.push(IrStmt::Let { local: local.0, init: init_ir, span });
-                    if let Ty::Refined(_, rid) = &lty {
-                        let rid = *rid;
+                    if init.is_none() { return; }
+                    for rid in Self::refinement_ids(&lty) {
+                        if !self.refinement_available(rid) { continue; }
                         match self.lower_refinement_pred(rid, local) {
                             Some((cond, text, _, _)) => {
                                 let id = self.add_contract(
@@ -3248,11 +3321,12 @@ impl<'a> Lower<'a> {
                         return;
                     }
                 };
-                let init_ir = match self.lower_expr(module, init_node) {
+                let init_ty = self.checked.node_ty(module, ty.unwrap_or(init_node)).clone();
+                let init_ir = match self.lower_expr_as(module, init_node, &init_ty)
+                    .and_then(|value| self.wrap_refined_value(module, value, &init_ty, "_", span)) {
                     Some(x) => x,
                     None => return,
                 };
-                let init_ty = self.checked.node_ty(module, init_node).clone();
                 let init_ir_ty = init_ir.ty;
                 let tmp_id = self.new_synthetic_local(init_ir_ty, "letpat", span);
                 out.push(IrStmt::Let { local: tmp_id, init: Some(init_ir), span });
@@ -3279,8 +3353,8 @@ impl<'a> Lower<'a> {
                         let Some(r) = r else { return };
                         let r = self.mark_moved_expr(r);
                         out.push(IrStmt::Assign { local: local.0, op, rhs: r, span });
-                        if let Ty::Refined(_, rid) = &lty {
-                            let rid = *rid;
+                        for rid in Self::refinement_ids(&lty) {
+                            if !self.refinement_available(rid) { continue; }
                             match self.lower_refinement_pred(rid, local) {
                                 Some((cond, text, _, _)) => {
                                     let id = self.add_contract(
@@ -3305,14 +3379,17 @@ impl<'a> Lower<'a> {
                 let Some(place) = self.lower_place(module, lhs) else { return };
                 let Some(r) = self.lower_expr_as(module, rhs, &lhs_ty) else { return };
                 let r = self.mark_moved_expr(r);
-                out.push(IrStmt::AssignPlace { place, op, rhs: r, span });
-                if let Ty::Refined(_, rid) = &lhs_ty {
-                    let rid = *rid;
-                    let dest_name = self.contract_text(module, lhs);
-                    let Some(val_ir) = self.lower_expr(module, lhs) else { return };
-                    let val_ty = val_ir.ty;
-                    let tmp = self.new_synthetic_local(val_ty, &format!("__ref_{}", dest_name), span);
-                    out.push(IrStmt::Let { local: tmp, init: Some(val_ir), span });
+                // Keep the computed value, never re-evaluate the destination
+                // (in particular an index expression can have side effects).
+                let ids = Self::refinement_ids(&lhs_ty);
+                let saved_value = (!ids.is_empty()).then(|| {
+                    self.new_synthetic_local(place.ty(), "__ref_store", span)
+                });
+                out.push(IrStmt::AssignPlace { place, op, rhs: r, saved_value, span });
+                let Some(tmp) = saved_value else { return };
+                let dest_name = self.contract_text(module, lhs);
+                for rid in ids {
+                    if !self.refinement_available(rid) { continue; }
                     match self.lower_refinement_pred_named(rid, LocalId(tmp), &dest_name) {
                         Some((cond, text, _, _)) => {
                             let id = self.add_contract(
@@ -3428,12 +3505,12 @@ impl<'a> Lower<'a> {
                     // Struct destructuring `let S { x, y } = value;`.
                     if let (levy_ast::PatternSub::Struct { fields, .. }, Ty::Struct { def, args: sargs }) = (&sub, ty.strip_refined()) {
                         let defc = self.checked.def(*def).clone();
-                        if let DefKind::Struct(info) = defc.kind {
+                        if let DefKind::Struct(_info) = defc.kind {
                             let base_ir_ty = base.ty;
                             let Some(agg_ty) = self.ir_type(ty, pspan) else { return };
                             let fields_ir: Vec<IrField> = self.agg_fields(agg_ty).map(|f| f.to_vec()).unwrap_or_default();
                             let _ = base_ir_ty;
-                            let flds = levy_sema::types::fields_with_args(&info.fields, *def, sargs);
+                            let flds = self.checked.struct_fields(*def, sargs);
                             for &fpnode in fields {
                                 let fpv = match self.checked.loaded.modules[module].ast.kind(fpnode).clone() {
                                     levy_ast::NodeKind::FieldPat(f) => f,
@@ -3608,7 +3685,7 @@ impl<'a> Lower<'a> {
                             if name.text == "len" {
                                 let base_ty = self.checked.node_ty(module, *base).clone();
                                 if let Ty::Array { len, .. } = base_ty.strip_refined() {
-                                    BceEnd::Const(len.as_i64().unwrap_or(0).max(0) as u64)
+                                    BceEnd::Const(len.eval().and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
                                 } else if let levy_ast::ExprKind::Path { qual, .. } = ast.expr(*base) {
                                     if qual.len() == 1 {
                                         if let Resolution::Local(l) = self.checked.resolution(module, *base) {
@@ -3895,9 +3972,15 @@ impl<'a> Lower<'a> {
                     };
                     IrExprKind::EnumLit { agg, variant, fields: Vec::new() }
                 }
-                Resolution::Def(defid) => {
-                    if matches!(self.checked.def(defid).kind, DefKind::Global(_)) {
-                        IrExprKind::Global { def_id: defid.0 }
+                Resolution::Def(id) => {
+                    let def = self.checked.def(id);
+                    if let DefKind::Global(g) = &def.kind {
+                        if g.kind == levy_ast::BindingKind::Const && ty == IrType::Bool {
+                            if let Some(v) = self.checked.node_const(module, node).and_then(|c| c.eval()) {
+                                return Some(IrExpr { kind: IrExprKind::Bool(v != 0), ty, span });
+                            }
+                        }
+                        IrExprKind::Global { def_id: id.0 }
                     } else {
                         self.not_impl("M5", "constant values in generated code", span);
                         return None;
@@ -4013,13 +4096,33 @@ impl<'a> Lower<'a> {
                         });
                     }
                 }
+                // `min(a, b)` / `max(a, b)` intrinsic.
+                if let levy_ast::ExprKind::Path { qual, .. } = &callee_ast {
+                    if qual.len() == 1
+                        && matches!(qual[0].text.as_str(), "min" | "max")
+                        && args.len() == 2
+                        && !matches!(res, Resolution::Local(_) | Resolution::Def(_))
+                    {
+                        let lhs = self.lower_expr(module, args[0])?;
+                        let rhs = self.lower_expr(module, args[1])?;
+                        return Some(IrExpr {
+                            kind: IrExprKind::MinMax {
+                                is_max: qual[0].text == "max",
+                                lhs: Box::new(lhs),
+                                rhs: Box::new(rhs),
+                            },
+                            ty,
+                            span,
+                        });
+                    }
+                }
                 // `spec fn` calls are inlined into contract/assert expressions.
                 if let Resolution::Def(def) = res {
                     let mono = self.checked.mono_info(module, node).cloned();
                     let call_def = mono.as_ref().map(|m| m.def).unwrap_or(def);
                     let is_spec = matches!(
                         self.checked.def(call_def).kind,
-                        DefKind::Fn(ref f) if f.purity == Purity::Spec
+                        DefKind::Fn(ref f) if f.purity == Purity::Spec || (self.in_refinement && f.purity == Purity::Pure)
                     );
                     if is_spec {
                         let out = self.inline_spec_call(
@@ -4372,8 +4475,8 @@ impl<'a> Lower<'a> {
                             _ => Vec::new(),
                         };
                         let payload_tys: Vec<Ty> = match self.checked.def(def).kind.clone() {
-                            DefKind::Enum(info) => {
-                                let vs = levy_sema::types::variants_with_args(&info.variants, def, &eargs);
+                            DefKind::Enum(_info) => {
+                                let vs = self.checked.enum_variants(def, &eargs);
                                 match vs.get(variant as usize).map(|v| &v.kind) {
                                     Some(levy_sema::types::VariantKindInfo::Tuple(ts)) => ts.clone(),
                                     _ => Vec::new(),
@@ -4384,7 +4487,9 @@ impl<'a> Lower<'a> {
                         let mut iargs = Vec::new();
                         for (i, a) in args.iter().enumerate() {
                             let e = if let Some(pt) = payload_tys.get(i) {
-                                self.lower_expr_as(module, *a, pt)?
+                                let v = self.lower_expr_as(module, *a, pt)?;
+                                let aspan = self.checked.loaded.modules[module].ast.span(*a);
+                                self.wrap_refined_value(module, v, pt, &i.to_string(), aspan)?
                             } else {
                                 self.lower_expr(module, *a)?
                             };
@@ -4588,7 +4693,11 @@ impl<'a> Lower<'a> {
                                 _ => Ty::Error,
                             };
                             let v = match args.first() {
-                                Some(a) => self.lower_expr_as(module, *a, &inner_ty)?,
+                                Some(a) => {
+                                    let x = self.lower_expr_as(module, *a, &inner_ty)?;
+                                    let aspan = self.checked.loaded.modules[module].ast.span(*a);
+                                    self.wrap_refined_value(module, x, &inner_ty, "value", aspan)?
+                                }
                                 None => self.zero_expr(IrType::Unit, span),
                             };
                             let agg = match ty {
@@ -4612,7 +4721,11 @@ impl<'a> Lower<'a> {
                                 _ => (Ty::Error, true),
                             };
                             let v = match args.first() {
-                                Some(a) => self.lower_expr_as(module, *a, &want_ty)?,
+                                Some(a) => {
+                                    let x = self.lower_expr_as(module, *a, &want_ty)?;
+                                    let aspan = self.checked.loaded.modules[module].ast.span(*a);
+                                    self.wrap_refined_value(module, x, &want_ty, "value", aspan)?
+                                }
                                 None => self.zero_expr(IrType::Unit, span),
                             };
                             let agg = match ty {
@@ -4898,7 +5011,10 @@ impl<'a> Lower<'a> {
                     };
                     for (i, &e) in elems.iter().enumerate() {
                         if let Some(et) = elem_tys.get(i) {
-                            fs.push(self.lower_expr_as(module, e, et)?);
+                            let v = self.lower_expr_as(module, e, et)?;
+                            let dname = format!("{}", i);
+                            let espan = self.checked.loaded.modules[module].ast.span(e);
+                            fs.push(self.wrap_refined_value(module, v, et, &dname, espan)?);
                         } else {
                             fs.push(self.lower_expr(module, e)?);
                         }
@@ -5307,7 +5423,8 @@ impl<'a> Lower<'a> {
                 for &it in items {
                     let v = self.lower_expr_as(module, it, &elem_sema)?;
                     let v = self.mark_moved_expr(v);
-                    fields.push(v);
+                    let ispan = self.checked.loaded.modules[module].ast.span(it);
+                    fields.push(self.wrap_refined_value(module, v, &elem_sema, "element", ispan)?);
                 }
                 let base = IrExpr {
                     kind: IrExprKind::ArrayLit { agg: arr_agg, elems: fields },
@@ -5342,7 +5459,8 @@ impl<'a> Lower<'a> {
                 for &it in items {
                     let v = self.lower_expr_as(module, it, &elem_sema)?;
                     let v = self.mark_moved_expr(v);
-                    vals.push(v);
+                    let ispan = self.checked.loaded.modules[module].ast.span(it);
+                    vals.push(self.wrap_refined_value(module, v, &elem_sema, "element", ispan)?);
                 }
                 if is_dyn {
                     Some(IrExprKind::DynArrayLit { agg, elems: vals, stack })
@@ -5352,6 +5470,8 @@ impl<'a> Lower<'a> {
             }
             levy_ast::ArrayElems::Repeat(value, count) => {
                 let v = self.lower_expr_as(module, *value, &elem_sema)?;
+                let vspan = self.checked.loaded.modules[module].ast.span(*value);
+                let v = self.wrap_refined_value(module, v, &elem_sema, "element", vspan)?;
                 let n = self.const_int(module, *count).unwrap_or(0).max(0) as u64;
                 if is_dyn {
                     Some(IrExprKind::DynArrayRepeat { agg, value: Box::new(v), count: n, stack })
@@ -5368,7 +5488,7 @@ impl<'a> Lower<'a> {
         node: levy_ast::NodeId,
         _qual: &[levy_ast::Name],
         fields: &[levy_ast::NodeId],
-        rest: bool,
+        _rest: bool,
         node_ty: &Ty,
         ty: IrType,
         span: Span,
@@ -5392,7 +5512,7 @@ impl<'a> Lower<'a> {
             Ty::Struct { def, args: sargs } => {
                 let defc = self.checked.def(*def).clone();
                 let module_def = defc.module;
-                let info = match defc.kind {
+                let _info = match defc.kind {
                     DefKind::Struct(s) => s,
                     _ => return None,
                 };
@@ -5400,33 +5520,21 @@ impl<'a> Lower<'a> {
                     IrType::Agg(i) => i,
                     _ => return None,
                 };
-                let flds = levy_sema::types::fields_with_args(&info.fields, *def, sargs);
+                let flds = self.checked.struct_fields(*def, sargs);
                 let mut vals = Vec::new();
                 for f in &flds {
                     let field_ir_ty = self.ir_type(&f.ty, f.span)?;
-                    let v = if let Some(&vnode) = explicit.get(&f.name) {
-                        let mut v = self.lower_expr_as(module, vnode, &f.ty)?;
-                        if let Ty::Refined(_, rid) = &f.ty {
-                            let rid = *rid;
-                            let fspan = self.checked.loaded.modules[module].ast.span(vnode);
-                            v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
-                        }
-                        v
+                    let (source, v, fspan) = if let Some(&vnode) = explicit.get(&f.name) {
+                        (module, self.lower_expr_as(module, vnode, &f.ty)?,
+                         self.checked.loaded.modules[module].ast.span(vnode))
                     } else if let Some(default) = f.default {
-                        let mut v = self.lower_expr(module_def, default)?;
-                        if let Ty::Refined(_, rid) = &f.ty {
-                            let rid = *rid;
-                            let fspan = self.checked.loaded.modules[module_def].ast.span(default);
-                            v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
-                        }
-                        v
-                    } else if rest {
-                        self.zero_expr(field_ir_ty, span)
+                        (module_def, self.lower_expr_as(module_def, default, &f.ty)?,
+                         self.checked.loaded.modules[module_def].ast.span(default))
                     } else {
-                        self.zero_expr(field_ir_ty, span)
+                        (module, self.zero_expr(field_ir_ty, span), span)
                     };
                     let v = self.mark_moved_expr(v);
-                    vals.push(v);
+                    vals.push(self.wrap_refined_value(source, v, &f.ty, &f.name, fspan)?);
                 }
                 Some(IrExprKind::AggregateLit { agg, fields: vals })
             }
@@ -5437,12 +5545,12 @@ impl<'a> Lower<'a> {
                 };
                 let defc = self.checked.def(*def).clone();
                 let module_def = defc.module;
-                let info = match defc.kind {
+                let _info = match defc.kind {
                     DefKind::Enum(e) => e,
                     _ => return None,
                 };
                 let vi = variant as usize;
-                let variants = levy_sema::types::variants_with_args(&info.variants, *def, eargs);
+                let variants = self.checked.enum_variants(*def, eargs);
                 let fs = match variants.get(vi).map(|v| &v.kind) {
                     Some(levy_sema::types::VariantKindInfo::Struct(fs)) => fs.clone(),
                     _ => Vec::new(),
@@ -5455,23 +5563,18 @@ impl<'a> Lower<'a> {
                 for f in &fs {
                     let field_ir_ty = self.ir_type(&f.ty, f.span)?;
                     if let Some(&vnode) = explicit.get(&f.name) {
-                        let mut v = self.lower_expr_as(module, vnode, &f.ty)?;
-                        if let Ty::Refined(_, rid) = &f.ty {
-                            let rid = *rid;
-                            let fspan = self.checked.loaded.modules[module].ast.span(vnode);
-                            v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
-                        }
+                        let v = self.lower_expr_as(module, vnode, &f.ty)?;
+                        let fspan = self.checked.loaded.modules[module].ast.span(vnode);
+                        let v = self.wrap_refined_value(module, v, &f.ty, &f.name, fspan)?;
                         vals.push(v);
                     } else if let Some(default) = f.default {
-                        let mut v = self.lower_expr(module_def, default)?;
-                        if let Ty::Refined(_, rid) = &f.ty {
-                            let rid = *rid;
-                            let fspan = self.checked.loaded.modules[module_def].ast.span(default);
-                            v = self.wrap_refined_expr(module, v, rid, &f.name, fspan)?;
-                        }
+                        let v = self.lower_expr(module_def, default)?;
+                        let fspan = self.checked.loaded.modules[module_def].ast.span(default);
+                        let v = self.wrap_refined_value(module_def, v, &f.ty, &f.name, fspan)?;
                         vals.push(v);
                     } else {
-                        vals.push(self.zero_expr(field_ir_ty, span));
+                        let v = self.zero_expr(field_ir_ty, span);
+                        vals.push(self.wrap_refined_value(module, v, &f.ty, &f.name, span)?);
                     }
                 }
                 Some(IrExprKind::EnumLit { agg, variant, fields: vals })

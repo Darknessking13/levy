@@ -57,7 +57,12 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
     };
     match kind {
         StmtKind::Let { kind: bkind, pat, ty, init, span } => {
-            let annotated = ty.map(|t| self.resolve_type_pub(ctx.module, t));
+            let annotated = ty.map(|t| {
+                let saved = self.enter_fragment_scope(ctx);
+                let ty = self.resolve_type_pub(ctx.module, t);
+                self.fragment_locals = saved;
+                ty
+            });
             let init_ty = init.map(|i| {
                 let t = self.check_expr(ctx, i, annotated.clone());
                 let t = self.finalize_pub(ctx.module, i, &t);
@@ -106,8 +111,15 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
             let is_const = bkind == BindingKind::Const;
             let mut binds = Vec::new();
             self.collect_let_pattern(ctx, pat, &bind_ty, mutable, is_const, &mut binds, span);
+            let atom = if is_const && binds.len() == 1 {
+                let saved = self.enter_fragment_scope(ctx);
+                let atom = init.and_then(|i| self.frag_analyze_const(ctx.module, i, Some(&bind_ty)).ok()?.atom);
+                self.fragment_locals = saved;
+                atom
+            } else { None };
             for b in binds {
-                self.insert_local(ctx, &b.name, b.ty, mutable, is_const, b.span, b.node);
+                let id = self.insert_local(ctx, &b.name, b.ty, mutable, is_const, b.span, b.node);
+                if let Some(v) = &atom { self.local_constants.insert(id, v.clone()); }
             }
             if init.is_none() && annotated.is_some() && mutable {
                 // `var x: T;` is allowed if T has a default (M6 type defaults).
@@ -283,7 +295,7 @@ fn collect_let_pattern(
                     DefKind::Struct(s) => s,
                     _ => return,
                 };
-                let subst_fields = fields_with_args(&info.fields, def, &sargs);
+                let subst_fields = self.fields_with_args_inst(&info.fields, def, &sargs);
                 let mut seen: Vec<String> = Vec::new();
                 for &fp in fields {
                     let fpv = match self.loaded.modules[module].ast.kind(fp).clone() {
@@ -989,7 +1001,7 @@ fn check_array_lit(
         _ => None,
     };
     let bounded_cap = match expected.as_ref().map(|t| t.strip_refined()) {
-        Some(Ty::ArraySeq { kind: SeqKindTy::Bounded(Some(cap)), .. }) => cap.as_i64().map(|v| v.max(0) as u64),
+        Some(Ty::ArraySeq { kind: SeqKindTy::Bounded(Some(cap)), .. }) => cap.eval().and_then(|v| u64::try_from(v).ok()).or(Some(0)),
         _ => None,
     };
     let mut elem_ty = exp_elem;
@@ -1048,7 +1060,7 @@ fn check_array_lit(
                 Some(Ty::Slice { is_const, .. }) => {
                     Ty::Slice { is_const: *is_const, inner: Box::new(elem) }
                 }
-                _ => Ty::Array { elem: Box::new(elem), len: ConstVal::Lit(items.len() as i64) },
+                _ => Ty::Array { elem: Box::new(elem), len: ConstVal::Lit(items.len() as i128) },
             };
             if matches!(ty, Ty::ArraySeq { .. }) && (ctx.contract.is_some() || ctx.in_assert) {
                 self.check_contract_alloc_purity(ctx, "array", span);
@@ -1061,8 +1073,12 @@ fn check_array_lit(
             let t = self.finalize_pub(module, *value, &t);
             self.reject_escaping_callable(module, *value, &t, "an array value");
             self.check_implicit_copy(module, *value, &t);
-            let _ = self.check_expr(ctx, *count, Some(Ty::Int(IntTy::Usize)));
+            let saved = self.enter_fragment_scope(ctx);
             let const_val = self.eval_const_val(module, *count);
+            self.fragment_locals = saved;
+            if let Some(v) = &const_val {
+                self.record_fragment_result(module, "array-repeat", self.span_of(module, *count), v);
+            }
             let len_val = match const_val {
                 Some(v) => match v.eval() {
                     Some(n) => {
@@ -1079,7 +1095,7 @@ fn check_array_lit(
                 },
                 None => {
                     self.err_pub(
-                        "E1001",
+                        "E0804",
                         "array repeat count is not a compile-time constant from the decidable fragment",
                         self.span_of(module, *count),
                     );
@@ -1100,6 +1116,12 @@ fn check_array_lit(
                     }
                 }
             }
+            let t = if let Some(et) = elem_ty {
+                if !self.coerce_pub(ctx, *value, &t, &et) {
+                    self.mismatch(self.span_of(module, *value), &et, &t);
+                }
+                et
+            } else { t };
             let ty = match expected.as_ref().map(|t| t.strip_refined()) {
                 Some(Ty::ArraySeq { kind, .. }) => {
                     Ty::ArraySeq { elem: Box::new(t), kind: kind.clone() }
@@ -1567,21 +1589,15 @@ fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], spa
     if qual.len() == 1 {
         if let Some(binding) = self.generic_scope.get(&qual[0].text).cloned() {
             match binding {
-                GenericBinding::Const { owner, index, .. } => {
-                    let ty = match self.defs.get(owner.0 as usize).and_then(|d| d.generics.get(index as usize)) {
-                        Some(g) => match &g.kind {
-                            GenericParamKindInfo::Const { ty } => ty.clone(),
-                            _ => Ty::Int(IntTy::Usize),
-                        },
-                        None => Ty::Int(IntTy::Usize),
-                    };
+                GenericBinding::Const { ty, .. } => {
+                    let ty = Ty::Int(ty);
                     let _ = self.eval_const_val(module, node);
                     self.set_expr_ty(module, node, ty.clone());
                     return ty;
                 }
-                GenericBinding::ConcreteConst(_) => {
+                GenericBinding::ConcreteConst(_, ty) => {
                     let _ = self.eval_const_val(module, node);
-                    let ty = Ty::Int(IntTy::Usize);
+                    let ty = Ty::Int(ty);
                     self.set_expr_ty(module, node, ty.clone());
                     return ty;
                 }
@@ -1652,7 +1668,29 @@ fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], spa
             let d = self.def_clone(def);
             match d.kind {
                 DefKind::Global(g) => {
-                    let ty = g.ty.unwrap_or(Ty::Error);
+                    let g_for_const = if g.kind == BindingKind::Const { g.init } else { None };
+                    let ty = g.ty.clone().unwrap_or(Ty::Error);
+                    if let Some(init) = g_for_const {
+                        if matches!(ty.strip_refined(), Ty::Bool) {
+                            if let Ok(FragAnalysis { atom: Some(FragAtom::Bool(b)), .. }) =
+                                self.frag_analyze_const(d.module, init, Some(&ty))
+                            {
+                                self.module_infos[module].node_consts[node.0 as usize] = Some(ConstVal::Lit(b as i128));
+                            }
+                        }
+                        if matches!(ty.strip_refined(), Ty::Int(_)) {
+                            let def_module = d.module;
+                            let cv = self
+                                .eval_const_val_expected(def_module, init, &ty)
+                                .map(|(cv, _)| cv)
+                                .or_else(|| self.eval_const_val(def_module, init));
+                            if let Some(cv) = cv {
+                                if (node.0 as usize) < self.module_infos[module].node_consts.len() {
+                                    self.module_infos[module].node_consts[node.0 as usize] = Some(cv);
+                                }
+                            }
+                        }
+                    }
                     self.set_expr_ty(module, node, ty.clone());
                     ty
                 }
@@ -1964,7 +2002,7 @@ fn check_struct_lit(
     } else {
         self.bindings_to_args(def_id, &bindings)
     };
-    let field_infos = fields_with_args(&template_fields, def_id, &final_args);
+    let field_infos = self.fields_with_args_inst(&template_fields, def_id, &final_args);
     for (fname, value_node, vt) in &checked_vals {
         let Some(finfo) = field_infos.iter().find(|x| x.name == *fname) else { continue };
         self.check_implicit_copy(module, *value_node, &finfo.ty);
@@ -2109,7 +2147,7 @@ fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Na
                     return Ty::Error;
                 }
             };
-            let fields = fields_with_args(&info.fields, *def, args);
+            let fields = self.fields_with_args_inst(&info.fields, *def, args);
             match fields.iter().find(|f| f.name == name.text) {
                 Some(f) => f.ty.clone(),
                 None => {
@@ -2167,6 +2205,81 @@ fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Na
     ty
 }
 
+fn check_minmax_call(
+    &mut self,
+    ctx: &mut FnCtx,
+    args: &[NodeId],
+    expected: &Option<Ty>,
+    span: Span,
+    is_min: bool,
+) -> Ty {
+    let module = ctx.module;
+    let name = if is_min { "min" } else { "max" };
+    let hint = expected.as_ref().filter(|t| t.is_int()).cloned();
+    let lit0 = self.is_literalish(module, args[0]);
+    let lit1 = self.is_literalish(module, args[1]);
+    let (t0, t1) = if lit0 && !lit1 {
+        let t1 = self.check_expr(ctx, args[1], hint.clone());
+        let t1 = self.finalize_pub(module, args[1], &t1);
+        let h = if t1.is_int() { Some(t1.clone()) } else { hint.clone() };
+        let t0 = self.check_expr(ctx, args[0], h.clone());
+        let t0 = self.finalize_pub(module, args[0], &t0);
+        (t0, t1)
+    } else if lit1 && !lit0 {
+        let t0 = self.check_expr(ctx, args[0], hint.clone());
+        let t0 = self.finalize_pub(module, args[0], &t0);
+        let h = if t0.is_int() { Some(t0.clone()) } else { hint.clone() };
+        let t1 = self.check_expr(ctx, args[1], h.clone());
+        let t1 = self.finalize_pub(module, args[1], &t1);
+        (t0, t1)
+    } else {
+        let t0 = self.check_expr(ctx, args[0], hint.clone());
+        let t0 = self.finalize_pub(module, args[0], &t0);
+        let h = hint.clone().or_else(|| if t0.is_int() { Some(t0.clone()) } else { None });
+        let t1 = self.check_expr(ctx, args[1], h.clone());
+        let t1 = self.finalize_pub(module, args[1], &t1);
+        (t0, t1)
+    };
+    if !t0.is_int() && !t0.is_error() {
+        self.err_pub(
+            "E1004",
+            format!("`{}` expects integer arguments, found `{}`", name, self.ty_str(&t0)),
+            self.span_of(module, args[0]),
+        );
+    }
+    if !t1.is_int() && !t1.is_error() {
+        self.err_pub(
+            "E1004",
+            format!("`{}` expects integer arguments, found `{}`", name, self.ty_str(&t1)),
+            self.span_of(module, args[1]),
+        );
+    }
+    let a = t0.as_int();
+    let b = t1.as_int();
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if x != y {
+                self.err_pub(
+                    "E0302",
+                    format!(
+                        "cannot compare `{}` and `{}` without an explicit cast",
+                        self.ty_str(&t0),
+                        self.ty_str(&t1)
+                    ),
+                    span,
+                );
+                Ty::Error
+            } else {
+                Ty::Int(x)
+            }
+        }
+        _ => {
+            let _ = span;
+            Ty::Error
+        }
+    }
+}
+
 fn check_call(
     &mut self,
     ctx: &mut FnCtx,
@@ -2182,6 +2295,20 @@ fn check_call(
     if let Some(ExprKind::Path { qual, args: targs }) = callee_kind.clone() {
         if targs.is_empty() && qual.len() == 1 && qual[0].text == "old" && ctx.contract.is_some() {
             let ty = self.check_old_call(ctx, node, callee, args, span);
+            self.set_expr_ty(module, node, ty.clone());
+            return ty;
+        }
+        // `min(a, b)` / `max(a, b)` type-level/contract integer intrinsics
+        // (author decision 8).
+        if targs.is_empty()
+            && qual.len() == 1
+            && matches!(qual[0].text.as_str(), "min" | "max")
+            && args.len() == 2
+            && self.lookup_local_ctx(ctx, &qual[0].text).is_none()
+            && self.module_scope_own(module, &qual[0].text).is_none()
+        {
+            let is_min = qual[0].text == "min";
+            let ty = self.check_minmax_call(ctx, args, expected, span, is_min);
             self.set_expr_ty(module, node, ty.clone());
             return ty;
         }
@@ -2707,8 +2834,13 @@ fn check_call(
                                                 name: g.name.clone(),
                                             })
                                         }
-                                        GenericParamKindInfo::Const { .. } => GenericArg::Const(
-                                            ConstVal::param(def, i as u32, g.name.clone()),
+                                        GenericParamKindInfo::Const { ty } => GenericArg::Const(
+                                            ConstVal::param_typed(
+                                                def,
+                                                i as u32,
+                                                g.name.clone(),
+                                                ty.strip_refined().as_int().unwrap_or(IntTy::Usize),
+                                            ),
                                         ),
                                     }
                                 })
@@ -2716,7 +2848,7 @@ fn check_call(
                             .collect();
                         if let Some(vi) = info.variants.iter().position(|v| v.name == name.text) {
                             let subst_variants =
-                                variants_with_args(&info.variants, def, &resolved_args);
+                                self.variants_with_args_inst(&info.variants, def, &resolved_args);
                             enum_variant = Some((
                                 def,
                                 vi as u32,
@@ -4457,7 +4589,7 @@ fn check_match_pattern(
                         cov.variants.resize(info.variants.len(), false);
                     }
                     cov.variants[vi] = true;
-                    let subst_variants = variants_with_args(&info.variants, def, &eargs);
+                    let subst_variants = self.variants_with_args_inst(&info.variants, def, &eargs);
                     self.bind_variant_subpattern(
                         ctx,
                         pat,
