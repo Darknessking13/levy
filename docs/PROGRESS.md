@@ -862,3 +862,7 @@ POSIX `clock_gettime`. M17 and M18 are still paused.
 - `python3 tools/bench.py --sanitize --contracts all`: 13 programs × 3 modes
   × GCC and Clang = 78 strict C11 ASan/UBSan builds and runs passed.
 - `cargo test -q --workspace`: 131 passed, 0 failed, 0 ignored.
+- `python3 tools/bench.py --contracts all --output benchmarks/baselines/m0-m16.json`:
+  recorded [357 timed samples](../benchmarks/baselines/m0-m16.json) after one
+  warmup per case and mode at harness revision `67c49bb`. Verified all 51
+  workload hashes and recomputed the summaries from the raw samples.

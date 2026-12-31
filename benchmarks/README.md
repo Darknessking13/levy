@@ -63,6 +63,31 @@ elements. It cannot be interpreted as the cost of an individual comparison.
 
 ## Compare revisions
 
+Compare against the [M0–M16 baseline](baselines/m0-m16.json):
+
+```sh
+python3 tools/bench.py --contracts all --baseline benchmarks/baselines/m0-m16.json
+```
+
+This run used the harness at `67c49bb`, with the compiler, runtime and
+standard library unchanged from `19d0da7`. The machine was a Linux x86-64
+host with an AMD EPYC 7763 and GCC 13.3.0. Each median uses seven samples
+after one warmup. Here are the `requires` results in milliseconds:
+
+| Compiler workload | Check | Build |
+| --- | ---: | ---: |
+| Hello | 7.29 | 664.91 |
+| Standard library fixture | 1,055.13 | 2,456.23 |
+| 256 functions | 837.57 | 2,870.40 |
+| 64 const-generic instantiations | 350.40 | 1,606.37 |
+
+The annotated recurrence took 28.24 ms with `off`, 28.93 ms with
+`requires` and 32.55 ms with `full`. The `requires` difference is comparable
+to the observed MAD (0.64 ms). The unannotated control ranged from 28.18 to
+28.54 ms across the three modes. These figures describe this workload and host.
+
+For changes on another machine, collect a local baseline first:
+
 ```sh
 python3 tools/bench.py --output target/bench/before.json
 # After making a change, run the same workloads on the same machine:
