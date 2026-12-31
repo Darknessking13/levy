@@ -1,0 +1,16 @@
+const BYTE: u8 = 255;
+const SIGNED: i8 = 127;
+const WIDE: u64 = 18446744073709551615;
+pure fn double(n: i32) -> i32 { return n * 2; }
+spec fn increment(n: i32) -> i32 { return n + 1; }
+type Wrap = [u8; BYTE + 2];
+type Signed = [u8; -SIGNED - 2];
+type Wide = [u8; WIDE + 3];
+type Mod = [u8; -7 % 3];
+type Shift = [u8; BYTE >> 9];
+type Size = [u8; sizeof([i32; 3])];
+type Helpers = [u8; increment(double(3))];
+type Limits = [u8; min(9, max(3, 4))];
+type Empty = [u8; 0];
+fn identity[const N: usize](a: [i32; N]) -> [i32; len(a)] { return a; }
+fn main() { let xs = identity.[const 2 + 1]([1, 2, 3]); }

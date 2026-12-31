@@ -2,6 +2,7 @@
 //! checking (milestones M3 and M4).
 
 pub mod check;
+pub mod fragment;
 pub mod loader;
 pub mod types;
 

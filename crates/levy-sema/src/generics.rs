@@ -194,6 +194,177 @@ impl Sema {
         }
     }
 
+    fn subst_ty_for_specialization(
+        &mut self,
+        ty: &Ty,
+        owner: DefId,
+        args: &[GenericArg],
+        param_locals: &HashMap<String, LocalId>,
+        node_map: &mut HashMap<NodeId, NodeId>,
+        ref_map: &mut HashMap<u32, u32>,
+    ) -> Ty {
+        match ty {
+            Ty::Refined(base, rid) => {
+                let new_base = self.subst_ty_for_specialization(
+                    base,
+                    owner,
+                    args,
+                    param_locals,
+                    node_map,
+                    ref_map,
+                );
+                let new_rid = if let Some(&nr) = ref_map.get(rid) {
+                    nr
+                } else {
+                    let info = match self.refinements.get(*rid as usize).cloned() {
+                        Some(i) => i,
+                        None => return Ty::Refined(Box::new(new_base), *rid),
+                    };
+                    let new_pred = self.clone_ast_node(info.module, info.pred, node_map);
+                    let mut new_scope = Vec::new();
+                    for (name, binding) in &info.generic_scope {
+                        let nb = match binding {
+                            GenericBinding::ConcreteConst(cv, ty) => {
+                                GenericBinding::ConcreteConst(cv.subst(owner, args), *ty)
+                            }
+                            GenericBinding::Const { owner: o, index, ty, .. } if *o == owner => {
+                                match args.get(*index as usize) {
+                                    Some(GenericArg::Const(ConstVal::Lit(v))) => {
+                                        GenericBinding::ConcreteConst(ConstVal::Lit(*v), *ty)
+                                    }
+                                    Some(GenericArg::Const(c)) => {
+                                        GenericBinding::ConcreteConst(c.clone(), *ty)
+                                    }
+                                    _ => binding.clone(),
+                                }
+                            }
+                            GenericBinding::Type { owner: o, index, .. } if *o == owner => {
+                                match args.get(*index as usize) {
+                                    Some(GenericArg::Type(t)) => GenericBinding::ConcreteType(t.clone()),
+                                    _ => binding.clone(),
+                                }
+                            }
+                            other => other.clone(),
+                        };
+                        new_scope.push((name.clone(), nb));
+                    }
+                    let mut new_extra = Vec::new();
+                    for (name, lid) in &info.extra_locals {
+                        if let Some(&nl) = param_locals.get(name) {
+                            new_extra.push((name.clone(), nl));
+                        } else {
+                            new_extra.push((name.clone(), *lid));
+                        }
+                    }
+                    let bound = self.new_local(
+                        info.module,
+                        None,
+                        info.var_name.clone(),
+                        new_base.clone(),
+                        false,
+                        true,
+                        info.var_span,
+                    );
+                    let nr = self.refinements.len() as u32;
+                    self.refinements.push(RefinementInfo {
+                        base: new_base.clone(),
+                        pred: new_pred,
+                        module: info.module,
+                        bound_local: bound,
+                        var_name: info.var_name.clone(),
+                        var_span: info.var_span,
+                        span: info.span,
+                        pred_span: info.pred_span,
+                        extra_locals: new_extra,
+                        generic_scope: new_scope,
+                    });
+                    ref_map.insert(*rid, nr);
+                    nr
+                };
+                Ty::Refined(Box::new(new_base), new_rid)
+            }
+            Ty::Ref { is_const, inner } => Ty::Ref {
+                is_const: *is_const,
+                inner: Box::new(self.subst_ty_for_specialization(
+                    inner, owner, args, param_locals, node_map, ref_map,
+                )),
+            },
+            Ty::Slice { is_const, inner } => Ty::Slice {
+                is_const: *is_const,
+                inner: Box::new(self.subst_ty_for_specialization(
+                    inner, owner, args, param_locals, node_map, ref_map,
+                )),
+            },
+            Ty::Array { elem, len } => Ty::Array {
+                elem: Box::new(self.subst_ty_for_specialization(
+                    elem, owner, args, param_locals, node_map, ref_map,
+                )),
+                len: len.subst(owner, args),
+            },
+            Ty::ArraySeq { elem, kind } => Ty::ArraySeq {
+                elem: Box::new(self.subst_ty_for_specialization(
+                    elem, owner, args, param_locals, node_map, ref_map,
+                )),
+                kind: match kind {
+                    SeqKindTy::Bounded(Some(n)) => SeqKindTy::Bounded(Some(n.subst(owner, args))),
+                    other => other.clone(),
+                },
+            },
+            Ty::Optional(inner) => Ty::Optional(Box::new(self.subst_ty_for_specialization(
+                inner, owner, args, param_locals, node_map, ref_map,
+            ))),
+            Ty::ErrorUnion(ok, err) => Ty::ErrorUnion(
+                Box::new(self.subst_ty_for_specialization(
+                    ok, owner, args, param_locals, node_map, ref_map,
+                )),
+                Box::new(self.subst_ty_for_specialization(
+                    err, owner, args, param_locals, node_map, ref_map,
+                )),
+            ),
+            Ty::Tuple(ts) => Ty::Tuple(
+                ts.iter()
+                    .map(|t| {
+                        self.subst_ty_for_specialization(
+                            t, owner, args, param_locals, node_map, ref_map,
+                        )
+                    })
+                    .collect(),
+            ),
+            Ty::Struct { def, args: gargs } => Ty::Struct {
+                def: *def,
+                args: gargs.iter().map(|a| subst_generic_arg(a, owner, args)).collect(),
+            },
+            Ty::Enum { def, var_mode, args: gargs } => Ty::Enum {
+                def: *def,
+                var_mode: *var_mode,
+                args: gargs.iter().map(|a| subst_generic_arg(a, owner, args)).collect(),
+            },
+            Ty::Handle(inner) => Ty::Handle(Box::new(self.subst_ty_for_specialization(
+                inner, owner, args, param_locals, node_map, ref_map,
+            ))),
+            Ty::Pool(inner) => Ty::Pool(Box::new(self.subst_ty_for_specialization(
+                inner, owner, args, param_locals, node_map, ref_map,
+            ))),
+            Ty::Queue(inner) => Ty::Queue(Box::new(self.subst_ty_for_specialization(
+                inner, owner, args, param_locals, node_map, ref_map,
+            ))),
+            Ty::Fn { params, ret } => Ty::Fn {
+                params: params
+                    .iter()
+                    .map(|t| {
+                        self.subst_ty_for_specialization(
+                            t, owner, args, param_locals, node_map, ref_map,
+                        )
+                    })
+                    .collect(),
+                ret: Box::new(self.subst_ty_for_specialization(
+                    ret, owner, args, param_locals, node_map, ref_map,
+                )),
+            },
+            other => other.clone(),
+        }
+    }
+
     fn specialize_function_request(&mut self, req: &InstantiationRequest) {
         if let Some(&id) = self.seen_instantiations.get(&req.key) {
             if id.0 != u32::MAX {
@@ -259,7 +430,7 @@ impl Sema {
             let ty = subst_ty(&old.ty, req.def_id, &req.args);
             concrete_params.push((old.name.clone(), ty, old.is_var, old.default, old.span));
         }
-        let ret = subst_ty(&template.ret, req.def_id, &req.args);
+        let mut ret = subst_ty(&template.ret, req.def_id, &req.args);
 
         // Clone the template body and contracts into the same module AST.
         let mut map = HashMap::new();
@@ -318,6 +489,34 @@ impl Sema {
                 span,
                 local,
             });
+        }
+        // Instantiate refinement predicates in the concrete parameter/return
+        // types so predicates mentioning const generic parameters or earlier
+        // value parameters evaluate in the specialization's scope.
+        {
+            let mut param_locals: HashMap<String, LocalId> = HashMap::new();
+            for p in &params {
+                param_locals.insert(p.name.clone(), p.local);
+            }
+            let mut ref_map: HashMap<u32, u32> = HashMap::new();
+            for p in params.iter_mut() {
+                p.ty = self.subst_ty_for_specialization(
+                    &p.ty,
+                    req.def_id,
+                    &req.args,
+                    &param_locals,
+                    &mut map,
+                    &mut ref_map,
+                );
+            }
+            ret = self.subst_ty_for_specialization(
+                &ret,
+                req.def_id,
+                &req.args,
+                &param_locals,
+                &mut map,
+                &mut ref_map,
+            );
         }
         // Hidden capture reference parameters appended after ordinary params.
         let mut forward_by_index: Vec<LocalId> = Vec::new();
@@ -392,7 +591,15 @@ impl Sema {
         {
             let binding = match (arg, &g.kind) {
                 (GenericArg::Type(t), _) => GenericBinding::ConcreteType(t.clone()),
-                (GenericArg::Const(c), _) => GenericBinding::ConcreteConst(c.clone()),
+                (GenericArg::Const(c), k) => {
+                    let ty = match k {
+                        GenericParamKindInfo::Const { ty } => {
+                            ty.strip_refined().as_int().unwrap_or(IntTy::Usize)
+                        }
+                        _ => IntTy::Usize,
+                    };
+                    GenericBinding::ConcreteConst(c.clone(), ty)
+                }
             };
             scope.insert(g.name.clone(), binding);
         }
@@ -1137,8 +1344,13 @@ impl Sema {
                     index: i as u32,
                     name: g.name.clone(),
                 }),
-                GenericParamKindInfo::Const { .. } => {
-                    GenericArg::Const(ConstVal::param(def_id, i as u32, g.name.clone()))
+                GenericParamKindInfo::Const { ty } => {
+                    GenericArg::Const(ConstVal::param_typed(
+                        def_id,
+                        i as u32,
+                        g.name.clone(),
+                        ty.strip_refined().as_int().unwrap_or(IntTy::Usize),
+                    ))
                 }
             })
             .collect()
@@ -1248,11 +1460,22 @@ impl Sema {
         module: usize,
         def_id: DefId,
         bindings: &[Option<GenericArg>],
+        explicit_count: usize,
         span: Span,
     ) -> bool {
         let gens = self.defs[def_id.0 as usize].generics.clone();
         let mut ok = true;
         for (i, g) in gens.iter().enumerate() {
+            if let (GenericParamKindInfo::Const { ty }, Some(Some(GenericArg::Const(cv)))) =
+                (&g.kind, bindings.get(i))
+            {
+                if let (Some(int), Some(n)) = (ty.as_int(), cv.eval()) {
+                    if i >= explicit_count && !int.fits(n) {
+                        self.err_pub("E0804", format!("const generic argument does not fit in `{}`", int.name()), span);
+                        ok = false;
+                    }
+                }
+            }
             if bindings.get(i).and_then(|x| x.as_ref()).is_none() {
                 self.err_pub(
                     "E1006",
@@ -1352,7 +1575,8 @@ impl Sema {
                 ConstVal::Param { owner: o, .. } => *o == owner,
                 ConstVal::Lit(_) => false,
                 ConstVal::Unary { expr, .. } => const_has_owner_param(expr, owner),
-                ConstVal::Binary { lhs, rhs, .. } => {
+                ConstVal::Binary { lhs, rhs, .. }
+                | ConstVal::MinMax { lhs, rhs, .. } => {
                     const_has_owner_param(lhs, owner) || const_has_owner_param(rhs, owner)
                 }
             }
@@ -1449,13 +1673,19 @@ impl Sema {
             );
         }
         let mut bindings: Vec<Option<GenericArg>> = vec![None; gens.len()];
+        let before_explicit = self.diagnostics.len();
         if !explicit_nodes.is_empty() && explicit_nodes.len() <= gens.len() {
+            let saved = self.enter_fragment_scope(ctx);
             let resolved = self.resolve_generic_args(module, &gens, explicit_nodes, span);
+            self.fragment_locals = saved;
             for (i, a) in resolved.into_iter().enumerate() {
                 bindings[i] = Some(a);
             }
         }
 
+        // Preserve normal argument type diagnostics without cascading new
+        // length/range errors from already rejected explicit constants.
+        let explicit_ok = self.diagnostics.len() == before_explicit;
         let mut actual_tys: Vec<Option<Ty>> = vec![None; args.len()];
         let mut closure_infos: Vec<Option<ClosureInfo>> = vec![None; args.len()];
         let mut callable_indices: Vec<Option<u32>> = vec![None; args.len()];
@@ -1539,7 +1769,7 @@ impl Sema {
                 self.unify_generic_param(def_id, &template.ret, &exp_c, &mut bindings);
             }
         }
-        if !self.validate_generic_bindings(module, def_id, &bindings, span) {
+        if !self.validate_generic_bindings(module, def_id, &bindings, explicit_nodes.len(), span) {
             self.set_node_generic_args(module, call_node, self.bindings_to_args(def_id, &bindings));
             return Ty::Error;
         }
@@ -1551,6 +1781,7 @@ impl Sema {
         for (i, &arg) in args.iter().enumerate() {
             let Some(param) = template.params.get(i) else { continue };
             let final_param_ty = subst_ty(&param.ty, def_id, &final_args);
+            if explicit_ok { self.validate_instantiated_lengths(&final_param_ty, span); }
             let actual = actual_tys[i]
                 .clone()
                 .or_else(|| self.module_infos[module].node_types.get(arg.0 as usize).cloned())
@@ -1617,6 +1848,7 @@ impl Sema {
             }
         }
         let ret = subst_ty(&template.ret, def_id, &final_args);
+        if explicit_ok { self.validate_instantiated_lengths(&ret, span); }
         self.set_node_generic_args(module, call_node, final_args.clone());
         if callable_error {
             return Ty::Error;

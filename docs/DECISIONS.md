@@ -395,3 +395,22 @@ defaults where they conflict.
   loops participate in the same loop-contract lowering as `while`/`for`.
 - `--contracts=prove` is rejected with E0809 until the v2 verifier; unknown
   mode names exit with status 2 and the documented message.
+
+## M12 — Refinements and value-indexed arrays
+
+- Reuse the expression parser. Sema validates the narrower §12.5 fragment in
+  every contract mode. Following author decision 8, allow `min`/`max` and
+  linear multiplication; reject nonlinear products and variable shifts.
+  Division and remainder require a compile-time nonzero divisor.
+- Keep exact-width integer operations in `levy-sema/src/fragment.rs`. Retain
+  symbolic bounds until substitution, then check that lengths fit `usize`.
+  Fixed arrays admit zero elements. A local runtime name shadows an outer
+  constant even when that makes the bound invalid.
+- Refined aliases share the base layout. Check nested predicates from the
+  base outward. Save the stored value for assignment checks so an index with
+  side effects runs once. Refined global initializers run at entry to `main`.
+- §3.12 supersedes the M11 blame convention: every active refinement failure
+  reports `refinement`. Check parameters in declaration order before `requires`;
+  `full` also checks bindings, assignments, fields and returns. `off` disables
+  runtime checks. Wrapping arithmetic in generated predicates leaves ordinary
+  debug assertions and contracts under their existing overflow policy.

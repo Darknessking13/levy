@@ -42,6 +42,10 @@ impl Sema {
     pub(crate) fn check_refinements(&mut self) {
         let infos = self.refinements.clone();
         for info in infos {
+            let saved_scope = std::mem::replace(
+                &mut self.generic_scope,
+                info.generic_scope.iter().cloned().collect(),
+            );
             let mut ctx = FnCtx::new(info.module, NodeId(0), Ty::Unit);
             ctx.type_fragment = true;
             ctx.contract = Some(ContractCtx {
@@ -60,7 +64,7 @@ impl Sema {
             }
             let ty = self.check_expr(&mut ctx, info.pred, Some(Ty::Bool));
             let ty = self.finalize_pub(info.module, info.pred, &ty);
-            if !matches!(ty, Ty::Bool | Ty::Error | Ty::Never) {
+            if !matches!(ty.strip_refined(), Ty::Bool | Ty::Error | Ty::Never) {
                 let sp = self.span_of(info.module, info.pred);
                 self.err(
                     "E0804",
@@ -81,6 +85,7 @@ impl Sema {
                 &mut visiting,
                 &mut reported,
             );
+            self.generic_scope = saved_scope;
         }
     }
 
@@ -376,6 +381,15 @@ impl Sema {
         let _ = (module, fn_node);
     }
 
+    fn mark_fragment_bad(&mut self, span: Span, reason: &'static str) {
+        if self.fragment_bad_span.is_none() {
+            self.fragment_bad_span = Some(span);
+        }
+        if self.fragment_bad_reason.is_none() {
+            self.fragment_bad_reason = Some(reason);
+        }
+    }
+
     /// Validate a refinement predicate / spec body against the v1 decidable
     /// fragment (§12.5.1). Reports at most one E0804 per checked expression.
     fn validate_fragment_expr(
@@ -392,13 +406,18 @@ impl Sema {
         }
         let ast = self.loaded.modules[module].ast.clone();
         self.fragment_bad_span = None;
+        self.fragment_bad_reason = None;
         let ok = self.fragment_node_ok(module, node, allow_quantifier, visiting, reported);
         if !ok {
             if !*reported {
                 let sp = self.fragment_bad_span.take().unwrap_or_else(|| ast.span(node));
                 let d = if msg.starts_with("refinement") {
+                    let label = self
+                        .fragment_bad_reason
+                        .take()
+                        .unwrap_or("call is not to a `pure`/`spec` function in the fragment");
                     levy_diag::Diagnostic::error("E0804", msg, sp)
-                        .primary_label(sp, "call is not to a `pure`/`spec` function in the fragment")
+                        .primary_label(sp, label)
                         .note("allowed: integer arithmetic, comparisons, boolean logic, `len`, `sizeof`, and non-recursive `pure`/`spec` calls (§12.5.1)")
                         .help("mark the helper `spec fn` and restrict it to the fragment, or move the check into a `requires` clause")
                 } else {
@@ -429,21 +448,44 @@ impl Sema {
                 ExprKind::IntLit { .. } | ExprKind::BoolLit(_) => true,
                 ExprKind::Path { .. } => {
                     match self.module_infos[module].resolutions.get(node.0 as usize).copied() {
-                        Some(Resolution::Local(_)) | Some(Resolution::None) => true,
-                        Some(Resolution::Def(def)) => matches!(
-                            self.defs.get(def.0 as usize).map(|d| &d.kind),
-                            Some(DefKind::Global(g)) if g.kind == BindingKind::Const
-                        ),
-                        Some(Resolution::Builtin(_)) => false,
+                        Some(Resolution::Local(_)) => true,
+                        Some(Resolution::None) => {
+                            let ok = !self.expr_ty(module, node).is_error();
+                            if !ok { self.mark_fragment_bad(ast.span(node), "name is not in scope in this predicate"); }
+                            ok
+                        }
+                        Some(Resolution::Def(def)) => {
+                            let ok = matches!(
+                                self.defs.get(def.0 as usize).map(|d| &d.kind),
+                                Some(DefKind::Global(g)) if g.kind == BindingKind::Const
+                            );
+                            if !ok {
+                                self.mark_fragment_bad(ast.span(node), "expression is outside the decidable fragment");
+                            }
+                            ok
+                        }
                         Some(Resolution::ResultValue)
-                        | Some(Resolution::ErrValue)
-                        | Some(Resolution::Old)
-                        | Some(Resolution::ContractRefDeref(_)) => false,
-                        _ => false,
+                        | Some(Resolution::ErrValue) => {
+                            self.mark_fragment_bad(ast.span(node), "`result`/`err` are not allowed in the type-level decidable fragment");
+                            false
+                        }
+                        Some(Resolution::Old) => {
+                            self.mark_fragment_bad(ast.span(node), "`old(...)` is not allowed in the type-level decidable fragment");
+                            false
+                        }
+                        Some(Resolution::ContractRefDeref(_)) => {
+                            self.mark_fragment_bad(ast.span(node), "reference dereference is not allowed in the type-level decidable fragment");
+                            false
+                        }
+                        _ => {
+                            self.mark_fragment_bad(ast.span(node), "expression is outside the decidable fragment");
+                            false
+                        }
                     }
                 }
                 ExprKind::Unary { op, expr } => {
                     if !matches!(op, UnaryOp::Neg | UnaryOp::Not) {
+                        self.mark_fragment_bad(ast.span(node), "operator is not allowed in the type-level decidable fragment");
                         return false;
                     }
                     self.fragment_node_ok(module, expr, allow_quantifier, visiting, reported)
@@ -467,21 +509,59 @@ impl Sema {
                             | BinOp::And
                             | BinOp::Or
                     ) {
+                        self.mark_fragment_bad(ast.span(node), "operator is not allowed in the type-level decidable fragment");
+                        return false;
+                    }
+                    let left = self.expr_ty(module, lhs);
+                    let right = self.expr_ty(module, rhs);
+                    if ![left, right].iter().all(|t| matches!(t.strip_refined(), Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Error)) {
+                        self.mark_fragment_bad(ast.span(node), "only integer and boolean operands are allowed in the type-level fragment");
+                        return false;
+                    }
+                    if !self.fragment_node_ok(module, lhs, allow_quantifier, visiting, reported) {
+                        return false;
+                    }
+                    if !self.fragment_node_ok(module, rhs, allow_quantifier, visiting, reported) {
                         return false;
                     }
                     if matches!(op, BinOp::Div | BinOp::Rem) {
-                        let ok_den = self.eval_const_val(module, rhs).and_then(|v| v.eval())
-                            .map(|v| v != 0)
-                            .unwrap_or(false);
+                        let lhs_ty = self.expr_ty(module, lhs);
+                        let ok_den = matches!(
+                            self.frag_analyze_const(module, rhs, Some(&lhs_ty)),
+                            Ok(FragAnalysis { atom: Some(FragAtom::Int(cv)), .. }) if cv.has_param() || cv.eval().is_some_and(|v| v != 0)
+                        );
                         if !ok_den {
+                            if self.fragment_bad_span.is_none() {
+                                self.fragment_bad_span = Some(ast.span(node));
+                            }
+                            self.fragment_bad_reason = Some("denominator is not a compile-time non-zero constant");
                             return false;
                         }
                     }
-                    self.fragment_node_ok(module, lhs, allow_quantifier, visiting, reported)
-                        && self.fragment_node_ok(module, rhs, allow_quantifier, visiting, reported)
+                    if matches!(op, BinOp::Mul | BinOp::Shl | BinOp::Shr) {
+                        let is_const = |an: Result<FragAnalysis, FragError>| {
+                            matches!(an, Ok(FragAnalysis { atom: Some(FragAtom::Int(_)), .. }))
+                        };
+                        let lhs_const = is_const(self.frag_analyze_const(module, lhs, None));
+                        let rhs_const = is_const(self.frag_analyze_const(module, rhs, None));
+                        let linear = if op == BinOp::Mul {
+                            lhs_const || rhs_const
+                        } else {
+                            rhs_const
+                        };
+                        if !linear {
+                            if self.fragment_bad_span.is_none() {
+                                self.fragment_bad_span = Some(ast.span(node));
+                            }
+                            self.fragment_bad_reason = Some("nonlinear arithmetic is not allowed in the decidable fragment");
+                            return false;
+                        }
+                    }
+                    true
                 }
                 ExprKind::Field { base, name } => {
                     if name.text != "len" {
+                        self.mark_fragment_bad(ast.span(node), "only `.len` field access is allowed in the type-level decidable fragment");
                         return false;
                     }
                     let base_ty = self.module_infos[module]
@@ -493,9 +573,10 @@ impl Sema {
                         base_ty.deref_for_access().strip_refined(),
                         Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. }
                     ) {
-                        if self.fragment_bad_span.is_none() {
-                            self.fragment_bad_span = Some(ast.span(node));
-                        }
+                        self.mark_fragment_bad(
+                            ast.span(node),
+                            "only `.len` on arrays and slices is allowed in the type-level decidable fragment",
+                        );
                         return false;
                     }
                     self.fragment_node_ok(module, base, allow_quantifier, visiting, reported)
@@ -509,8 +590,35 @@ impl Sema {
                     // `len(x)` special form (no user function/local named `len`).
                     if res == Resolution::None {
                         if let ExprKind::Path { qual, .. } = ast.expr(callee) {
+                            if qual.len() == 1
+                                && matches!(qual[0].text.as_str(), "min" | "max")
+                            {
+                                if args.len() != 2 {
+                                    self.mark_fragment_bad(
+                                        ast.span(node),
+                                        "`min`/`max` expect exactly two integer arguments",
+                                    );
+                                    return false;
+                                }
+                                for a in args {
+                                    if !self.fragment_node_ok(
+                                        module,
+                                        a,
+                                        allow_quantifier,
+                                        visiting,
+                                        reported,
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                                return true;
+                            }
                             if qual.len() == 1 && qual[0].text == "len" {
                                 if args.len() != 1 {
+                                    self.mark_fragment_bad(
+                                        ast.span(node),
+                                        "`len` expects exactly one array or slice argument",
+                                    );
                                     return false;
                                 }
                                 let arg_ty = self.module_infos[module]
@@ -522,9 +630,10 @@ impl Sema {
                                     arg_ty.deref_for_access().strip_refined(),
                                     Ty::Array { .. } | Ty::ArraySeq { .. } | Ty::Slice { .. }
                                 ) {
-                                    if self.fragment_bad_span.is_none() {
-                                        self.fragment_bad_span = Some(ast.span(node));
-                                    }
+                                    self.mark_fragment_bad(
+                                        ast.span(node),
+                                        "`len` expects an array or slice argument",
+                                    );
                                     return false;
                                 }
                                 return self.fragment_node_ok(
@@ -536,6 +645,7 @@ impl Sema {
                                 );
                             }
                             if qual.len() == 1 && qual[0].text == "old" {
+                                self.mark_fragment_bad(ast.span(node), "`old(...)` is not allowed in the type-level decidable fragment");
                                 return false;
                             }
                         }
@@ -559,6 +669,13 @@ impl Sema {
                         }
                         return false;
                     }
+                    if !d.generics.is_empty() {
+                        self.mark_fragment_bad(
+                            ast.span(node),
+                            "generic calls are not allowed in the type-level decidable fragment",
+                        );
+                        return false;
+                    }
                     if let Some(body) = f.body {
                         if f.purity == Purity::Spec || f.purity == Purity::Pure {
                             if visiting.contains(&def_id) {
@@ -577,6 +694,7 @@ impl Sema {
                         }
                         let _ = body;
                     } else {
+                        self.mark_fragment_bad(ast.span(node), "call is not to a `pure`/`spec` function in the fragment");
                         return false;
                     }
                     for a in args {
@@ -587,22 +705,51 @@ impl Sema {
                     true
                 }
                 ExprKind::Builtin(b) => match b {
-                    Builtin::Sizeof(_) => true,
-                    _ => false,
+                    Builtin::Sizeof(ty_node) => {
+                        let ty = self.module_infos[module]
+                            .node_types
+                            .get(ty_node.0 as usize)
+                            .cloned()
+                            .unwrap_or(Ty::Error);
+                        if !matches!(ty, Ty::Error) && self.ty_is_fixed(&ty) {
+                            true
+                        } else {
+                            if self.fragment_bad_span.is_none() {
+                                self.fragment_bad_span = Some(ast.span(node));
+                            }
+                            self.fragment_bad_reason = Some("`sizeof` requires a fixed type");
+                            false
+                        }
+                    }
+                    _ => {
+                        self.mark_fragment_bad(ast.span(node), "builtin is not allowed in the type-level decidable fragment");
+                        false
+                    }
                 },
                 ExprKind::Quant { .. } => {
                     // Quantifiers are legal in general contracts but not in the
-                    // type-level fragment / spec fn bodies. check_expr emits the
-                    // targeted E0804 already when type_fragment/spec_body is set.
-                    if !allow_quantifier && self.fragment_bad_span.is_none() {
-                        self.fragment_bad_span = Some(ast.span(node));
+                    // type-level fragment / spec fn bodies.
+                    if !allow_quantifier {
+                        self.mark_fragment_bad(
+                            ast.span(node),
+                            "quantifiers are not allowed in the type-level decidable fragment",
+                        );
                     }
                     allow_quantifier
                 }
-                _ => false,
+                _ => {
+                    self.mark_fragment_bad(ast.span(node), "expression is outside the decidable fragment");
+                    false
+                }
             },
-            NodeKind::Stmt(_) => false,
-            _ => false,
+            NodeKind::Stmt(_) => {
+                self.mark_fragment_bad(ast.span(node), "statement is outside the decidable fragment");
+                false
+            }
+            _ => {
+                self.mark_fragment_bad(ast.span(node), "expression is outside the decidable fragment");
+                false
+            }
         }
     }
 
@@ -620,14 +767,24 @@ impl Sema {
         }
         for sid in &b.stmts {
             match ast.kind(*sid).clone() {
-                NodeKind::Stmt(StmtKind::Let { kind, init, .. }) => {
-                    if kind == BindingKind::Var {
+                NodeKind::Stmt(StmtKind::Let { kind, init, pat, .. }) => {
+                    let simple_pat = match ast.kind(pat) {
+                        NodeKind::Pattern(PatternKind::Wildcard) => true,
+                        NodeKind::Pattern(PatternKind::Path { qual, variant: None, sub }) => {
+                            qual.len() == 1 && matches!(sub, PatternSub::None)
+                        }
+                        _ => false,
+                    };
+                    if kind == BindingKind::Var || !simple_pat {
+                        self.mark_fragment_bad(ast.span(*sid), "bindings in the decidable fragment must be simple `let`s");
                         return false;
                     }
-                    if let Some(i) = init {
-                        if !self.fragment_node_ok(module, i, false, visiting, reported) {
-                            return false;
-                        }
+                    let Some(i) = init else {
+                        self.mark_fragment_bad(ast.span(*sid), "uninitialized `let` is outside the decidable fragment");
+                        return false;
+                    };
+                    if !self.fragment_node_ok(module, i, false, visiting, reported) {
+                        return false;
                     }
                 }
                 NodeKind::Stmt(StmtKind::Expr { expr, .. }) => match ast.expr(expr).clone() {
@@ -649,6 +806,26 @@ impl Sema {
         true
     }
 
+    pub(crate) fn validate_all_spec_bodies(&mut self) {
+        let mut targets = Vec::new();
+        let count = self.defs.len();
+        for i in 0..count {
+            let module = self.defs[i].module;
+            if let DefKind::Fn(f) = &self.defs[i].kind {
+                if f.purity == Purity::Spec {
+                    if let Some(body) = f.body {
+                        targets.push((DefId(i as u32), module, body));
+                    }
+                }
+            }
+        }
+        for (def_id, module, body) in targets {
+            self.with_def_generics(def_id, |s| {
+                s.validate_spec_fn_body(module, body);
+            });
+        }
+    }
+
     pub(crate) fn validate_spec_fn_body(
         &mut self,
         module: usize,
@@ -660,12 +837,19 @@ impl Sema {
         let mut bad_stmt_span: Option<Span> = None;
         for (idx, sid) in b.stmts.iter().enumerate() {
             match ast.kind(*sid).clone() {
-                NodeKind::Stmt(StmtKind::Let { kind, init, ty, .. }) => {
-                    if kind == BindingKind::Var {
+                NodeKind::Stmt(StmtKind::Let { kind, init, ty, pat, .. }) => {
+                    let simple_pat = match ast.kind(pat) {
+                        NodeKind::Pattern(PatternKind::Wildcard) => true,
+                        NodeKind::Pattern(PatternKind::Path { qual, variant: None, sub }) => {
+                            qual.len() == 1 && matches!(sub, PatternSub::None)
+                        }
+                        _ => false,
+                    };
+                    if kind == BindingKind::Var || init.is_none() || !simple_pat {
                         bad_stmt_span = Some(ast.span(*sid));
                         break;
                     }
-                    let _ = (init, ty);
+                    let _ = ty;
                 }
                 NodeKind::Stmt(StmtKind::Expr { expr, .. }) => match ast.expr(expr).clone() {
                     ExprKind::Return(Some(_)) if idx + 1 == b.stmts.len() && b.tail.is_none() => {}

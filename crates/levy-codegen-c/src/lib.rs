@@ -79,6 +79,7 @@ pub fn generate(
         loop_defer_depths: Vec::new(),
         in_cleanup: 0,
         pure_expr_depth: 0,
+        in_refinement: false,
         cur_contracts: IrFunctionContracts::default(),
         diags,
     };
@@ -108,6 +109,7 @@ struct Gen<'a> {
     loop_defer_depths: Vec<usize>,
     in_cleanup: usize,
     pure_expr_depth: usize,
+    in_refinement: bool,
     cur_contracts: IrFunctionContracts,
     diags: Vec<Diagnostic>,
 }
@@ -613,6 +615,35 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 mn = mn,
                 uty = uty
             );
+            let wrap_div = format!(
+                r#"static inline {ty} levy_wrap_div_{suf}({ty} a, {ty} b, const char *file, int line) {{
+  if (b == 0) levy_divzero_abort(file, line);
+  if (a == {mn} && b == ({ty})-1) return {mn};
+  return ({ty})(a / b);
+}}
+"#,
+                ty = ty,
+                suf = suf,
+                mn = mn
+            );
+            let wrap_mod = format!(
+                r#"static inline {ty} levy_wrap_mod_{suf}({ty} a, {ty} b, const char *file, int line) {{
+  if (b == 0) levy_divzero_abort(file, line);
+  if (a == {mn} && b == ({ty})-1) return ({ty})0;
+  {ty} r = ({ty})(a % b);
+  {uty} ur = ({uty})r;
+  {uty} ub = (b > 0) ? ({uty})b : ({uty})(0u - ({uty})b);
+  if (r < 0) ur = ({uty})(ur + ub);
+  {ty} out; memcpy(&out, &ur, sizeof out); return out;
+}}
+"#,
+                ty = ty,
+                suf = suf,
+                mn = mn,
+                uty = uty
+            );
+            s.push_str(&wrap_div);
+            s.push_str(&wrap_mod);
             s.push_str(&add);
             s.push_str(&sub);
             s.push_str(&mul);
@@ -2540,7 +2571,8 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     s.push_str("        default: return levy_buf_append_lit(dst, cap, pos, \"<invalid>\");\n    }\n}\n");
                 }
                 IrAggKind::Array { elem, elem_size, len } => {
-                    self.emit_fmt_array_like(&mut s, elem, *elem_size, &format!("(size_t){}u", len), "(const unsigned char *)v", 0);
+                    s.push_str(&format!("    size_t levy_len = (size_t){}u;\n", len));
+                    self.emit_fmt_array_like(&mut s, elem, *elem_size, "levy_len", "(const unsigned char *)v", 0);
                 }
                 IrAggKind::Bounded { elem, elem_size, len_size, .. } => {
                     s.push_str(&format!("    uint64_t levy_len = {};\n", self.read_len_expr(*len_size, "(const unsigned char *)v")));
@@ -2776,6 +2808,16 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
         self.opts.contract_mode == ContractMode::Full
     }
 
+    // Type-level arithmetic wraps even in debug builds. Ordinary assertions,
+    // snapshots and contract clauses retain the runtime overflow policy.
+    fn emit_check_expr(&mut self, id: u32, e: &IrExpr, depth: usize) -> Emit {
+        let refinement = self.prog.contracts[id as usize].kind == IrContractKind::Refinement;
+        let saved = std::mem::replace(&mut self.in_refinement, refinement);
+        let out = self.emit_pure_contract_expr(e, depth);
+        self.in_refinement = saved;
+        out
+    }
+
     fn emit_pure_contract_expr(&mut self, e: &IrExpr, depth: usize) -> Emit {
         self.pure_expr_depth += 1;
         let out = self.emit_expr(e, depth);
@@ -2927,7 +2969,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 continue;
             }
             lines.push(Self::line(depth, "{"));
-            let cv = self.emit_pure_contract_expr(&pc.cond, depth + 1);
+            let cv = self.emit_check_expr(pc.id, &pc.cond, depth + 1);
             lines.extend(cv.pre);
             lines.push(Self::line(
                 depth + 1,
@@ -3618,16 +3660,17 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     lines.push(Self::line(depth, &format!("{} = {};", name, expr)));
                 }
             }
-            IrStmt::AssignPlace { place, op, rhs, span } => {
+            IrStmt::AssignPlace { place, op, rhs, saved_value, span } => {
                 let _ = span;
                 let pty = place.ty();
                 if pty != IrType::Unit && pty != IrType::Never {
                     let (ptr, _) = self.emit_place_ptr(place, depth, lines);
-                    let e = self.emit_expr(rhs, depth);
-                    lines.extend(e.pre);
+                    let saved = saved_value.map(|id| self.local_c_name(id));
                     if *op == AssignOp::Eq {
+                        let e = self.emit_expr(rhs, depth);
+                        lines.extend(e.pre);
                         let val = self.convert_code(pty, e.ty, &e.code);
-                        let tmp = self.tmp_name("pv");
+                        let tmp = saved.unwrap_or_else(|| self.tmp_name("pv"));
                         lines.push(Self::line(
                             depth,
                             &format!("{} {} = {};", self.c_type(pty), tmp, val),
@@ -3653,6 +3696,8 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                                 old, ptr, old
                             ),
                         ));
+                        let e = self.emit_expr(rhs, depth);
+                        lines.extend(e.pre);
                         let rv = self.tmp_name("prhs");
                         let rval = self.convert_code(pty, e.ty, &e.code);
                         lines.push(Self::line(
@@ -3673,7 +3718,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                             AssignOp::Eq => unreachable!(),
                         };
                         let expr = self.calc_binary(bop, pty, &old, &rv, depth);
-                        let nv = self.tmp_name("pnew");
+                        let nv = saved.unwrap_or_else(|| self.tmp_name("pnew"));
                         lines.push(Self::line(
                             depth,
                             &format!("{} {} = {};", self.c_type(pty), nv, expr),
@@ -4165,7 +4210,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                 let _ = span;
                 let gate = self.prog.contracts.get(*id as usize).map(|c| c.gate);
                 if self.contract_check_active(gate) {
-                    let cv = self.emit_pure_contract_expr(cond, depth);
+                    let cv = self.emit_check_expr(*id, cond, depth);
                     lines.extend(cv.pre);
                     lines.push(Self::line(depth, &format!("LEVY_CHECK({}u, ({}));", id, cv.code)));
                 }
@@ -4372,7 +4417,11 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     } else {
                         let inner = self.emit_expr(expr, depth);
                         pre.extend(inner.pre);
-                        c_unary_neg(&inner.code, e.ty)
+                        if self.in_refinement && e.ty.is_signed() {
+                            format!("levy_wrap_neg_{}({})", type_suffix(e.ty), inner.code)
+                        } else {
+                            c_unary_neg(&inner.code, e.ty)
+                        }
                     }
                 } else {
                     let inner = self.emit_expr(expr, depth);
@@ -4386,7 +4435,13 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                                 format!("(~({}))", inner.code)
                             }
                         }
-                        UnaryOp::Neg => c_unary_neg(&inner.code, e.ty),
+                        UnaryOp::Neg => {
+                            if self.in_refinement && e.ty.is_signed() {
+                                format!("levy_wrap_neg_{}({})", type_suffix(e.ty), inner.code)
+                            } else {
+                                c_unary_neg(&inner.code, e.ty)
+                            }
+                        }
                         UnaryOp::Deref => format!("(*({}))", inner.code),
                         UnaryOp::Addr | UnaryOp::AddrConst => format!("(&({}))", inner.code),
                     }
@@ -4428,6 +4483,28 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     ));
                     self.calc_binary_expr(*op, e.ty, lt, &ltmp, rt, &rtmp, depth, &mut pre)
                 }
+            }
+            IrExprKind::MinMax { is_max, lhs, rhs } => {
+                let l = self.emit_expr(lhs, depth);
+                pre.extend(l.pre);
+                let lt = l.ty;
+                let ltmp = self.tmp_name("mm_l");
+                pre.push(Self::line(
+                    depth,
+                    &format!("{} {} = ({});", self.c_type(lt), ltmp, l.code),
+                ));
+                let r = self.emit_expr(rhs, depth);
+                pre.extend(r.pre);
+                let rt = r.ty;
+                let rtmp = self.tmp_name("mm_r");
+                pre.push(Self::line(
+                    depth,
+                    &format!("{} {} = ({});", self.c_type(rt), rtmp, r.code),
+                ));
+                let lconv = self.convert_code(e.ty, lt, &ltmp);
+                let rconv = self.convert_code(e.ty, rt, &rtmp);
+                let cmp = if *is_max { ">" } else { "<" };
+                format!("(({}) {} ({}) ? ({}) : ({}))", lconv, cmp, rconv, lconv, rconv)
             }
             IrExprKind::Cast { expr, from, to, mode } => {
                 let inner = self.emit_expr(expr, depth);
@@ -5446,7 +5523,7 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     BinOp::Sub | BinOp::SubWrap => "sub",
                     _ => "mul",
                 };
-                if wrap {
+                if wrap || self.in_refinement {
                     format!("levy_wrap_{}_{}({}, {})", base, type_suffix(ty), a, b)
                 } else if ty.is_signed() {
                     format!(
@@ -5472,13 +5549,23 @@ static inline int levy_buf_append_bool(char *dst, size_t cap, int pos, bool v) {
                     ));
                     return format!("({}/{})", a, b);
                 }
-                format!(
-                    "levy_{}_{}({}, {}, __FILE__, __LINE__)",
-                    base,
-                    type_suffix(ty),
-                    a,
-                    b
-                )
+                if self.in_refinement && ty.is_signed() {
+                    format!(
+                        "levy_wrap_{}_{}({}, {}, __FILE__, __LINE__)",
+                        base,
+                        type_suffix(ty),
+                        a,
+                        b
+                    )
+                } else {
+                    format!(
+                        "levy_{}_{}({}, {}, __FILE__, __LINE__)",
+                        base,
+                        type_suffix(ty),
+                        a,
+                        b
+                    )
+                }
             }
             BinOp::Shl => {
                 let bits = bits_of(ty);

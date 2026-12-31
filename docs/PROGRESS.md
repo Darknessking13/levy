@@ -465,3 +465,35 @@ M11 test result: 87 tests passed, 0 failed (diag 2, ir 2, levy-analysis 10,
 lexer 7, parser 6, parser-spec 2, levyc 58). Grammar checker: 31 spec blocks,
 25 parsed, 6 known-informative, 0 unexpected failures. All M11 fixtures and
 §12.7 examples compile under both gcc and clang with strict C11 + ASan/UBSan.
+
+## M12 — Refinement types and value-indexed arrays
+
+Implemented fragment validation, exact-width constant evaluation, alias and
+const-generic substitution, and runtime destination checks. Added evaluation
+and E0804 snapshots, a 15-case boundary matrix in all three modes, and a
+generated-C fixture covering wrapping arithmetic and single evaluation of an
+indexed compound assignment. Existing fixtures are unchanged.
+
+- `cargo test -q --workspace`: 94 passed, 0 failed, 0 ignored (analysis 10,
+  diag 2, IR 2, lexer 7, parser 6, parser-spec 2, sema 2, levyc 63).
+- `cargo test -q -p levyc --test m12 sanitized_refinements` reproduces the
+  workspace sanitizer test. All six builds and runs passed with matching
+  stdout: GCC and Clang, each in `off`, `requires` and `full`. For each mode
+  the test saves `levyc check tests/run/m12_refinements/input.levy --emit-c
+  --contracts=<mode>` output as `program.c` and runs this command:
+
+  ```sh
+  "$CC" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -I runtime program.c runtime/levy_rt.c \
+    runtime/levy_contract.c -lm -o program
+  ./program
+  ```
+
+- `python3 tools/check_grammar.py`: 126 rules; 25 of 31 spec blocks parsed,
+  6 known informative, 0 unexpected failures. Documented LALR conflicts remain.
+
+Limits: type-level helper calls require non-generic, non-recursive `pure` or
+`spec` bodies in the fragment; evaluation has a depth guard of 96. `sizeof`
+requires a concrete fixed layout. Global initializer checks do not provide
+general mutable global storage in generated C. Proof mode remains reserved
+for v2 (E0809).
