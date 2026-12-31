@@ -1,0 +1,11 @@
+export "levy_bench" fn bench(n: i64, seed: i64) -> i64 {
+    var xs: [+]i64 = [];
+    for i in 0..n {
+        xs.push((i + seed) % 997);
+    }
+    var checksum: i64 = 0;
+    while !xs.is_empty() {
+        checksum += xs.pop() * (xs.len + 1);
+    }
+    return checksum;
+}

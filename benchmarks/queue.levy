@@ -1,0 +1,18 @@
+import std::thread;
+
+thread fn producer(q: Queue[i64], n: i64, seed: i64) {
+    for i in 0..n {
+        assert(q.put(i + seed));
+    }
+}
+
+export "levy_bench" fn bench(n: i64, seed: i64) -> i64 {
+    let q = Queue.[i64].new();
+    let t = spawn producer(q, n, seed);
+    var checksum: i64 = 0;
+    for i in 0..n {
+        checksum += q.get() * (i + 1);
+    }
+    assert(t.wait());
+    return checksum;
+}

@@ -1,0 +1,13 @@
+struct Particle { x: i64, y: i64 }
+
+export "levy_bench" fn bench(n: i64, seed: i64) -> i64 {
+    var pool = Pool.[Particle].new();
+    var checksum: i64 = 0;
+    for i in 0..n {
+        let h = pool.alloc(Particle { x: i, y: seed });
+        pool[h].x += seed;
+        checksum += pool[h].x * pool[h].y;
+        pool.free(h);
+    }
+    return checksum;
+}

@@ -1,19 +1,15 @@
-# Levy (v1 compiler — milestones M0–M5)
+# Levy (v1 compiler — milestones M0–M16)
 
-A first implementation of the Levy programming language compiler in Rust,
-emitting portable C11. It implements the complete v1 lexical and syntactic
-front end (M1–M2), name resolution and type checking for the core language
-(M3–M4), and an end-to-end executable subset through C11 generation (M5).
-
-**Scope:** M0–M5 only. Constructs from M6+ (structs/enums in codegen, arrays,
-slices, `match` lowering, generics, closures, contracts, concurrency) parse
-into the AST and are rejected with span-bearing
-`not yet implemented (milestone Mx)` diagnostics where they reach sema/IR.
+A Rust implementation of the Levy compiler targeting C11. The integrated
+compiler supports arrays and slices, generics, closures, contracts, refinements,
+pools, threads, queues, C interop and the Levy standard library. See
+[progress](docs/PROGRESS.md) for coverage and known limitations.
 
 ## Build and run
 
 Requirements: Rust toolchain (`cargo`), a C11 compiler (`tcc`, `cc`, `gcc`,
-or `clang`), and Python 3 + Lark (optional, only for `tools/check_grammar.py`).
+or `clang`). Benchmarks use Python 3.9+ and a POSIX C toolchain. The optional
+grammar checker also uses Lark.
 
 ```sh
 cargo build --release -p levyc
@@ -34,6 +30,13 @@ Debug dumps (place after the subcommand and input): `--emit-tokens`,
 `--emit-ast`, `--emit-ir`, `--emit-c`. `--contracts=prove` is rejected in v1
 with E0809 (`contract mode \`prove\` requires the v2 verifier`).
 
+## Benchmarks
+
+Run `python3 tools/bench.py` for release compiler and runtime measurements.
+Use `python3 tools/bench.py runtime --contracts all` to compare contract modes.
+See the [benchmark guide](benchmarks/README.md) for workloads, timing boundaries,
+sanitizer checks and JSON baseline comparisons.
+
 ## Layout
 
 - `spec/` — normative spec and grammar (`LEVY_SPEC.md`, `grammar.ebnf`)
@@ -44,10 +47,11 @@ with E0809 (`contract mode \`prove\` requires the v2 verifier`).
 - `crates/levy-parser` — full-grammar recursive-descent/Pratt parser
 - `crates/levy-sema` — module loader, name resolution, type checker
 - `crates/levy-ir` — typed lowering IR for the codegen subset
-- `crates/levy-analysis` — post-typecheck analyses (M0–M5 pass-through)
+- `crates/levy-analysis` — post-typecheck analyses
 - `crates/levy-codegen-c` — portable C11 code generator
 - `crates/levyc` — CLI and integration tests
-- `tools/` — grammar checker and test runner
+- `tools/` — grammar checker, tests and benchmark runner
+- `benchmarks/` — runtime workloads, C timing host and benchmark guide
 - `tests/` — fixture snapshots (`input.levy` + expected stage output)
 - `examples/` — worked programs extracted from the spec
 - `docs/` — roadmap, architecture, decisions, testing

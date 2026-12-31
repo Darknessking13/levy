@@ -1,0 +1,19 @@
+const WIDTH: usize = 4096;
+
+fn update(bins: [:]i64, n: i64, seed: i64) -> i64 {
+    var x = seed;
+    for _ in 0..n {
+        x = (x * 48271) % 2147483647;
+        bins[x % bins.len] += x;
+    }
+    var checksum: i64 = 0;
+    for i in 0..bins.len {
+        checksum += bins[i] * (i + 1);
+    }
+    return checksum;
+}
+
+export "levy_bench" fn bench(n: i64, seed: i64) -> i64 {
+    var bins: [i64; WIDTH] = [0; WIDTH];
+    return update(bins[..], n, seed);
+}

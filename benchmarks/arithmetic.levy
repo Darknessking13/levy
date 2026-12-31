@@ -1,0 +1,12 @@
+// Same recurrence as contracts.levy, without annotations.
+fn step(x: i64) -> i64 {
+    return (x * 48271) % 2147483647;
+}
+
+export "levy_bench" fn bench(n: i64, seed: i64) -> i64 {
+    var state = seed;
+    for _ in 0..n {
+        state = step(state);
+    }
+    return state;
+}

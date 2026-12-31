@@ -1,0 +1,17 @@
+import std::arr;
+
+export "levy_bench" fn bench(n: i64, seed: i64) -> i64 {
+    var xs: [+]i64 = [];
+    xs.reserve(n);
+    var x = seed;
+    for _ in 0..n {
+        x = (x * 48271) % 2147483647;
+        xs.push(x % 100000);
+    }
+    arr::sort(&xs, |a, b| *a < *b);
+    var checksum: i64 = 0;
+    for i in 0..n {
+        checksum += xs[i] * (i + 1);
+    }
+    return checksum;
+}

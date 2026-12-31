@@ -1,0 +1,30 @@
+enum Problem { Missing, Odd }
+
+fn lookup(x: i64) -> i64? {
+    if x % 5 == 0 { return null; }
+    return x;
+}
+
+fn even(x: i64) -> i64 ! Problem {
+    let v = lookup(x) ?? return Err(Problem.Missing);
+    if v % 2 != 0 { return Err(Problem.Odd); }
+    return Ok(v);
+}
+
+fn twice(x: i64) -> i64 ! Problem {
+    let v = even(x)?;
+    return Ok(v * 2);
+}
+
+export "levy_bench" fn bench(n: i64, seed: i64) -> i64 {
+    var checksum: i64 = 0;
+    for i in 0..n {
+        let value = match twice(i + seed) {
+            Ok(v) => v,
+            Err(Problem.Missing) => -1,
+            Err(Problem.Odd) => -2,
+        };
+        checksum += value;
+    }
+    return checksum;
+}

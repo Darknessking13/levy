@@ -1,6 +1,7 @@
 # Progress
 
-Last updated: M0–M16 integrated. M17 and M18 are paused for benchmarking.
+Last updated: M0–M16 integrated; [benchmark harness](../benchmarks/README.md)
+available. M17 and M18 remain paused.
 
 ## Baseline (committed M0–M5)
 
@@ -846,3 +847,18 @@ contained worker, verify that the parent retains its own copy, and call
 Limits: type-level helper calls require non-generic, non-recursive `pure` or
 `spec` bodies in the fragment; evaluation has a depth guard of 96. `sizeof`
 requires a concrete fixed layout. Proof mode remains reserved for v2 (E0809).
+
+## Benchmark harness (M0–M16)
+
+`python3 tools/bench.py` measures `levyc check` through C generation, `levyc
+build` through native linking, and exported Levy functions timed inside a C
+host. Four compiler workloads and nine runtime workloads use the release
+compiler from the integrated M0–M16 tree (`19d0da7`). No compiler, runtime,
+standard library or fixture changes were needed. The timing host requires
+POSIX `clock_gettime`. M17 and M18 are still paused.
+
+- `python3 -B tools/test_bench.py`: 8 passed.
+- `python3 tools/bench.py --quick --contracts all`: 51 measurements passed.
+- `python3 tools/bench.py --sanitize --contracts all`: 13 programs × 3 modes
+  × GCC and Clang = 78 strict C11 ASan/UBSan builds and runs passed.
+- `cargo test -q --workspace`: 131 passed, 0 failed, 0 ignored.

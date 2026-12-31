@@ -36,6 +36,13 @@ cargo test --workspace
 - **Runtime strict compile:** `tools/run_tests.sh` compiles `levy_rt.c` and
   `levy_contract.c` with `-std=c11 -Wall -Wextra -Werror`.
 
+## Benchmark harness
+
+Run `python3 -B tools/test_bench.py` for harness unit tests and
+`python3 tools/bench.py --quick --contracts all` for end-to-end smoke tests.
+See the [benchmark guide](../benchmarks/README.md) for the separate GCC and
+Clang sanitizer pass and timing methodology.
+
 ## Grammar checker
 
 ```sh
