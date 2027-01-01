@@ -1,0 +1,14 @@
+import std::str;
+
+// Empty input has zero scores. Reject the first malformed or overflowing token.
+pub fn count_passing(input: [:]const u8, cutoff: i64) -> i64 ! str::ParseErr {
+    let words = str::words(input);
+    var count: i64 = 0;
+    for word in words {
+        let score = str::parse_i64(word)?;
+        if score >= cutoff {
+            count += 1;
+        }
+    }
+    return Ok(count);
+}

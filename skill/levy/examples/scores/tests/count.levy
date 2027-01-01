@@ -1,0 +1,21 @@
+import src::lib::{count_passing};
+import std::str;
+
+fn main() {
+    let passed = count_passing(" 49 50\t93\n", 50) ?? -1;
+    let empty = count_passing("", 50) ?? -1;
+    assert passed == 2;
+    assert empty == 0;
+
+    let invalid = match count_passing("90 bad 80", 50) {
+        Err(str::ParseErr.InvalidDigit) => true,
+        _ => false,
+    };
+    assert invalid;
+
+    let overflow = match count_passing("9223372036854775808", 50) {
+        Err(str::ParseErr.Overflow) => true,
+        _ => false,
+    };
+    assert overflow;
+}
