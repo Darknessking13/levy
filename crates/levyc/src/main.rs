@@ -1,4 +1,4 @@
-//! levyc — command-line driver for the Levy compiler (M0–M5).
+//! levyc — command-line driver for the Levy compiler.
 
 use levy_codegen_c::{generate, CodegenOptions, ContractMode};
 use levy_diag::{render_all, Diagnostic, Severity, SourceMap, Span};
@@ -29,6 +29,7 @@ struct Options {
     contracts_explicit: bool,
     root: Option<PathBuf>,
     emit_tokens: bool,
+    emit_token_spans: bool,
     emit_ast: bool,
     emit_ir: bool,
     emit_c: bool,
@@ -36,7 +37,7 @@ struct Options {
 }
 
 fn usage() -> &'static str {
-    "usage: levyc <check|build|run> <file.levy> [options]\n       levyc --explain CODE\n  build options: -o <out> [--release] [--contracts=off|requires|full] [--root <dir>]\n  debug: --emit-tokens --emit-ast --emit-ir --emit-c"
+    "usage: levyc <check|build|run> <file.levy> [options]\n       levyc --explain CODE\n  build options: -o <out> [--release] [--contracts=off|requires|full] [--root <dir>]\n  debug: --emit-tokens --emit-token-spans --emit-ast --emit-ir --emit-c"
 }
 
 fn parse_args() -> Result<Options, i32> {
@@ -79,6 +80,7 @@ fn parse_args() -> Result<Options, i32> {
         contracts_explicit: false,
         root: None,
         emit_tokens: false,
+        emit_token_spans: false,
         emit_ast: false,
         emit_ir: false,
         emit_c: false,
@@ -117,6 +119,7 @@ fn parse_args() -> Result<Options, i32> {
                 opts.header = Some(PathBuf::from(&other["--header=".len()..]));
             }
             "--emit-tokens" => opts.emit_tokens = true,
+            "--emit-token-spans" => opts.emit_token_spans = true,
             "--emit-ast" => opts.emit_ast = true,
             "--emit-ir" => opts.emit_ir = true,
             "--emit-c" => opts.emit_c = true,
@@ -201,6 +204,17 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
 
     let src = &sm.file(sid).unwrap().src;
     let lexed = lex(sid, src);
+    if opts.emit_token_spans {
+        // Lexer-only protocol for differential testing, including fragments
+        // which are valid token streams but not complete programs.
+        for t in &lexed.tokens {
+            println!("{}\t{}\t{}", t.kind.describe(), t.span.start, t.span.end);
+        }
+        for d in &lexed.diagnostics {
+            eprintln!("{}\t{}\t{}", d.code, d.span.start, d.span.end);
+        }
+        return if lexed.diagnostics.is_empty() { Ok(()) } else { Err(1) };
+    }
     if opts.emit_tokens {
         for t in &lexed.tokens {
             let text = &sm.file(sid).map(|f| f.text(t.span)).unwrap_or("");

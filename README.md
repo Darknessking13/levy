@@ -1,4 +1,4 @@
-# Levy (v1 compiler — milestones M0–M17)
+# Levy (v1 compiler — milestones M0–M18)
 
 A Rust implementation of the Levy compiler targeting C11. The integrated
 compiler supports arrays and slices, generics, closures, contracts, refinements,
@@ -27,9 +27,17 @@ levyc run <file.levy>
 levyc --explain E0302
 ```
 
-Debug dumps (place after the subcommand and input): `--emit-tokens`,
+Debug dumps (place after the subcommand and input): `--emit-tokens`, `--emit-token-spans`,
 `--emit-ast`, `--emit-ir`, `--emit-c`. `--contracts=prove` is rejected in v1
 with E0809 (`contract mode \`prove\` requires the v2 verifier`).
+
+## Bootstrap lexer
+
+`python3 tools/bootstrap.py` builds the [Levy lexer](bootstrap/lexer.levy)
+with GCC and Clang, verifies repeat builds, and compares both scanners with
+the Rust lexer. Use `--sanitize` to run with ASan and UBSan. See the
+[bootstrap plan](docs/BOOTSTRAP.md) for the protocol and self-hosting criteria.
+The compiler itself still runs in Rust.
 
 ## Benchmarks
 

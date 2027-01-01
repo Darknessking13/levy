@@ -1,7 +1,7 @@
 # Progress
 
-Last updated: M0–M17 integrated; [benchmark harness](../benchmarks/README.md)
-available.
+Last updated: M0–M18 integrated. See the [bootstrap plan](BOOTSTRAP.md) and
+[benchmark harness](../benchmarks/README.md).
 
 ## Baseline (committed M0–M5)
 
@@ -59,7 +59,7 @@ Remaining from author decisions at baseline:
 | M15 | Done | `extern fn`, `extern "lib"` blocks/direct declarations, `= "symbol"` renames, `export fn`/`export "c_sym"`, C-ABI boundary diagnostics, ABI wrapper codegen for primitives/structs/arrays/refs/slices/bools/`c_ptr`, `levy_init`/`levy_exit`, `--header`, and link-library flags. Tests: `run_ffi_libc_fixture`, `ffi_header_snapshot`, `ffi_interop_sanitized_with_multiple_c_compilers`, `m15_boundary_types_diagnostic`, `m15_declaration_errors_diagnostic`. |
 | M16 | Done | Real Levy `std::str`, `std::arr`, `std::io`, and `std::thread` implementations loaded by the module loader; dynamic variadic `str`/`format` builders; hidden minimal runtime primitives for IO/parse/thread; §10.1/10.2/10.4/10.5 examples and stdlib fixtures; integrated with M14 thread/queue support. Tests: `run_m16_str_fixture`, `run_m16_arr_fixture`, `run_m16_io_fixture`, `run_m16_io_streams_fixture`, `run_m16_format_variadic_fixture`, `run_m16_stdlib_unit_fixture`, `run_m16_spec_section10_examples`, `m16_sanitized_with_multiple_c_compilers`. |
 | M17 | Done | All 20 §11 examples, `levyc --explain`, recovery corpus, seven §12.6.2 runtime checks. |
-| M18 | Not started | No bootstrap plan/gap list/self-host subset beyond docs. |
+| M18 | Done | Levy lexer, shared vectors, deterministic stage-0 build, feature gaps, acceptance criteria and §13 v1 dispositions in [BOOTSTRAP.md](BOOTSTRAP.md). |
 
 ## M6 aggregate architecture (landed)
 
@@ -903,3 +903,24 @@ are shared between Levy modes. No compiler or standard library changes.
   6 known informative, 0 unexpected failures. No new compiler stubs.
 - `cargo test -q --workspace`: 136 passed, 0 failed, 0 ignored.
   `python3 -B tools/test_bench.py`: 11 passed.
+
+## M18 — Self-hosting preparation
+
+- `bootstrap/lexer.levy` scans its own source, including UTF-8, escapes,
+  multiline and raw strings, keywords, numeric literals and nested comments.
+  `levyc check FILE --emit-token-spans` exposes the Rust reference without
+  requiring a syntactically valid program. Both scanners read the same files.
+- `python3 tools/bootstrap.py` and `python3 tools/bootstrap.py --sanitize
+  --out target/bootstrap-san`: identical AST, IR and C across independent
+  emissions, byte-identical repeat binaries per compiler and mode. GCC and
+  Clang each matched Rust on all 129 inputs (16 vectors and 113 files),
+  27,134 tokens, 126 kinds and L0001–L0017. Generated C SHA-256:
+  `45a9f68db3a0dbdaea13eda57300d267151a723a6c2f6a2e32bf495658b178fa`.
+- `cargo test -q --workspace`: 137 passed, 0 failed, 0 ignored, including
+  `bootstrap_lexer_matches_rust_under_sanitizers`. `python3 -B tools/test_bench.py`:
+  11 passed. `python3 tools/check_grammar.py`: 25 parsed, 6 informative,
+  0 unexpected failures.
+- No new compiler stubs or dependencies. The scanner streams token ranges
+  and diagnostic codes. Literal decoding, parser, type checker, IR and C
+  generation still use Rust. The driver reads a file name from stdin; see
+  [BOOTSTRAP.md](BOOTSTRAP.md) for the remaining driver and language gaps.

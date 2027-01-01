@@ -1,0 +1,18 @@
+{
+  "empty": "",
+  "normalized": "\ufefffn main() {\r\n    // café\r    let x = 'λ';\r\n}\r",
+  "words": "import pub struct enum impl type fn let var const extern export thread recursive pure spec requires ensures ensures_err invariant decreases assert forall exists bool i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 c_ptr never if else match while for in loop block break continue return defer guard bail true false null self copy default sizeof spawn spawn_contained as as! _ _x as_1 i32x old result err",
+  "operators": "<<= >>= ..= +% -% *% .. :: -> => ?? && || == != <= >= << >> += -= *= /= %= &= |= ^= + - * / % & | ^ ! ~ < > = ? . : ; , @ # ( ) [ ] { }",
+  "numbers": "0 1_000 0b0110_0100 0o7_7 0x1a_FF 18446744073709551615 1..2 3..=5 6. 7.8 0.25e-2 100E+2 1_0.3_5e2_3 x.0.1",
+  "comments": "a/**/b /* nested /* still nested */ // */ c // to EOF",
+  "quotes": "'λ' '\\n' '\\xEE' '\\u{10ffff}' \"A\\\"B\\\\C\\0\" r\"no\\escape\" r##\"a\"#b\n\"##",
+  "multiline": "\"\"\"\n    text\n\n      sub\n    \"\"\";\n\"\"\"\n\"\"\"",
+  "bad_comment": "x /* unclosed /* inner */",
+  "bad_numbers": "0x 0b2 0o89 0x_1 1__2 0.1_ 1e2_ 1e+ 44i32 0xG 8z",
+  "bad_escape_eof": "\"cut\\",
+  "bad_escapes": "\"\\x1 \\x💧 \\u \\u{} \\u{1234567} \\u{11FFFF} \\u{D800} \\z \\λ\"",
+  "bad_strings": "\"oops\nlet ok = 3; r##\"fails\"#",
+  "bad_multiline": "\"\"\"wrong\nwrong\n  \"\"\";\n\"\"\"\ncut",
+  "bad_chars": "'' 'xy' '\\x1' 'a\n'\n💧λ $ \u0000 next",
+  "bad_char_eof": "'"
+}

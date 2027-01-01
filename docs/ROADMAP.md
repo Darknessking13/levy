@@ -339,7 +339,10 @@ without rework. Two small adjustments are recommended and used in this project:
 - **Self-hosting language gaps** (M18): variadic `str`/`format` builtins and
   compile-time-only closures could constrain writing the compiler in Levy.
 
-## Spec items needing a human decision before the relevant milestone
+## Historical design questions
+
+See [author decisions](DECISIONS.md) and [v1 dispositions](BOOTSTRAP.md#13-dispositions-for-v1)
+for the choices in the integrated compiler. The list below records the original alternatives.
 
 1. **`Queue[T]` reference counting/API** (before M14): `levy_rt.h` `levy_queue`
    has no atomic refcount despite spec §7.3/§9 note; decide whether to extend
@@ -377,8 +380,6 @@ without rework. Two small adjustments are recommended and used in this project:
 
 ## Session status
 
-- M0–M5 implemented and tested; author-decision pass landed after M5.
-- M6–M18 not completed in the continuation run; see `docs/PROGRESS.md` for the
-  exact partial state and blocking architecture work.
-- Remaining constructs parse into the AST and are rejected with span-bearing
-  "not yet implemented (milestone ...)" diagnostics where they reach sema/IR.
+- M0–M18 implemented and tested. See [progress](PROGRESS.md) for commands,
+  counts, and remaining limitations. M18 covers the Levy lexer and preparation
+  for [subsequent self-hosting stages](BOOTSTRAP.md).

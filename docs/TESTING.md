@@ -1,7 +1,7 @@
 # Testing
 
-All tests are local, deterministic, and require no network access. Rust unit
-and integration tests run with:
+The workspace tests run locally with Cargo, Python 3.9+, GCC and Clang with
+ASan and UBSan. They require no network access.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -35,6 +35,13 @@ cargo test --workspace
   require both GCC and Clang with AddressSanitizer and UndefinedBehaviorSanitizer.
 - **Runtime strict compile:** `tools/run_tests.sh` compiles `levy_rt.c` and
   `levy_contract.c` with `-std=c11 -Wall -Wextra -Werror`.
+
+## Bootstrap
+
+`cargo test -p levyc --test m18` invokes the sanitizer version of
+`python3 tools/bootstrap.py` with Cargo's test compiler. See the
+[bootstrap guide](BOOTSTRAP.md) for how to reproduce the artifact and token
+comparisons independently.
 
 ## Benchmark harness
 

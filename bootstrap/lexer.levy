@@ -1,0 +1,349 @@
+// Bootstrap scanner. Spans are half-open byte ranges in normalized UTF-8.
+import std::io;
+import std::str;
+
+type Text = [:]const u8;
+var failed: bool = false;
+
+fn normalize(raw: Text) -> [+]u8 {
+    var out: [+]u8 = [];
+    var i: i64 = 0;
+    if str::starts_with(raw, "\xEF\xBB\xBF") { i = 3; }
+    while i < raw.len {
+        if raw[i] == '\r' {
+            out.push('\n');
+            if i + 1 < raw.len && raw[i + 1] == '\n' { i += 1; }
+        } else {
+            out.push(raw[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn emit(kind: Text, start: i64, end: i64) {
+    io::println(str(kind, "\t", start, "\t", end));
+}
+
+fn error(code: Text, start: i64, end: i64) {
+    failed = true;
+    io::eprintln(str(code, "\t", start, "\t", end));
+}
+
+fn at(s: Text, i: i64) -> u8 {
+    if i >= s.len { return 0; }
+    return s[i];
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn alpha(c: u8) -> bool {
+    c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+fn hex(c: u8) -> bool {
+    digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+fn word(s: Text, start: i64) -> i64 {
+    let keywords = [
+        "import", "pub", "struct", "enum", "impl", "type", "fn", "let", "var", "const",
+        "extern", "export", "thread", "recursive", "pure", "spec", "requires", "ensures",
+        "ensures_err", "invariant", "decreases", "assert", "forall", "exists", "bool",
+        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32",
+        "f64", "c_ptr", "never", "if", "else", "match", "while", "for", "in", "loop",
+        "block", "break", "continue", "return", "defer", "guard", "bail", "true", "false",
+        "null", "self", "copy", "default", "sizeof", "spawn", "spawn_contained", "as",
+    ];
+    var i = start + 1;
+    while alpha(at(s, i)) || digit(at(s, i)) { i += 1; }
+    let text = s[start..i];
+    if str::eq(text, "as") && at(s, i) == '!' {
+        emit("as!", start, i + 1);
+        return i + 1;
+    }
+    if str::eq(text, "_") {
+        emit("Underscore", start, i);
+        return i;
+    }
+    for j in 0..keywords.len {
+        if str::eq(text, keywords[j]) {
+            emit(text, start, i);
+            return i;
+        }
+    }
+    emit("Ident", start, i);
+    return i;
+}
+
+fn digits(s: Text, start: i64, base: u8) -> i64 {
+    var i = start;
+    while i < s.len {
+        let c = s[i];
+        if c != '_' && !(base == 16 && hex(c)) && !(digit(c) && c - '0' < base) { break; }
+        i += 1;
+    }
+    return i;
+}
+
+fn bad_separators(s: Text) -> bool {
+    s.len == 0 || s[0] == '_' || s[s.len - 1] == '_' || str::contains(s, "__")
+}
+
+fn number(s: Text, start: i64) -> i64 {
+    var i = start;
+    var base: u8 = 10;
+    if s[i] == '0' {
+        let c = at(s, i + 1);
+        if c == 'x' { base = 16; }
+        if c == 'o' { base = 8; }
+        if c == 'b' { base = 2; }
+    }
+    if base != 10 {
+        i = digits(s, start + 2, base);
+        let end = i;
+        while alpha(at(s, i)) || digit(at(s, i)) { i += 1; }
+        if i != end || i == start + 2 { error("L0002", start, i); }
+        else if bad_separators(s[start + 2..i]) { error("L0003", start, i); }
+        emit("IntLit", start, i);
+        return i;
+    }
+    var floating = false;
+    i = digits(s, start, base);
+    if bad_separators(s[start..i]) { error("L0003", start, i); }
+    if at(s, i) == '.' && digit(at(s, i + 1)) {
+        floating = true;
+        let frac = i + 1;
+        i = digits(s, frac, base);
+        if bad_separators(s[frac..i]) { error("L0003", start, i); }
+    }
+    if at(s, i) == 'e' || at(s, i) == 'E' {
+        var exp = i + 1;
+        if at(s, exp) == '+' || at(s, exp) == '-' { exp += 1; }
+        if digit(at(s, exp)) {
+            floating = true;
+            i = digits(s, exp, base);
+            if bad_separators(s[exp..i]) { error("L0003", start, i); }
+        }
+    }
+    if alpha(at(s, i)) {
+        while alpha(at(s, i)) || digit(at(s, i)) { i += 1; }
+        error("L0004", start, i);
+    }
+    if floating { emit("FloatLit", start, i); }
+    else { emit("IntLit", start, i); }
+    return i;
+}
+
+fn punctuation(s: Text, start: i64) -> i64 {
+    // Longest match first.
+    let ops = ["<<=", ">>=", "..=", "+%", "-%", "*%", "..", "::", "->", "=>", "??",
+        "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=", "/=", "%=",
+        "&=", "|=", "^="];
+    for j in 0..ops.len {
+        if str::starts_with(s[start..], ops[j]) {
+            let end = start + ops[j].len;
+            emit(ops[j], start, end);
+            return end;
+        }
+    }
+    let symbol = s[start..start + 1];
+    if str::contains("+-*/%&|^!~<>=?.:;,@#()[]{}", symbol) {
+        emit(symbol, start, start + 1);
+        return start + 1;
+    }
+    let i = scalar_end(s, start);
+    error("L0017", start, i);
+    return i;
+}
+
+fn comment(s: Text, start: i64) -> i64 {
+    var i = start + 2;
+    var depth: i64 = 1;
+    while i < s.len {
+        if s[i] == '/' && at(s, i + 1) == '*' {
+            depth += 1;
+            i += 2;
+        } else if s[i] == '*' && at(s, i + 1) == '/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 { return i; }
+        } else { i += 1; }
+    }
+    error("L0001", start, i);
+    return i;
+}
+
+fn scalar_end(s: Text, start: i64) -> i64 {
+    var i = start + 1;
+    while i < s.len && (s[i] & 0xC0) == 0x80 { i += 1; }
+    return i;
+}
+
+fn hex_value(c: u8) -> i32 {
+    if digit(c) { return (c - '0') as i32; }
+    if c <= 'F' { return 10 + ((c - 'A') as i32); }
+    return 10 + ((c - 'a') as i32);
+}
+
+fn escape(s: Text, token: i64, start: i64) -> i64 {
+    if start + 1 == s.len {
+        error("L0005", token, s.len);
+        return s.len;
+    }
+    let c = s[start + 1];
+    var i = start + 2;
+    if c == 'x' {
+        while i < start + 4 && hex(at(s, i)) { i += 1; }
+        if i != start + 4 { error("L0006", start, i); }
+    } else if c == 'u' {
+        if at(s, i) != '{' {
+            error("L0007", start, i);
+            return i;
+        }
+        i += 1;
+        let first = i;
+        var value: i32 = 0;
+        while hex(at(s, i)) {
+            if i - first < 6 { value = value * 16 + hex_value(s[i]); }
+            i += 1;
+        }
+        let count = i - first;
+        if at(s, i) != '}' { error("L0007", start, i); }
+        else {
+            i += 1;
+            if count == 0 || count > 6 { error("L0007", start, i); }
+            else if value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) {
+                error("L0008", start, i);
+            }
+        }
+    } else if !str::contains("nrt0\\\"'", s[start + 1..i]) {
+        i = scalar_end(s, start + 1);
+        error("L0009", start, i);
+    }
+    return i;
+}
+
+fn character(s: Text, start: i64) -> i64 {
+    var i = start + 1;
+    if i == s.len || s[i] == '\n' {
+        error("L0015", start, i);
+    } else {
+        if s[i] == '\\' { i = escape(s, start, i); }
+        else if s[i] == '\'' { error("L0016", start, i + 1); }
+        else { i = scalar_end(s, i); }
+        if at(s, i) != '\'' {
+            error("L0015", start, i);
+            while i < s.len && s[i] != '\n' && s[i] != '\'' { i += 1; }
+        }
+        if at(s, i) == '\'' { i += 1; }
+    }
+    emit("CharLit", start, i);
+    return i;
+}
+
+fn quoted(s: Text, start: i64) -> i64 {
+    var i = start + 1;
+    while i < s.len && s[i] != '\n' && s[i] != '"' {
+        if s[i] == '\\' { i = escape(s, start, i); }
+        else { i += 1; }
+    }
+    if at(s, i) == '"' { i += 1; }
+    else { error("L0010", start, i); }
+    emit("StrLit", start, i);
+    return i;
+}
+
+fn raw_or_word(s: Text, start: i64) -> i64 {
+    var i = start + 1;
+    while at(s, i) == '#' { i += 1; }
+    if at(s, i) != '"' { return word(s, start); }
+    let hashes = s[start + 1..i];
+    i += 1;
+    while i < s.len {
+        if s[i] == '"' && str::starts_with(s[i + 1..], hashes) {
+            i += hashes.len + 1;
+            emit("RawStrLit", start, i);
+            return i;
+        }
+        i += 1;
+    }
+    error("L0011", start, i);
+    emit("RawStrLit", start, i);
+    return i;
+}
+
+fn multiline(s: Text, start: i64) -> i64 {
+    var i = start + 3;
+    while at(s, i) == ' ' || at(s, i) == '\t' { i += 1; }
+    if at(s, i) == '\n' { i += 1; }
+    else {
+        error("L0012", start, i);
+        i = start + 3;
+    }
+    let first = i;
+    while i < s.len {
+        let line = i;
+        while at(s, i) == ' ' || at(s, i) == '\t' { i += 1; }
+        if str::starts_with(s[i..], "\"\"\"") {
+            let indent = s[line..i];
+            var j = first;
+            while j < line {
+                let begin = j;
+                var blank = true;
+                while s[j] != '\n' {
+                    if s[j] != ' ' && s[j] != '\t' { blank = false; }
+                    j += 1;
+                }
+                if !str::starts_with(s[begin..j], indent) && !(blank && j - begin < indent.len) {
+                    error("L0014", start, i + 3);
+                    break;
+                }
+                j += 1;
+            }
+            emit("MultiStrLit", start, i + 3);
+            return i + 3;
+        }
+        while i < s.len && s[i] != '\n' { i += 1; }
+        if i < s.len { i += 1; }
+    }
+    error("L0013", start, i);
+    emit("MultiStrLit", start, i);
+    return i;
+}
+
+fn scan(s: Text) {
+    var i: i64 = 0;
+    while i < s.len {
+        let start = i;
+        let c = s[i];
+        if c == ' ' || c == '\t' || c == '\n' { i += 1; }
+        else if c == '/' && at(s, i + 1) == '/' {
+            while i < s.len && s[i] != '\n' { i += 1; }
+        } else if c == '/' && at(s, i + 1) == '*' { i = comment(s, i); }
+        else if c == 'r' { i = raw_or_word(s, i); }
+        else if alpha(c) { i = word(s, i); }
+        else if digit(c) { i = number(s, i); }
+        else if c == '"' && str::starts_with(s[i..], "\"\"\"") { i = multiline(s, i); }
+        else if c == '"' { i = quoted(s, i); }
+        else if c == '\'' { i = character(s, i); }
+        else { i = punctuation(s, i); }
+        assert start < i && i <= s.len;
+    }
+    emit("eof", i, i);
+}
+
+fn main() -> i32 {
+    match io::read_line() {
+        Ok(path) => {
+            match io::read_file(path) {
+                Ok(raw) => {
+                    let source = normalize(raw);
+                    scan(source);
+                },
+                Err(_) => { io::eprintln("cannot read source"); return 2; },
+            }
+        },
+        Err(_) => { io::eprintln("expected a source path"); return 2; },
+    }
+    if failed { return 1; }
+    return 0;
+}

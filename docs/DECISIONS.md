@@ -655,3 +655,13 @@ one-based Unicode scalar coordinates and half-open token spans. Number every
 source line and align gutters to the widest line number. Preserve the spec's
 wording, labels, notes and help. CLI toolchain errors move to E0901–E0904
 so they cannot masquerade as contract diagnostics.
+
+## M18 — Bootstrap boundary
+
+Use the lexer as the first Levy component. Compare token kinds, normalized
+byte ranges, diagnostic codes and status directly with the Rust lexer.
+Keep `--emit-tokens` and its snapshots unchanged. `--emit-token-spans` ends
+after lexing so the two implementations can also process isolated fragments.
+The [bootstrap plan](BOOTSTRAP.md) records the v1 disposition of all 16 §13
+questions, including the separation between E0809 today and the future
+verifier policy. No v1.1 extension was required for the scanner.

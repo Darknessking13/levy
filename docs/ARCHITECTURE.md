@@ -16,7 +16,8 @@ source file(s)
        ├─ levy-lexer ── tokens with byte spans; all literal decoders
        ├─ levy-parser ── full grammar -> levy-ast::Ast (arena)
        └─ levy-sema::check ── defs/locals/types/resolutions -> CheckedProgram
-  └─ levy-ir::lower ── typed M5 executable subset -> IrProgram (with spans)
+  └─ levy-analysis ── root sets, liveness, recursion and stack planning
+  └─ levy-ir::lower ── typed program -> IrProgram (with spans)
   └─ levy-codegen-c::generate ── readable C11 with #line and levy_ prefixes
   └─ levyc ── writes temp C, invokes detected C compiler + runtime .c files
 ```
@@ -39,10 +40,10 @@ source file(s)
   and checker (`check.rs` + `check_expr.rs`). `BuiltinKind` covers the
   `std::io` print family plus `str`/`abort`/`exit`/option/error constructors.
   Unsupported constructs produce `E1009 not yet implemented (milestone Mx)`.
-- **`levy-ir`** — lowers functions, scalar locals, control flow, arithmetic,
-  calls, string literals, and M5 builtins. Unsupported AST shapes are rejected
-  here with the same span-bearing E1009 style. String literals are interned.
-- **`levy-analysis`** — placeholder pass-through for M6+ analyses.
+- **`levy-ir`** — lowers checked functions, aggregates, contracts, calls,
+  control flow and builtins. String literals are interned.
+- **`levy-analysis`** — checks view lifetimes, invalidation by container changes,
+  recursive stack usage and reference storage. Computes data-stack assignments.
 - **`levy-codegen-c`** — emits one C11 translation unit. Identifiers get
   `levy_` prefixes (`levy_fn_m<module>_<name>`, `levy_l<id>_<name>`). Source
   spans become `#line` directives. Arithmetic is centralized in generated
@@ -53,8 +54,8 @@ source file(s)
   changes Levy semantics. `levy_main` is wrapped by a generated C `main` that
   initializes/destroys the runtime context.
 - **`runtime/levy_rt.c` / `runtime/levy_contract.c`** — link-complete C11
-  runtime. Core context/slice/abort helpers and the contract table/handler
-  work; thread/queue APIs are safe stubs that return failure until M14.
+  runtime. Includes data stacks, error propagation, contract metadata and
+  failure handling, thread contexts, queues and byte I/O.
 - **`levyc`** — CLI parsing, compiler detection (`tcc` preferred for debug
   builds, else `cc`/`gcc`/`clang`), contract mode recording, temporary build
   and run handling.
@@ -70,18 +71,25 @@ pipeline (for example, codegen runs only after confirming an entry point).
 
 - One translation unit, includes `levy_rt.h` and `levy_contract.h`.
 - Contract mode macro is defined before including headers and recorded in
-  `levy_contract_mode` / `levy_contract_mode_tag` (default `full`).
+  `levy_contract_mode` / `levy_contract_mode_tag` (`full` for debug,
+  `requires` for release unless overridden).
 - String literals are `static const unsigned char levy_str_N[]` exposed as
   `levy_slice` byte slices.
-- `str(...)` currently uses a fixed 1024-byte local buffer in generated code;
-  `std::str` real builders are an M16 deliverable.
+- `str(...)` and `format(...)` build growable byte arrays on data stacks.
 - Generated code is tested with `cc -std=c11 -Wall -Wextra -Werror`.
 
 
-## Planned ownership map for parallel milestones (M11–M16; not executed)
+## Bootstrap boundary
 
-This map is recorded before any parallel worktrees are created. No M11–M16
-worktree was started in this run because M6–M10 prerequisites did not land.
+`bootstrap/lexer.levy` implements the scanner independently. The stage-0 CLI
+exposes `--emit-token-spans` to compare tokens and errors without invoking
+the parser. See [BOOTSTRAP.md](BOOTSTRAP.md) for the build, interface and
+criteria for replacing subsequent compiler stages.
+
+## Historical worktree plan
+
+The original division of work follows. The integrated implementation paths
+and validation records are in [PROGRESS.md](PROGRESS.md).
 
 | Milestone | Primary owner paths | Shared interfaces requiring integrator |
 |---|---|---|
