@@ -100,7 +100,33 @@ elements. It cannot be interpreted as the cost of an individual comparison.
 
 ## Compare revisions
 
-Compare against the [M0–M16 baseline](baselines/m0-m16.json):
+Compare against the [three-language runtime baseline](baselines/m0-m16-runtime.json):
+
+```sh
+python3 tools/bench.py runtime --contracts all --baseline benchmarks/baselines/m0-m16-runtime.json
+```
+
+Recorded at `02daaea` on Linux x86-64, AMD EPYC 7763, GCC 13.3.0 and Rust
+1.101.0. Median ns/unit for the release default (`requires`), seven measured
+samples after one warmup:
+
+| Case | Levy | C | Rust | Levy/C | Levy/Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Arithmetic | 9.77 | 4.09 | 4.11 | 2.39 | 2.37 |
+| Contracts | 9.95 | 4.11 | 4.56 | 2.42 | 2.18 |
+| Arrays | 4.56 | 4.46 | 4.73 | 1.02 | 0.96 |
+| Growth | 36.87 | 6.52 | 7.55 | 5.65 | 4.89 |
+| Results | 32.14 | 0.67 | 0.78 | 48.09 | 41.37 |
+| Pool | 29.09 | 8.90 | 11.72 | 3.27 | 2.48 |
+| Queue | 274.81 | 95.16 | 1,247.86 | 2.89 | 0.22 |
+| Sort | 384.39 | 74.49 | 101.82 | 5.16 | 3.78 |
+| Format | 102.43 | 69.79 | 37.10 | 1.47 | 2.76 |
+
+Queue timing was especially variable: Levy's median was 13.74 ms with a
+6.62 ms MAD. Repeat it on your target system before drawing conclusions
+about thread performance. Ratios use unrounded timings.
+
+Compare Levy alone against the [original M0–M16 baseline](baselines/m0-m16.json):
 
 ```sh
 python3 tools/bench.py --languages levy --contracts all --baseline benchmarks/baselines/m0-m16.json

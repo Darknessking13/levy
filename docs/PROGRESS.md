@@ -866,3 +866,20 @@ POSIX `clock_gettime`. M17 and M18 are still paused.
   recorded [357 timed samples](../benchmarks/baselines/m0-m16.json) after one
   warmup per case and mode at harness revision `67c49bb`. Verified all 51
   workload hashes and recomputed the summaries from the raw samples.
+
+### C and Rust runtime comparisons
+
+`python3 tools/bench.py runtime` now compares all nine workloads side by
+side. The implementations use the original C timer and expected checksums.
+`--languages levy` preserves the earlier scope. The `contracts` workload
+matches the selected checks in each language; other C and Rust measurements
+are shared between Levy modes. No compiler or standard library changes.
+
+- `python3 tools/bench.py runtime --contracts all --output benchmarks/baselines/m0-m16-runtime.json`:
+  [343 samples](../benchmarks/baselines/m0-m16-runtime.json) at `02daaea`.
+  Verified the 49 fingerprints and summaries and all 54 time ratios.
+- `python3 tools/bench.py runtime --sanitize --contracts all`: 76 strict
+  GCC/Clang ASan/UBSan builds and runs passed for generated and handwritten
+  C. All 11 Rust variants passed with overflow checks and debug assertions.
+- `python3 -B tools/test_bench.py`: 11 passed. `cargo test -q --workspace`:
+  131 passed, 0 failed, 0 ignored. M17 and M18 remain paused.
