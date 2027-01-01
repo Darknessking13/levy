@@ -1,7 +1,8 @@
 error[E0201]: cannot implicitly copy non-fixed value `xs` of type `[+]i32`
  --> input.levy:3:14
   |
+2 |     var xs: [+]i32 = [1, 2];
 3 |     let ys = xs;
-  |              -- copying a non-fixed array is O(n) and must be explicit
+  |              ^^ copying a non-fixed array is O(n) and must be explicit
   |
-  = help: write `let copy_xs = copy(xs);` to clone, or `let r = &xs;` to borrow
+  = help: write `let ys = copy(xs);` to clone, or `let r = &xs;` to borrow

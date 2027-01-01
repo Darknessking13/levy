@@ -2,7 +2,7 @@ error[E0601]: function value cannot escape into variable `cb`
  --> input.levy:2:14
   |
 2 |     let cb = |x: i32| x + 1;
-  |              -------------- closure cannot be bound to a variable, stored in data, or returned
+  |              ^^^^^^^^^^^^^^ closure cannot be bound to a variable, stored in data, or returned
   |
   = note: in Levy v1, closures are compile-time-only arguments to generic `[F: fn(...)]` parameters
   = help: pass the closure directly to a generic helper, or replace dynamic dispatch with an `enum` + `match`

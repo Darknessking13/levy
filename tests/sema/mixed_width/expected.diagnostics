@@ -1,8 +1,10 @@
 error[E0302]: cannot add `u32` and `i32` without an explicit cast
- --> input.levy:4:13
+ --> input.levy:4:15
   |
 4 |     let z = a + b;
-  |             ^
+  |             - ^ - `i32`
+  |             |
+  |             `u32`
   |
   = note: Levy performs arithmetic at exact operand widths and never widens signed/unsigned implicitly
-  = help: cast explicitly, e.g., `(a as i64) + (b as i64)` or `a + (b as i32)`
+  = help: cast explicitly, e.g., `(a as i64) + (b as i64)` or `a + (b as u32)`

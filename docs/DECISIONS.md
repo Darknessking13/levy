@@ -640,3 +640,18 @@ skipping it.
   `full` also checks bindings, assignments, fields and returns. `off` disables
   runtime refinement checks. Wrapping arithmetic in generated predicates leaves ordinary
   debug assertions and contracts under their existing overflow policy.
+
+## M17 — Diagnostic snapshot retarget (separate commit)
+
+Keep every existing input, error code, headline and byte-for-byte assertion.
+Update the 14 affected stderr files: M8/M9 and `tests/sema` gain the §11
+annotations and concrete suggestions, M10 uses primary carets, M11 includes
+intervening source lines, and M12 fragment errors are ordered by source.
+
+The printed examples sometimes disagree with their own excerpts (e.g. §11.1
+`buf[..]` begins at column 16, §11.4 `words` at 18, §11.8 `walk` at 9;
+§11.12 underlines eight positions for six characters). Use the actual file,
+one-based Unicode scalar coordinates and half-open token spans. Number every
+source line and align gutters to the widest line number. Preserve the spec's
+wording, labels, notes and help. CLI toolchain errors move to E0901–E0904
+so they cannot masquerade as contract diagnostics.

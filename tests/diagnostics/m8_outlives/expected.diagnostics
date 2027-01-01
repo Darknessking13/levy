@@ -1,9 +1,12 @@
 error[E0101]: reference `view` outlives its root `buf`
- --> input.levy:6:9
+ --> input.levy:6:16
   |
+3 |     var view: [:]i32 = [1];
+  |         ---- `view` lives in outer scope (depth 1)
+4 |     if true {
 5 |         var buf: [+]i32 = [1, 2];
-  |             --- `buf` is owned here (depth 2)
+  |             --- `buf` is owned here (depth 2) and freed at `}`
 6 |         view = buf[..];
-  |         ---- `view` cannot outlive `buf`
+  |                ^^^^^^^ slice rooted at `buf` cannot be stored into `view`
   |
-  = help: declare `buf` in the same or outer scope as `view`, or copy the bytes if owned storage is needed
+  = help: declare `buf` in the same or outer scope as `view`, or copy the data into owned storage

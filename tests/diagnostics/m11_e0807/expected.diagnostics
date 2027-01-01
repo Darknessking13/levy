@@ -3,6 +3,7 @@ error[E0807]: function with `ensures` can exit with an error but has no `ensures
   |
 3 | fn fetch(id: i64) -> Data ! FetchErr
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returns `Err` and declares `ensures`
+4 |     requires id >= 0
 5 |     ensures result.len > 0
   |             -------------- add `ensures_err _ => ...` or a specific error clause
   |

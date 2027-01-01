@@ -1,7 +1,10 @@
 error[E0401]: non-exhaustive `match`: variant `Shape.Rect { .. }` not covered
- --> input.levy:3:5
+ --> input.levy:3:11
   |
 3 |     match shape {
-  |     ^
+  |           ^^^^^ patterns do not cover all cases of `Shape`
+4 |         Shape.Dot => 0.0,
+5 |         Shape.Circle(r) => 3.14159 * r * r,
+6 |     }
   |
   = help: add an arm for `Shape.Rect { w, h }` or a catch-all `_ => ...`

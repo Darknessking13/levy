@@ -1,17 +1,3 @@
-error[E0804]: array length cannot be negative
- --> input.levy:5:22
-  |
-5 | type Negative = [u8; -1];
-  |                      ^
-  |
-
-error[E0804]: array length is not a compile-time constant from the decidable fragment
- --> input.levy:6:34
-  |
-6 | fn runtime(n: i32) { var a: [u8; n]; }
-  |                                  ^
-  |
-
 error[E0804]: refinement predicate is outside the decidable fragment
  --> input.levy:1:23
   |
@@ -44,4 +30,18 @@ error[E0804]: refinement predicate must have type `bool`, found `i32`
   |
 4 | type Number = { x: i32 | x + 1 };
   |                          ^
+  |
+
+error[E0804]: array length cannot be negative
+ --> input.levy:5:22
+  |
+5 | type Negative = [u8; -1];
+  |                      ^
+  |
+
+error[E0804]: array length is not a compile-time constant from the decidable fragment
+ --> input.levy:6:34
+  |
+6 | fn runtime(n: i32) { var a: [u8; n]; }
+  |                                  ^
   |
