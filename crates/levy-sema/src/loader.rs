@@ -3,10 +3,10 @@
 //! File mapping decision (recorded in docs/DECISIONS.md): `import a::b;` is
 //! resolved relative to the importing package's root as `a/b.levy`; a single
 //! segment `import util;` resolves to `util.levy`. `std::{io,str,arr,thread}`
-//! resolve to the shipped Levy sources under the compiler's `std/` directory
-//! and are checked like ordinary modules.
+//! resolve to library projects under `std/`. Their imports use their own
+//! manifests, while all projects share one canonical module cache.
 
-use crate::project::Project;
+use crate::project::{Project, ProjectError};
 use levy_ast::{Ast, NodeKind};
 use levy_diag::{Diagnostic, SourceMap, Span};
 use std::collections::HashMap;
@@ -44,11 +44,25 @@ pub struct LoadedProgram {
 
 pub const BUILTIN_STD_MODULES: &[&str] = &["io", "str", "arr", "thread"];
 
+/// Package indices are local to the project that declared the dependency.
+#[derive(Clone, Copy)]
+struct PackageRef<'a> {
+    project: &'a Project,
+    id: usize,
+}
+
+impl<'a> PackageRef<'a> {
+    fn primary(project: &'a Project) -> Self {
+        Self { project, id: 0 }
+    }
+}
+
 struct Loader<'a> {
     sm: &'a mut SourceMap,
     project: &'a Project,
     modules: Vec<LoadedModule>,
     by_key: HashMap<PathBuf, usize>,
+    std_modules: HashMap<String, usize>,
     loading: Vec<PathBuf>,
     import_order: Vec<usize>,
     diagnostics: Vec<Diagnostic>,
@@ -98,11 +112,12 @@ pub fn load_project(
         sm,
         modules: Vec::new(),
         by_key: HashMap::new(),
+        std_modules: HashMap::new(),
         loading: Vec::new(),
         import_order: Vec::new(),
         diagnostics: Vec::new(),
     };
-    let entry = match loader.load_file(0, entry_path, None, None, None) {
+    let entry = match loader.load_file(PackageRef::primary(project), entry_path, None, None, None) {
         Some(idx) => idx,
         None => {
             // Failed to read entry file: represent an empty module so callers
@@ -124,7 +139,7 @@ pub fn load_project(
 impl<'a> Loader<'a> {
     fn load_file(
         &mut self,
-        package: usize,
+        package: PackageRef<'_>,
         path: &Path,
         module_path: Option<Vec<String>>,
         at_span: Option<Span>,
@@ -159,10 +174,13 @@ impl<'a> Loader<'a> {
                 return None;
             }
         };
-        let display_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
+        let display_name = match module_path.as_deref() {
+            Some([prefix, name]) if prefix == "std" => format!("std::{name}"),
+            _ => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+        };
         let source = self
             .sm
             .add_file_with_path(display_name.clone(), path.to_path_buf(), &raw);
@@ -219,66 +237,104 @@ impl<'a> Loader<'a> {
         Some(idx)
     }
 
-    fn std_file(&self, name: &str) -> Option<PathBuf> {
-        let file = format!("{}.levy", name);
+    fn std_source(&self, name: &str) -> Result<(Option<Project>, PathBuf), ProjectError> {
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(dir) = std::env::var("LEVY_STD_DIR") {
-            candidates.push(PathBuf::from(dir).join(&file));
+        if let Some(dir) = std::env::var_os("LEVY_STD_DIR") {
+            candidates.push(PathBuf::from(dir));
         }
         // The compiler source tree ships std/ at the repository root.
-        candidates.push(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../std")
-                .join(&file),
-        );
+        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std"));
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 for up in ["", "..", "../..", "../../.."] {
-                    candidates.push(dir.join(up).join("std").join(&file));
+                    candidates.push(dir.join(up).join("std"));
                 }
             }
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("std").join(&file));
+        candidates.push(PathBuf::from("std"));
+        candidates.extend(
+            self.project
+                .primary()
+                .root
+                .ancestors()
+                .map(|r| r.join("std")),
+        );
+        for dir in candidates {
+            let root = dir.join(name);
+            let manifest = root.join("levy.toml");
+            if manifest.is_file() {
+                // A broken override must surface its own error, not silently
+                // select the compiler's bundled copy.
+                let project = Project::discover(None, Some(&root))?;
+                let package = project.primary();
+                if !package.manifest.as_ref().is_some_and(|m| m.library) {
+                    return Err(format!(
+                        "{}: std::{name} requires package kind `lib`",
+                        manifest.display()
+                    )
+                    .into());
+                }
+                let entry = package.entry();
+                if !entry.is_file() {
+                    return Err(format!(
+                        "{}: missing entry `{}`",
+                        manifest.display(),
+                        entry.display()
+                    )
+                    .into());
+                }
+                // Keep a relative LEVY_STD_DIR relative in C #line directives.
+                // load_file canonicalizes paths separately for module identity.
+                let path = match entry.strip_prefix(&package.root) {
+                    Ok(relative) => root.join(relative),
+                    Err(_) => entry,
+                };
+                return Ok((Some(project), path));
+            }
+            // Preserve existing flat LEVY_STD_DIR installations.
+            let flat = root.with_extension("levy");
+            if flat.is_file() {
+                return Ok((None, flat));
+            }
         }
-        candidates.push(Path::new("std").join(&file));
-        let mut root = Some(self.project.primary().root.as_path());
-        while let Some(r) = root {
-            candidates.push(r.join("std").join(&file));
-            root = r.parent();
-        }
-        candidates.into_iter().find(|p| p.is_file())
+        Err(ProjectError {
+            code: "E1000",
+            message: format!(
+                "cannot locate standard module `std::{name}` (expected std/{name}/levy.toml)"
+            ),
+        })
     }
 
     fn ensure_std(&mut self, name: &str, span: Span) -> ImportTarget {
-        let key = format!("std::{}", name);
-        let Some(path) = self.std_file(name) else {
-            let sp = if span.is_dummy() { Span::dummy() } else { span };
-            self.diagnostics.push(Diagnostic::error(
-                "E1000",
-                format!(
-                    "cannot locate standard module `std::{}` (expected std/{}.levy)",
-                    name, name
-                ),
-                sp,
-            ));
-            return ImportTarget::Missing;
+        if let Some(&idx) = self.std_modules.get(name) {
+            return ImportTarget::Module(idx);
+        }
+        let (project, path) = match self.std_source(name) {
+            Ok(source) => source,
+            Err(e) => {
+                self.diagnostics
+                    .push(Diagnostic::error(e.code, e.message, span));
+                return ImportTarget::Missing;
+            }
         };
         match self.load_file(
-            0,
+            PackageRef::primary(project.as_ref().unwrap_or(self.project)),
             &path,
             Some(vec!["std".to_string(), name.to_string()]),
             Some(span),
-            Some(key.clone()),
+            Some(format!("std::{name}")),
         ) {
-            Some(idx) => ImportTarget::Module(idx),
+            Some(idx) => {
+                self.std_modules.insert(name.to_owned(), idx);
+                ImportTarget::Module(idx)
+            }
             None => ImportTarget::Missing,
         }
     }
 
     fn resolve_import(
         &mut self,
-        package: usize,
+        package: PackageRef<'_>,
         segs: &[String],
         span: Span,
         from: &[String],
@@ -298,10 +354,13 @@ impl<'a> Loader<'a> {
             ));
             return ImportTarget::Missing;
         }
-        let owner = &self.project.packages[package];
+        let owner = &package.project.packages[package.id];
         let dependency = owner.dependencies.get(&segs[0]);
-        let package = dependency.map_or(package, |dep| dep.package);
-        let root = &self.project.packages[package].root;
+        let package = PackageRef {
+            id: dependency.map_or(package.id, |dep| dep.package),
+            ..package
+        };
+        let root = &package.project.packages[package.id].root;
         let file_for = |len| match dependency {
             Some(dep) if len == 1 => dep.file.clone(),
             Some(_) => root.join(segs[1..len].join("/")).with_extension("levy"),

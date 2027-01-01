@@ -1,6 +1,7 @@
 # Progress
 
-Last updated: M0–M19 integrated. See [projects and modules](PROJECTS.md),
+Last updated: M0–M20 integrated. See [standard library projects](../std/README.md),
+[projects and modules](PROJECTS.md),
 the [bootstrap plan](BOOTSTRAP.md) and
 [benchmark harness](../benchmarks/README.md).
 
@@ -959,3 +960,34 @@ are shared between Levy modes. No compiler or standard library changes.
   registry resolution, general TOML support and separate Levy compilation
   remain outside this milestone. Existing `impl` block support is unchanged
   (the semantic checker still reports E1009).
+
+## M20 — Standard library projects
+
+- Moved `arr`, `io`, `str` and `thread` into independent `std/<name>/`
+  library projects. Each has a `levy.toml`, `src/lib.levy` and a runnable
+  Levy test under `tests/`. All implementation lines apart from comments
+  match M19. Existing `std::` imports and flat `LEVY_STD_DIR` overrides work.
+- `cargo test -q --workspace --locked --offline`: 149 passed, 0 failed,
+  0 ignored. The original fixtures and `verify/` are unchanged.
+- `cargo build --release --locked --offline -p levyc` succeeded. Built each
+  library with `levyc build std/<name>` and `levyc build std/<name> --release`.
+  `cargo test -p levyc --test m20`: 3 passed. Parser discovery now recurses
+  through `examples/` and `std/` and checks for empty source sets.
+- Compared generated C for all 10 `tests/run/m16*` programs with the M19
+  flat sources and the new projects. Only `#line` directives differed.
+  A relocated copy of `std/` passed `m16_stdlib` in all three contract modes.
+- Compiled the four libraries and ran their local tests in both profiles
+  with GCC and Clang, `-std=c11 -Wall -Wextra -Werror`, `-O0` or `-O2`,
+  `-fsanitize=address,undefined -fno-sanitize-recover=all`. All 16 object
+  builds and 16 test runs passed. Tests used `--contracts=full` in both
+  profiles to exercise every assertion.
+- `python3 tools/bootstrap.py --levyc target/debug/levyc` with and without
+  `--sanitize --out target/bootstrap-san`: GCC and Clang matched Rust on
+  136 inputs, 27,490 tokens, 126 token kinds and 17 diagnostic codes. C now
+  references the new library source paths. Repeat builds were identical;
+  generated C SHA-256 `4a2cc7a702bfdaa8ae8ccf974cc7a24f13611478330ea5f5f5b898664088feb5`.
+- `python3 tools/check_grammar.py`: 25 parsed, 6 known informative, 0
+  unexpected failures. `python3 -B tools/test_bench.py`: 11 passed.
+- No new compiler stubs or external dependencies. Standard library imports
+  continue to compile from source. Generic functions specialize in consumers;
+  `str(...)` and `format(...)` remain compiler builtins.

@@ -684,3 +684,17 @@ verifier policy. No v1.1 extension was required for the scanner.
   module path, and every additional segment must be public. Keep `export fn`
   for the C ABI. Libraries are source dependencies; their standalone build
   produces a relocatable object for C interop.
+
+## M20 — Standard library projects
+
+- Move the four M16 implementations into [library projects](../std/README.md)
+  under `std/<name>/`. Keep the public module names and function signatures.
+  Each package uses the M19 manifest format and resolves its own local imports
+  and dependencies. The consumer still selects the compilation profile.
+- Keep the M16 search order. Within each candidate directory prefer a project
+  manifest, then accept a legacy flat source file. Diagnose an invalid selected
+  project instead of looking elsewhere. Share the canonical file cache and
+  import cycle checks between the application and all standard projects.
+- Preserve relative entry paths for `LEVY_STD_DIR=std` so the bootstrap C
+  contains reproducible `#line` paths. Extend parser test discovery recursively
+  to cover every relocated source and local test. No fixtures were retargeted.

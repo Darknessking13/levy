@@ -84,10 +84,15 @@ fn every_spec_levy_block_parses() {
 fn examples_and_std_parse() {
     let root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
     for dir in ["examples", "std"] {
-        let d = root.join(dir);
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for entry in entries.flatten() {
-            let p = entry.path();
+        let mut pending = vec![root.join(dir)];
+        let mut parsed = 0;
+        while let Some(p) = pending.pop() {
+            if p.is_dir() {
+                for entry in std::fs::read_dir(&p).unwrap() {
+                    pending.push(entry.unwrap().path());
+                }
+                continue;
+            }
             if p.extension().and_then(|s| s.to_str()) != Some("levy") {
                 continue;
             }
@@ -100,6 +105,8 @@ fn examples_and_std_parse() {
             let mut diags = lexed.diagnostics;
             diags.extend(res.diagnostics);
             assert!(diags.is_empty(), "{} failed to parse:\n{}", p.display(), levy_diag::render_all(&diags, &sm));
+            parsed += 1;
         }
+        assert!(parsed > 0, "no Levy sources found under {dir}/");
     }
 }

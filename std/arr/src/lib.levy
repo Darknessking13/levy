@@ -1,4 +1,4 @@
-// std::arr — real Levy generic array helpers using M10 generics/closures.
+// std::arr — generic array and slice helpers.
 
 pub fn swap[T](a: &T, b: &T) {
     let tmp = *a;

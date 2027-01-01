@@ -116,7 +116,9 @@ with the manifest path and line. Use the exact table names shown above.
 `import lib::math;` loads `lib/math.levy` relative to the package root and
 binds `math`. `import lib::math as m;` binds `m`. A selective import such as
 `import lib::math::{answer};` binds just the requested names. `std::io`,
-`std::str`, `std::arr` and `std::thread` use the shipped standard library.
+`std::str`, `std::arr` and `std::thread` use the shipped
+[standard library projects](../std/README.md). For example, `import std::io;`
+selects `std/io/levy.toml`, whose entry is `std/io/src/lib.levy`.
 
 Each `[dependencies]` key is a non-keyword ASCII Levy identifier other than
 `std` or `_`. The value is a local directory or `.levy` file, written as a

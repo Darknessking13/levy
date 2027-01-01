@@ -39,6 +39,10 @@ cargo test --workspace
   checks configuration, output paths, library builds, public imports,
   visibility, cycles and initialization order, and runs the shipped example.
   Generated C and the library host run under GCC and Clang ASan/UBSan.
+- **Standard library projects:** `cargo test -p levyc --test m20` checks and
+  builds all four [libraries](../std/README.md), runs their local programs and
+  verifies manifest selection, isolated imports, dependencies, cycles and
+  compatibility with flat `LEVY_STD_DIR` overrides.
 
 ## Bootstrap
 

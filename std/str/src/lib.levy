@@ -1,4 +1,4 @@
-// std::str — real Levy implementation of §8.2 string helpers.
+// std::str — byte string helpers, UTF-8 validation and number parsing.
 
 pub enum ParseErr { Empty, InvalidDigit, Overflow }
 

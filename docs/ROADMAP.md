@@ -307,6 +307,17 @@ Each milestone lists: **Goal**, **Spec sections**, **Deliverables**, **Tests
 - **Main risk:** Resolving names from another package's scope or initializing
   shared globals before their dependencies.
 
+### M20 — Standard library projects
+- **Goal:** Build each §8 standard module as an independent Levy project.
+- **Spec sections:** §8.2–§8.5.
+- **Deliverables:** Four `kind = "lib"` projects with manifests, sources and
+  local tests, plus project-aware `std::` lookup.
+- **Tests:** Debug and release builds, local Levy programs, existing M16
+  integration tests, override validation and deterministic bootstrap checks.
+- **Size:** S.
+- **Main risk:** An import inside a standard module resolving against the
+  consuming program's root.
+
 ## Suggested sequence adjustments
 
 The proposed M0–M18 order is preserved because each milestone unlocks the next
@@ -392,6 +403,6 @@ for the choices in the integrated compiler. The list below records the original 
 
 ## Session status
 
-- M0–M19 implemented and tested. See [progress](PROGRESS.md) for commands,
+- M0–M20 implemented and tested. See [progress](PROGRESS.md) for commands,
   counts, and remaining limitations. M18 covers the Levy lexer and preparation
   for [subsequent self-hosting stages](BOOTSTRAP.md).

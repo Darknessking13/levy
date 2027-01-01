@@ -1,4 +1,4 @@
-# Levy (v1 compiler — milestones M0–M19)
+# Levy (v1 compiler — milestones M0–M20)
 
 A Rust implementation of the Levy compiler targeting C11. The integrated
 compiler supports arrays and slices, generics, closures, contracts, refinements,
@@ -32,6 +32,11 @@ Try the [example project](examples/project/levy.toml) and its local library:
 or its subdirectories, run `levyc check`, `levyc run` or `levyc build`.
 See [Projects and modules](docs/PROJECTS.md) for profiles, configuration
 precedence, library builds, local dependencies and public re-exports.
+
+The [standard library](std/README.md) contains four independent projects:
+`std/arr`, `std/io`, `std/str` and `std/thread`. For example, run
+`./target/release/levyc build std/io --release` to build the I/O library.
+Programs continue to use `import std::io;`.
 
 ## CLI
 
@@ -69,6 +74,7 @@ sanitizer checks and JSON baseline comparisons.
 
 - `spec/` — normative spec and grammar (`LEVY_SPEC.md`, `grammar.ebnf`)
 - `runtime/` — C11 runtime headers and `.c` implementations
+- `std/` — Levy standard library projects and their local tests
 - `crates/levy-diag` — spans, sources, diagnostics
 - `crates/levy-lexer` — hand-written lexer
 - `crates/levy-ast` — index-based AST arena

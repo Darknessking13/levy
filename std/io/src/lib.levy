@@ -1,4 +1,4 @@
-// std::io — real Levy implementation over minimal runtime byte-I/O primitives.
+// std::io — console and file operations over runtime byte-I/O primitives.
 
 pub enum IoErr { NotFound, PermissionDenied, IoFailure, InvalidUtf8 }
 

@@ -1,0 +1,7 @@
+import src::lib as io;
+
+fn main() {
+    io::print("hello, ");
+    io::println("Levy!");
+    io::eprintln("stderr");
+}

@@ -1,0 +1,7 @@
+import src::lib as threads;
+
+fn main() {
+    let count = threads::hardware_threads();
+    assert count >= 1;
+    threads::sleep_ms(0);
+}

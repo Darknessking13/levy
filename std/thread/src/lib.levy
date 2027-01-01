@@ -1,5 +1,4 @@
-// std::thread — real Levy wrappers over minimal runtime primitives.
-// Owned worker spawn and queues remain gated on M14.
+// std::thread — processor count and sleep operations.
 
 pub fn hardware_threads() -> i64 {
     return __levy_thread_hardware_threads();

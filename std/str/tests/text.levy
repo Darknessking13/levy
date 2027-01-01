@@ -1,0 +1,12 @@
+import src::lib as text;
+
+fn main() {
+    let s = text::trim(" \tLevy 42\n");
+    let trimmed = text::eq(s, "Levy 42");
+    let valid = text::is_valid_utf8(s);
+    assert trimmed && valid;
+    let words = text::words(s);
+    assert words.len == 2;
+    let second = text::eq(words[1], "42");
+    assert second;
+}

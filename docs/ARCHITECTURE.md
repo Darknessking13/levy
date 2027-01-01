@@ -99,11 +99,12 @@ and validation records are in [PROGRESS.md](PROGRESS.md).
 | M13 pools | `crates/levy-sema/src/pools.rs`, `crates/levy-analysis/src/pools.rs`, `crates/levy-codegen-c/src/pools.rs`, `runtime/levy_rt.c` pool section | aggregate layout table (M6), IR handles/pool ops, runtime header additions |
 | M14 threads/queues | `crates/levy-sema/src/flat.rs`, `crates/levy-codegen-c/src/threads.rs`, `runtime/levy_rt.c` thread/queue section | IR thread/queue ops, CLI link flags, split Sender/Receiver runtime API |
 | M15 FFI | `crates/levy-codegen-c/src/ffi.rs`, `crates/levyc/src/header.rs`, `tests/ffi/` | extern/export AST lowering, CLI `--header`, C ABI type layout |
-| M16 stdlib | `std/*.levy`, `crates/levy-sema/src/stdlib.rs` | builtin module resolution, variadic `str`/`format` lowering |
+| M16 stdlib | `std/*/src/lib.levy`, `crates/levy-sema/src/loader.rs` | standard module resolution, variadic `str`/`format` lowering |
 | M12 refinements | `crates/levy-sema/src/fragment.rs`, `crates/levy-analysis/src/refinement.rs`, `crates/levy-codegen-c/src/refinement.rs` | M11 contract checks, const evaluator |
 | M17 diagnostics | `crates/levy-diag`, `tests/diagnostics/*`, diagnostic registry | all milestone diagnostic emitters |
 | M18 self-host | `docs/BOOTSTRAP.md`, `std/`, self-host test crate/dir | completed M6–M17 |
 | M19 projects | `levy-sema/src/project.rs`, module loader, driver and `examples/project/` | module scopes, global initialization, build profiles |
+| M20 standard library projects | `std/*/levy.toml`, `std/*/tests/`, module loader | per-library package roots, shared canonical module cache |
 
 Integrator owns `crates/levy-ir`, `crates/levyc`, shared tests, and merges
 worktrees one at a time, running the full suite after every merge.
