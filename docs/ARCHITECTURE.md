@@ -11,7 +11,8 @@ snapshot tests.
 ## Pipeline
 
 ```
-source file(s)
+explicit source file or levy.toml project
+  └─ levy-sema::project ── discovers roots, validates manifests and resolves local dependencies
   └─ levy-sema::loader ── reads modules, lexes+parses each file (one file = one module)
        ├─ levy-lexer ── tokens with byte spans; all literal decoders
        ├─ levy-parser ── full grammar -> levy-ast::Ast (arena)
@@ -36,7 +37,8 @@ source file(s)
   `spec/grammar.ebnf`, context-sensitive rules (struct-literal suppression,
   block-ended statements, tuple/float splitting, bail `to`, contract names),
   and error recovery. Valid future constructs still parse into the AST.
-- **`levy-sema`** — loader (`loader.rs`), type/definition model (`types.rs`),
+- **`levy-sema`** — [project configuration](PROJECTS.md) (`project.rs`),
+  loader (`loader.rs`), type/definition model (`types.rs`),
   and checker (`check.rs` + `check_expr.rs`). `BuiltinKind` covers the
   `std::io` print family plus `str`/`abort`/`exit`/option/error constructors.
   Unsupported constructs produce `E1009 not yet implemented (milestone Mx)`.
@@ -101,6 +103,7 @@ and validation records are in [PROGRESS.md](PROGRESS.md).
 | M12 refinements | `crates/levy-sema/src/fragment.rs`, `crates/levy-analysis/src/refinement.rs`, `crates/levy-codegen-c/src/refinement.rs` | M11 contract checks, const evaluator |
 | M17 diagnostics | `crates/levy-diag`, `tests/diagnostics/*`, diagnostic registry | all milestone diagnostic emitters |
 | M18 self-host | `docs/BOOTSTRAP.md`, `std/`, self-host test crate/dir | completed M6–M17 |
+| M19 projects | `levy-sema/src/project.rs`, module loader, driver and `examples/project/` | module scopes, global initialization, build profiles |
 
 Integrator owns `crates/levy-ir`, `crates/levyc`, shared tests, and merges
 worktrees one at a time, running the full suite after every merge.

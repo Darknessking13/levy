@@ -1,0 +1,6 @@
+import std::io;
+import messages::{greet};
+
+fn main() {
+    io::println(greet("Levy"));
+}

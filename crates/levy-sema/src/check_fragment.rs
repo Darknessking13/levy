@@ -149,43 +149,6 @@ impl Sema {
         }
     }
 
-    fn fragment_lookup_def(&self, module: usize, qual: &[Name]) -> Option<DefId> {
-        if qual.is_empty() {
-            return None;
-        }
-        if qual.len() == 1 {
-            let name = &qual[0].text;
-            if let Some(&id) = self.module_scopes[module].own.get(name) {
-                return Some(id);
-            }
-            if let Some(ScopeItem::Def(id)) = self.module_scopes[module].imported_items.get(name) {
-                return Some(*id);
-            }
-            return None;
-        }
-        let modpath: Vec<String> = qual[..qual.len() - 1]
-            .iter()
-            .map(|n| n.text.clone())
-            .collect();
-        let target = self.module_scopes[module]
-            .modules
-            .get(&qual[0].text)
-            .copied()
-            .or_else(|| {
-                self.loaded
-                    .modules
-                    .iter()
-                    .position(|m| m.module_path == modpath && !m.is_builtin_std)
-            })?;
-        let item = qual.last()?.text.as_str();
-        let id = self.module_scopes[target].own.get(item).copied()?;
-        let def = &self.defs[id.0 as usize];
-        if def.module != module && !def.is_pub {
-            return None;
-        }
-        Some(id)
-    }
-
     fn frag_type_size(&mut self, ty: &Ty, span: Span, seen: &mut Vec<DefId>) -> Option<(u64, u64)> {
         let ty = ty.strip_refined();
         match ty {
@@ -437,7 +400,7 @@ impl Sema {
                     }
                 }
                 let def_id = self
-                    .fragment_lookup_def(module, &qual)
+                    .visible_def(module, &qual)
                     .ok_or_else(|| FragError::new(FragErrorKind::UnknownName, span))?;
                 self.ensure_def_resolved(def_id);
                 let def = self.def_clone(def_id);
@@ -718,7 +681,7 @@ impl Sema {
                     callee_qual = qual.clone();
                     if qual.len() == 1 {
                         callee_name = qual[0].text.clone();
-                        if callee_name == "len" && self.fragment_lookup_def(module, qual).is_none() {
+                        if callee_name == "len" && self.visible_def(module, qual).is_none() {
                             is_len_special = true;
                         }
                     }
@@ -742,7 +705,7 @@ impl Sema {
                 }
                 if matches!(callee_name.as_str(), "min" | "max")
                     && callee_qual.len() == 1
-                    && self.fragment_lookup_def(module, &callee_qual).is_none()
+                    && self.visible_def(module, &callee_qual).is_none()
                 {
                     if args.len() != 2 {
                         return Err(FragError::new(FragErrorKind::TypeMismatch, span));
@@ -800,7 +763,7 @@ impl Sema {
                         if callee_qual.is_empty() {
                             return Err(FragError::new(FragErrorKind::NotFragment, span));
                         }
-                        self.fragment_lookup_def(module, &callee_qual)
+                        self.visible_def(module, &callee_qual)
                             .ok_or_else(|| FragError::new(FragErrorKind::UnknownName, span))?
                     }
                 };

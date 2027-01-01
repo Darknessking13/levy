@@ -17,6 +17,27 @@ struct ModuleScope {
     own: HashMap<String, DefId>,
     imported_items: HashMap<String, ScopeItem>,
     modules: HashMap<String, usize>,
+    reexports: HashSet<String>,
+    direct_paths: Vec<(Vec<Name>, usize)>,
+}
+
+impl ModuleScope {
+    fn contains(&self, name: &str) -> bool {
+        self.modules.contains_key(name) || self.own.contains_key(name) || self.imported_items.contains_key(name)
+    }
+
+    fn public_module(&self, name: &str) -> Option<usize> {
+        self.modules.get(name).copied().filter(|_| self.reexports.contains(name))
+    }
+
+    fn public_item(&self, name: &str) -> Option<ScopeItem> {
+        self.imported_items.get(name).copied().filter(|_| self.reexports.contains(name))
+    }
+}
+
+struct ModulePathError<'a> {
+    segment: &'a Name,
+    private: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,8 +467,9 @@ impl Sema {
     }
 
     fn process_imports(&mut self) {
-        let nmods = self.loaded.modules.len();
-        for m in 0..nmods {
+        // A re-export binds the original definition or module ID. Resolve
+        // dependencies first so diamonds and transitive exports work alike.
+        for m in self.loaded.import_order.clone() {
             if self.loaded.modules[m].is_builtin_std {
                 continue;
             }
@@ -460,6 +482,13 @@ impl Sema {
                 };
                 let target = match targets.get(i) {
                     Some(ImportTarget::Module(t)) => *t,
+                    Some(ImportTarget::Reexport { module, prefix }) => match self.follow_exports(*module, &imp.path[*prefix..]) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            self.report_module_error(error);
+                            continue;
+                        }
+                    },
                     _ => continue,
                 };
                 match &imp.spec {
@@ -475,38 +504,33 @@ impl Sema {
                         if alias.text.is_empty() {
                             continue;
                         }
-                        let conflict = self.module_scopes[m].modules.contains_key(&alias.text)
-                            || self.module_scopes[m].own.contains_key(&alias.text)
-                            || self.module_scopes[m].imported_items.contains_key(&alias.text);
-                        if conflict {
+                        if self.module_scopes[m].contains(&alias.text) {
                             self.err(
                                 "E1002",
                                 format!("duplicate import binding `{}`", alias.text),
                                 alias.span,
                             );
                         } else {
-                            self.module_scopes[m].modules.insert(alias.text.clone(), target);
+                            let scope = &mut self.module_scopes[m];
+                            if imp.is_pub { scope.reexports.insert(alias.text.clone()); }
+                            if matches!(imp.spec, ImportSpec::None) && imp.path.len() > 1 {
+                                scope.direct_paths.push((imp.path, target));
+                            }
+                            scope.modules.insert(alias.text, target);
                         }
                     }
                     ImportSpec::Items(items) => {
                         for item in items {
-                            let resolved = self.lookup_module_item(m, target, &item.text, item.span);
-                            match resolved {
-                                Some(sc) => {
-                                    let conflict = self.module_scopes[m].imported_items.contains_key(&item.text)
-                                        || self.module_scopes[m].own.contains_key(&item.text);
-                                    if conflict {
-                                        self.err(
-                                            "E1002",
-                                            format!("duplicate import binding `{}`", item.text),
-                                            item.span,
-                                        );
-                                    } else {
-                                        self.module_scopes[m].imported_items.insert(item.text.clone(), sc);
-                                    }
-                                }
-                                None => {}
+                            if self.module_scopes[m].contains(&item.text) {
+                                self.err("E1002", format!("duplicate import binding `{}`", item.text), item.span);
+                                continue;
                             }
+                            if let Some(sub) = self.module_scopes[target].public_module(&item.text) {
+                                self.module_scopes[m].modules.insert(item.text.clone(), sub);
+                            } else if let Some(sc) = self.lookup_module_item(m, target, &item.text, item.span) {
+                                self.module_scopes[m].imported_items.insert(item.text.clone(), sc);
+                            } else { continue; }
+                            if imp.is_pub { self.module_scopes[m].reexports.insert(item.text.clone()); }
                         }
                     }
                 }
@@ -545,6 +569,7 @@ impl Sema {
                 .unwrap_or_default();
             return self.builtin_item(&std_name, item, span);
         }
+        if let Some(sc) = self.module_scopes[target].public_item(item) { return Some(sc); }
         let found = self.module_scopes[target].own.get(item).copied();
         match found {
             Some(def_id) => {
@@ -562,7 +587,9 @@ impl Sema {
                 Some(ScopeItem::Def(def_id))
             }
             None => {
-                if !self.module_scopes[target].own.contains_key(item) {
+                if self.module_scopes[target].contains(item) {
+                    self.err("E1003", format!("import `{item}` is private"), span);
+                } else {
                     let mname = self.loaded.modules[target].module_path.join("::");
                     self.err(
                         "E1001",
@@ -2308,7 +2335,7 @@ impl Sema {
 
     fn resolve_type_name(&mut self, module: usize, qual: &[Name], span: Span) -> Option<DefId> {
         let joined = qual.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("::");
-        let def = self.lookup_path_item(module, qual, span, true);
+        let def = self.lookup_path_item(module, qual, span);
         match def {
             Some(ScopeItem::Def(id)) => {
                 let d = &self.defs[id.0 as usize];
@@ -2331,12 +2358,59 @@ impl Sema {
         }
     }
 
+    fn follow_exports<'a>(&self, mut target: usize, path: &'a [Name]) -> Result<usize, ModulePathError<'a>> {
+        for segment in path {
+            let scope = &self.module_scopes[target];
+            target = scope.public_module(&segment.text).ok_or_else(|| ModulePathError {
+                segment,
+                private: scope.modules.contains_key(&segment.text),
+            })?;
+        }
+        Ok(target)
+    }
+
+    fn report_module_error(&mut self, error: ModulePathError<'_>) {
+        let name = &error.segment.text;
+        if error.private {
+            self.err("E1003", format!("module import `{name}` is private"), error.segment.span);
+        } else {
+            self.err("E1001", format!("no exported module `{name}`"), error.segment.span);
+        }
+    }
+
+    // The first module must be bound here. Only public bindings can extend it.
+    fn path_module<'a>(&self, module: usize, path: &'a [Name]) -> Option<Result<usize, ModulePathError<'a>>> {
+        let scope = &self.module_scopes[module];
+        let (first, rest) = path.split_first()?;
+        if !rest.is_empty() {
+            if let Some((prefix, target)) = scope.direct_paths.iter()
+                .filter(|(prefix, _)| prefix.len() <= path.len()
+                    && prefix.iter().zip(path).all(|(a, b)| a.text == b.text))
+                .max_by_key(|(prefix, _)| prefix.len()) {
+                return Some(self.follow_exports(*target, &path[prefix.len()..]));
+            }
+        }
+        let target = *scope.modules.get(&first.text)?;
+        Some(self.follow_exports(target, rest))
+    }
+
+    // Non-diagnostic lookup for enum constructors and type-level expressions.
+    fn visible_def(&self, module: usize, qual: &[Name]) -> Option<DefId> {
+        let (item, path) = qual.split_last()?;
+        if path.is_empty() { return self.module_scope_simple(module, &item.text); }
+        let target = self.path_module(module, path)?.ok()?;
+        let scope = &self.module_scopes[target];
+        if let Some(ScopeItem::Def(id)) = scope.public_item(&item.text) { return Some(id); }
+        let id = *scope.own.get(&item.text)?;
+        let def = &self.defs[id.0 as usize];
+        (def.module == module || def.is_pub).then_some(id)
+    }
+
     fn lookup_path_item(
         &mut self,
         module: usize,
         qual: &[Name],
         span: Span,
-        is_type: bool,
     ) -> Option<ScopeItem> {
         if qual.is_empty() {
             return None;
@@ -2344,48 +2418,26 @@ impl Sema {
         let joined = qual.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("::");
         if qual.len() == 1 {
             let name = &qual[0].text;
-            if !is_type {
-                if let Some(&id) = self.module_scopes[module].own.get(name) {
-                    return Some(ScopeItem::Def(id));
-                }
-                if let Some(&sc) = self.module_scopes[module].imported_items.get(name) {
-                    return Some(sc);
-                }
-            } else {
-                if let Some(&id) = self.module_scopes[module].own.get(name) {
-                    return Some(ScopeItem::Def(id));
-                }
-                if let Some(&sc) = self.module_scopes[module].imported_items.get(name) {
-                    return Some(sc);
-                }
+            if let Some(&id) = self.module_scopes[module].own.get(name) {
+                return Some(ScopeItem::Def(id));
+            }
+            if let Some(&sc) = self.module_scopes[module].imported_items.get(name) {
+                return Some(sc);
             }
             self.err("E1001", format!("unknown name `{}`", name), span);
             return None;
         }
-        // Module alias first.
-        let first = &qual[0].text;
-        let target_opt = self.module_scopes[module].modules.get(first).copied().or_else(|| {
-            let modpath: Vec<String> = qual[..qual.len() - 1]
-                .iter()
-                .map(|n| n.text.clone())
-                .collect();
-            self.loaded
-                .modules
-                .iter()
-                .position(|m| m.module_path == modpath && !m.is_builtin_std)
-        });
-        let Some(target) = target_opt else {
-            self.err("E1001", format!("unknown module or path `{}`", joined), span);
-            return None;
+        let target = match self.path_module(module, &qual[..qual.len() - 1]) {
+            Some(Ok(target)) => target,
+            Some(Err(error)) => {
+                self.report_module_error(error);
+                return None;
+            }
+            None => {
+                self.err("E1001", format!("unknown module or path `{}`", joined), span);
+                return None;
+            }
         };
-        if qual.len() > 2 {
-            // Try resolving the full module path excluding the final item name.
-            let modpath: Vec<String> = qual[..qual.len() - 1]
-                .iter()
-                .map(|n| n.text.clone())
-                .collect();
-            let _ = modpath;
-        }
         let item = qual.last().unwrap();
         self.lookup_module_item(module, target, &item.text, span)
     }
@@ -2656,7 +2708,7 @@ impl Sema {
                 }
             }
         }
-        let item = self.lookup_path_item(module, qual, span, false);
+        let item = self.lookup_path_item(module, qual, span);
         match item {
             Some(ScopeItem::Def(id)) => {
                 if let Some(n) = node {
@@ -2682,10 +2734,6 @@ impl Sema {
                 Resolution::None
             }
         }
-    }
-
-    pub(crate) fn module_scope_own(&self, module: usize, name: &str) -> Option<DefId> {
-        self.module_scopes[module].own.get(name).copied()
     }
 
     pub(crate) fn resolve_type_pub(&mut self, module: usize, node: NodeId) -> Ty {
@@ -2869,7 +2917,7 @@ impl Sema {
             }
         }
         // Global initializers.
-        for i in 0..self.defs.len() {
+        for i in self.loaded.global_indices(&self.defs) {
             let (module, node) = (self.defs[i].module, self.defs[i].node);
             if let DefKind::Global(info) = self.defs[i].kind.clone() {
                 let mut ctx = FnCtx::new(module, node, Ty::Unit);
@@ -2956,7 +3004,7 @@ impl Sema {
                 if f.body.is_none() {
                     continue;
                 }
-                if f.name == "main" && main_def.is_none() {
+                if f.name == "main" && self.defs[i].module == self.loaded.entry && main_def.is_none() {
                     main_def = Some(i as u32);
                 }
                 fn_defs.push((i as u32, self.defs[i].module, self.defs[i].node));

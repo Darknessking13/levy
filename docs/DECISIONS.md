@@ -665,3 +665,22 @@ after lexing so the two implementations can also process isolated fragments.
 The [bootstrap plan](BOOTSTRAP.md) records the v1 disposition of all 16 §13
 questions, including the separation between E0809 today and the future
 verifier policy. No v1.1 extension was required for the scanner.
+
+## M19 — Projects and modules
+
+- Keep the author's root and contract defaults. Extend `levy.toml` with the
+  [project schema](PROJECTS.md), parsed in `levy-sema` using the Rust standard
+  library. Accept empty root markers and validate every declared dependency.
+  Configuration errors use E0905, executable/library misuse E0906 and the
+  v1 verifier restriction E0809.
+- Use the primary package's profile for the whole program. CLI overrides
+  take precedence over profile settings and then `[build]`. Explicit source
+  builds retain the working-directory output convention; project output is
+  rooted at the manifest. `run` uses a temporary executable.
+- Resolve each local dependency from its declaring package. Cache canonical
+  files and use DFS postorder for import binding, global type inference and
+  initialization. This preserves definition IDs and handles shared modules.
+- `pub import` forwards existing bindings. A file path wins over an exported
+  module path, and every additional segment must be public. Keep `export fn`
+  for the C ABI. Libraries are source dependencies; their standalone build
+  produces a relocatable object for C interop.

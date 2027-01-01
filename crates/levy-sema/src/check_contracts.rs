@@ -187,7 +187,7 @@ impl Sema {
                             if let DefKind::Enum(einfo) = self.def_clone(edef).kind {
                                 // `qual` is the `::`-separated error type path;
                                 // the enum variant is parsed separately after `.`.
-                                let found = match self.lookup_path_item(module, qual, *span, false) {
+                                let found = match self.lookup_path_item(module, qual, *span) {
                                     Some(ScopeItem::Def(d)) => Some(d),
                                     _ => None,
                                 };

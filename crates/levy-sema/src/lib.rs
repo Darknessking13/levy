@@ -4,6 +4,7 @@
 pub mod check;
 pub mod fragment;
 pub mod loader;
+pub mod project;
 pub mod types;
 
 pub use loader::{load_program, load_program_with_root, LoadedProgram};
@@ -17,7 +18,20 @@ pub fn analyze(entry_path: &Path, sm: &mut SourceMap) -> CheckedProgram {
     analyze_with_root(entry_path, sm, None)
 }
 
-pub fn analyze_with_root(entry_path: &Path, sm: &mut SourceMap, root: Option<&Path>) -> CheckedProgram {
+pub fn analyze_with_root(
+    entry_path: &Path,
+    sm: &mut SourceMap,
+    root: Option<&Path>,
+) -> CheckedProgram {
     let (loaded, diags) = load_program_with_root(entry_path, sm, root);
+    check::check(loaded, diags)
+}
+
+pub fn analyze_project(
+    entry_path: &Path,
+    sm: &mut SourceMap,
+    project: &project::Project,
+) -> CheckedProgram {
+    let (loaded, diags) = loader::load_project(entry_path, sm, project);
     check::check(loaded, diags)
 }

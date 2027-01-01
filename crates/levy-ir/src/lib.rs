@@ -1141,7 +1141,7 @@ pub fn lower(checked: &CheckedProgram) -> (IrProgram, Vec<Diagnostic>) {
     // Lower globals (initializers run once in the main context).
     let mut functions = Vec::new();
     let defs = checked.defs.len();
-    for i in 0..defs {
+    for i in checked.loaded.global_indices(&checked.defs) {
         let def = checked.def(levy_sema::types::DefId(i as u32)).clone();
         let DefKind::Global(info) = def.kind else { continue };
         let Some(ty) = info.ty.clone() else { continue };

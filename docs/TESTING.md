@@ -35,6 +35,10 @@ cargo test --workspace
   require both GCC and Clang with AddressSanitizer and UndefinedBehaviorSanitizer.
 - **Runtime strict compile:** `tools/run_tests.sh` compiles `levy_rt.c` and
   `levy_contract.c` with `-std=c11 -Wall -Wextra -Werror`.
+- **Projects:** `cargo test -p levyc --test m19` creates temporary packages,
+  checks configuration, output paths, library builds, public imports,
+  visibility, cycles and initialization order, and runs the shipped example.
+  Generated C and the library host run under GCC and Clang ASan/UBSan.
 
 ## Bootstrap
 

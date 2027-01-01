@@ -1,0 +1,20 @@
+[package]
+name = "greeting"
+version = "0.1.0"
+kind = "bin"
+entry = "src/main.levy"
+
+[build]
+profile = "debug"
+
+[profile.debug]
+contracts = "full"
+opt-level = 0
+
+[profile.release]
+contracts = "requires"
+opt-level = 2
+output = "build/release/greeting"
+
+[dependencies]
+messages = { path = "messages" }

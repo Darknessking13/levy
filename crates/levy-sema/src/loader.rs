@@ -1,11 +1,12 @@
 //! Whole-program module loader: one file = one module, imports form a DAG.
 //!
 //! File mapping decision (recorded in docs/DECISIONS.md): `import a::b;` is
-//! resolved relative to the entry file's directory as `a/b.levy`; a single
+//! resolved relative to the importing package's root as `a/b.levy`; a single
 //! segment `import util;` resolves to `util.levy`. `std::{io,str,arr,thread}`
 //! resolve to the shipped Levy sources under the compiler's `std/` directory
 //! and are checked like ordinary modules.
 
+use crate::project::Project;
 use levy_ast::{Ast, NodeKind};
 use levy_diag::{Diagnostic, SourceMap, Span};
 use std::collections::HashMap;
@@ -25,6 +26,11 @@ pub struct LoadedModule {
 #[derive(Clone, Debug)]
 pub enum ImportTarget {
     Module(usize),
+    /// The file prefix was found. Sema follows public module bindings in it.
+    Reexport {
+        module: usize,
+        prefix: usize,
+    },
     Missing,
 }
 
@@ -32,23 +38,23 @@ pub enum ImportTarget {
 pub struct LoadedProgram {
     pub modules: Vec<LoadedModule>,
     pub entry: usize,
+    /// Import targets precede their consumers, including shared dependencies.
+    pub(crate) import_order: Vec<usize>,
 }
 
 pub const BUILTIN_STD_MODULES: &[&str] = &["io", "str", "arr", "thread"];
 
 struct Loader<'a> {
     sm: &'a mut SourceMap,
-    root: PathBuf,
+    project: &'a Project,
     modules: Vec<LoadedModule>,
-    by_key: HashMap<String, usize>,
-    loading: Vec<String>,
+    by_key: HashMap<PathBuf, usize>,
+    loading: Vec<PathBuf>,
+    import_order: Vec<usize>,
     diagnostics: Vec<Diagnostic>,
 }
 
-pub fn load_program(
-    entry_path: &Path,
-    sm: &mut SourceMap,
-) -> (LoadedProgram, Vec<Diagnostic>) {
+pub fn load_program(entry_path: &Path, sm: &mut SourceMap) -> (LoadedProgram, Vec<Diagnostic>) {
     load_program_with_root(entry_path, sm, None)
 }
 
@@ -57,58 +63,60 @@ pub fn load_program_with_root(
     sm: &mut SourceMap,
     root_override: Option<&Path>,
 ) -> (LoadedProgram, Vec<Diagnostic>) {
-    // Author decision: module root is --root if given, else the nearest folder
-    // containing levy.toml while walking up from the entry file, else the
-    // entry file's own folder.
-    let entry_dir = entry_path
-        .parent()
-        .map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() })
-        .unwrap_or_else(|| PathBuf::from("."));
-    let root = if let Some(r) = root_override {
-        r.to_path_buf()
-    } else {
-        let abs = std::fs::canonicalize(entry_path).ok();
-        let start = abs.as_ref().and_then(|p| p.parent().map(|x| x.to_path_buf()))
-            .unwrap_or_else(|| entry_dir.clone());
-        let mut found = None;
-        let mut cur = Some(start.as_path());
-        while let Some(d) = cur {
-            if d.join("levy.toml").is_file() {
-                found = Some(d.to_path_buf());
-                break;
-            }
-            cur = d.parent();
-        }
-        found.unwrap_or(entry_dir)
-    };
+    match Project::discover(Some(entry_path), root_override) {
+        Ok(project) => load_project(entry_path, sm, &project),
+        Err(e) => (
+            LoadedProgram {
+                modules: vec![empty_entry(sm)],
+                entry: 0,
+                import_order: vec![],
+            },
+            vec![Diagnostic::error(e.code, e.message, Span::dummy())],
+        ),
+    }
+}
+
+fn empty_entry(sm: &mut SourceMap) -> LoadedModule {
+    LoadedModule {
+        module_path: Vec::new(),
+        display_name: "entry".to_string(),
+        source: sm.add_file("<entry>", ""),
+        ast: Ast::new(),
+        is_builtin_std: false,
+        import_targets: vec![],
+        source_text: String::new(),
+    }
+}
+
+pub fn load_project(
+    entry_path: &Path,
+    sm: &mut SourceMap,
+    project: &Project,
+) -> (LoadedProgram, Vec<Diagnostic>) {
     let mut loader = Loader {
+        project,
         sm,
-        root,
         modules: Vec::new(),
         by_key: HashMap::new(),
         loading: Vec::new(),
+        import_order: Vec::new(),
         diagnostics: Vec::new(),
     };
-    let key = format!("entry:{}", entry_path.display());
-    let entry = match loader.load_file(&key, entry_path, None, None, None) {
+    let entry = match loader.load_file(0, entry_path, None, None, None) {
         Some(idx) => idx,
         None => {
             // Failed to read entry file: represent an empty module so callers
             // can still render diagnostics.
-            loader.modules.push(LoadedModule {
-                module_path: Vec::new(),
-                display_name: "entry".to_string(),
-                source: loader.sm.add_file("<entry>", ""),
-                ast: Ast::new(),
-                is_builtin_std: false,
-                import_targets: Vec::new(),
-                source_text: String::new(),
-            });
+            loader.modules.push(empty_entry(loader.sm));
             0
         }
     };
     (
-        LoadedProgram { modules: loader.modules, entry },
+        LoadedProgram {
+            modules: loader.modules,
+            entry,
+            import_order: loader.import_order,
+        },
         loader.diagnostics,
     )
 }
@@ -116,22 +124,31 @@ pub fn load_program_with_root(
 impl<'a> Loader<'a> {
     fn load_file(
         &mut self,
-        key: &str,
+        package: usize,
         path: &Path,
         module_path: Option<Vec<String>>,
         at_span: Option<Span>,
         import_chain: Option<String>,
     ) -> Option<usize> {
-        if let Some(&idx) = self.by_key.get(key) {
-            if self.loading.iter().any(|k| k == key) {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(&idx) = self.by_key.get(&key) {
+            if self.loading.contains(&key) {
                 let msg = format!(
                     "cyclic import: `{}`",
-                    import_chain.unwrap_or_else(|| key.to_string())
+                    import_chain.unwrap_or_else(|| key.display().to_string())
                 );
                 let sp = at_span.unwrap_or_else(Span::dummy);
                 self.diagnostics.push(Diagnostic::error("E1001", msg, sp));
             }
             return Some(idx);
+        }
+        if self.loading.len() >= 128 {
+            self.diagnostics.push(Diagnostic::error(
+                "E1001",
+                "module import nesting limit exceeded",
+                at_span.unwrap_or_else(Span::dummy),
+            ));
+            return None;
         }
         let raw = match std::fs::read_to_string(path) {
             Ok(s) => s,
@@ -146,8 +163,14 @@ impl<'a> Loader<'a> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let source = self.sm.add_file_with_path(display_name.clone(), path.to_path_buf(), &raw);
-        let norm = self.sm.file(source).map(|f| f.src.clone()).unwrap_or_default();
+        let source = self
+            .sm
+            .add_file_with_path(display_name.clone(), path.to_path_buf(), &raw);
+        let norm = self
+            .sm
+            .file(source)
+            .map(|f| f.src.clone())
+            .unwrap_or_default();
         let source_text = norm.clone();
         let lexed = levy_lexer::lex(source, &norm);
         self.diagnostics.extend(lexed.diagnostics.clone());
@@ -183,15 +206,16 @@ impl<'a> Loader<'a> {
             import_targets: vec![ImportTarget::Missing; import_count],
             source_text,
         });
-        self.by_key.insert(key.to_string(), idx);
-        self.loading.push(key.to_string());
+        self.by_key.insert(key.clone(), idx);
+        self.loading.push(key);
 
         for (i, (segs, span)) in imports.into_iter().enumerate() {
-            let target = self.resolve_import(&segs, span, &module_path);
+            let target = self.resolve_import(package, &segs, span, &module_path);
             self.modules[idx].import_targets[i] = target;
         }
 
         self.loading.pop();
+        self.import_order.push(idx);
         Some(idx)
     }
 
@@ -218,7 +242,7 @@ impl<'a> Loader<'a> {
             candidates.push(cwd.join("std").join(&file));
         }
         candidates.push(Path::new("std").join(&file));
-        let mut root = Some(self.root.as_path());
+        let mut root = Some(self.project.primary().root.as_path());
         while let Some(r) = root {
             candidates.push(r.join("std").join(&file));
             root = r.parent();
@@ -228,20 +252,20 @@ impl<'a> Loader<'a> {
 
     fn ensure_std(&mut self, name: &str, span: Span) -> ImportTarget {
         let key = format!("std::{}", name);
-        if let Some(&idx) = self.by_key.get(&key) {
-            return ImportTarget::Module(idx);
-        }
         let Some(path) = self.std_file(name) else {
             let sp = if span.is_dummy() { Span::dummy() } else { span };
             self.diagnostics.push(Diagnostic::error(
                 "E1000",
-                format!("cannot locate standard module `std::{}` (expected std/{}.levy)", name, name),
+                format!(
+                    "cannot locate standard module `std::{}` (expected std/{}.levy)",
+                    name, name
+                ),
                 sp,
             ));
             return ImportTarget::Missing;
         };
         match self.load_file(
-            &key,
+            0,
             &path,
             Some(vec!["std".to_string(), name.to_string()]),
             Some(span),
@@ -252,7 +276,13 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn resolve_import(&mut self, segs: &[String], span: Span, from: &[String]) -> ImportTarget {
+    fn resolve_import(
+        &mut self,
+        package: usize,
+        segs: &[String],
+        span: Span,
+        from: &[String],
+    ) -> ImportTarget {
         if segs.is_empty() {
             return ImportTarget::Missing;
         }
@@ -268,12 +298,24 @@ impl<'a> Loader<'a> {
             ));
             return ImportTarget::Missing;
         }
-        let mut p = self.root.clone();
-        for s in &segs[..segs.len() - 1] {
-            p.push(s);
+        let owner = &self.project.packages[package];
+        let dependency = owner.dependencies.get(&segs[0]);
+        let package = dependency.map_or(package, |dep| dep.package);
+        let root = &self.project.packages[package].root;
+        let file_for = |len| match dependency {
+            Some(dep) if len == 1 => dep.file.clone(),
+            Some(_) => root.join(segs[1..len].join("/")).with_extension("levy"),
+            None => root.join(segs[..len].join("/")).with_extension("levy"),
+        };
+        // Prefer a real file over a re-export. Any remaining segments must
+        // be public bindings; do not search unrelated loaded modules.
+        let mut prefix = segs.len();
+        let mut p = file_for(prefix);
+        while prefix > 1 && !p.is_file() {
+            prefix -= 1;
+            p = file_for(prefix);
         }
-        p.push(format!("{}.levy", segs[segs.len() - 1]));
-        if !p.exists() {
+        if !p.is_file() {
             let mut chain = from.join("::");
             if !chain.is_empty() {
                 chain.push_str(" -> ");
@@ -285,7 +327,7 @@ impl<'a> Loader<'a> {
                     format!(
                         "module `{}` not found (expected file `{}`)",
                         segs.join("::"),
-                        p.display()
+                        file_for(segs.len()).display()
                     ),
                     span,
                 )
@@ -293,13 +335,21 @@ impl<'a> Loader<'a> {
             );
             return ImportTarget::Missing;
         }
-        let key = p.to_string_lossy().into_owned();
-        let mut mpath = from.to_vec();
-        mpath.extend(segs.iter().cloned());
         let chain = format!("{}{}", from.join("::"), {
-            if from.is_empty() { segs.join("::") } else { format!(" -> {}", segs.join("::")) }
+            if from.is_empty() {
+                segs.join("::")
+            } else {
+                format!(" -> {}", segs.join("::"))
+            }
         });
-        match self.load_file(&key, &p, Some(segs.to_vec()), Some(span), Some(chain)) {
+        match self.load_file(
+            package,
+            &p,
+            Some(segs[..prefix].to_vec()),
+            Some(span),
+            Some(chain),
+        ) {
+            Some(module) if prefix < segs.len() => ImportTarget::Reexport { module, prefix },
             Some(idx) => ImportTarget::Module(idx),
             None => ImportTarget::Missing,
         }

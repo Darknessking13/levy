@@ -709,6 +709,20 @@ pub struct FragmentResult {
     pub value: String,
 }
 
+impl crate::loader::LoadedProgram {
+    /// Preserve declaration order within each module and initialize imported
+    /// globals first. Keep definition IDs stable for diagnostics and lowering.
+    pub fn global_indices(&self, defs: &[Def]) -> Vec<usize> {
+        let mut by_module = vec![Vec::new(); self.modules.len()];
+        for (i, def) in defs.iter().enumerate() {
+            if matches!(def.kind, DefKind::Global(_)) {
+                by_module[def.module].push(i);
+            }
+        }
+        self.import_order.iter().flat_map(|&m| by_module[m].iter().copied()).collect()
+    }
+}
+
 impl CheckedProgram {
     pub fn def(&self, id: DefId) -> &Def {
         &self.defs[id.0 as usize]

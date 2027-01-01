@@ -1,6 +1,7 @@
 # Progress
 
-Last updated: M0–M18 integrated. See the [bootstrap plan](BOOTSTRAP.md) and
+Last updated: M0–M19 integrated. See [projects and modules](PROJECTS.md),
+the [bootstrap plan](BOOTSTRAP.md) and
 [benchmark harness](../benchmarks/README.md).
 
 ## Baseline (committed M0–M5)
@@ -924,3 +925,37 @@ are shared between Levy modes. No compiler or standard library changes.
   and diagnostic codes. Literal decoding, parser, type checker, IR and C
   generation still use Rust. The driver reads a file name from stdin; see
   [BOOTSTRAP.md](BOOTSTRAP.md) for the remaining driver and language gaps.
+
+## M19 — Project configuration and module completion
+
+- Added `levyc init` and project-aware `check`, `build` and `run`. The
+  [project guide](PROJECTS.md) covers the validated `levy.toml` subset,
+  package metadata, binary and library entry points, output paths, profiles,
+  contract settings, root selection and local path dependencies. Verified
+  the guide's two generated packages print `42` in debug and release.
+- `pub import` supports module bindings, aliases, selective imports and
+  transitive re-exports. Qualified lookup follows visible paths. The checker
+  enforces private fields and constructor restrictions. Shared modules retain
+  one identity; globals initialize once, dependencies before consumers.
+- `cargo test -q --workspace --locked --offline`: 146 passed, 0 failed,
+  0 ignored. `cargo build --release --offline --locked -p levyc` succeeded.
+- `cargo test -p levyc --test m19`: 9 passed. The suite exercises project
+  discovery and overrides, malformed manifests, privacy, duplicate bindings,
+  cycles, import diamonds, ordered globals, C interop and the example project.
+  GCC and Clang use `-std=c11 -Wall -Wextra -Werror` with ASan/UBSan and
+  `-fno-sanitize-recover=all`. Also checked identical AST, IR and C for
+  `examples/project` from the root and `src/`, in both profiles, and ran
+  each profile's generated C under both sanitizers with both compilers.
+- `python3 tools/bootstrap.py` and `python3 tools/bootstrap.py --sanitize
+  --out target/bootstrap-san`: 132 inputs, 27,210 tokens, all 126 kinds
+  and 17 lexer diagnostics matched Rust. Repeat binaries matched per compiler
+  and mode; generated C retained the M18 hash.
+- `python3 tools/check_grammar.py`: 25 parsed, 6 known informative, 0
+  unexpected failures. `python3 -B tools/test_bench.py`: 11 passed.
+  `python3 tools/bench.py --quick --contracts all`: all 73 checks, builds
+  and runtime variants completed (one sample each, smoke test only).
+- No new compiler stubs or external Rust dependencies. Local dependencies
+  compile from source. A library build emits an object for C interop;
+  registry resolution, general TOML support and separate Levy compilation
+  remain outside this milestone. Existing `impl` block support is unchanged
+  (the semantic checker still reports E1009).

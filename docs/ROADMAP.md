@@ -295,6 +295,18 @@ Each milestone lists: **Goal**, **Spec sections**, **Deliverables**, **Tests
 - **Main risk:** needing features deferred to v2 (e.g., `str` variadics,
   closures as compile-time HOFs only); may require v1.1 additions.
 
+### M19 — Project configuration and module completion
+- **Goal:** Build and run multi-package programs from `levy.toml`.
+- **Spec sections:** §0.4 (modules, visibility and FFI), §12 (contracts).
+- **Deliverables:** [manifest schema](PROJECTS.md), `init`, project-aware
+  `check`/`build`/`run`, profiles, local path dependencies, public re-exports,
+  dependency-ordered globals and a working [example](../examples/project).
+- **Tests:** CLI integration, manifest errors, precedence, library objects,
+  privacy, dependency cycles, shared imports and strict GCC/Clang sanitizer runs.
+- **Size:** L.
+- **Main risk:** Resolving names from another package's scope or initializing
+  shared globals before their dependencies.
+
 ## Suggested sequence adjustments
 
 The proposed M0–M18 order is preserved because each milestone unlocks the next
@@ -380,6 +392,6 @@ for the choices in the integrated compiler. The list below records the original 
 
 ## Session status
 
-- M0–M18 implemented and tested. See [progress](PROGRESS.md) for commands,
+- M0–M19 implemented and tested. See [progress](PROGRESS.md) for commands,
   counts, and remaining limitations. M18 covers the Levy lexer and preparation
   for [subsequent self-hosting stages](BOOTSTRAP.md).

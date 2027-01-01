@@ -1,4 +1,4 @@
-# Levy (v1 compiler — milestones M0–M18)
+# Levy (v1 compiler — milestones M0–M19)
 
 A Rust implementation of the Levy compiler targeting C11. The integrated
 compiler supports arrays and slices, generics, closures, contracts, refinements,
@@ -18,15 +18,33 @@ cargo build --release -p levyc
 ./target/release/levyc build examples/01_hello.levy -o hello --release
 ```
 
-CLI:
+## Projects
+
+Try the [example project](examples/project/levy.toml) and its local library:
+
+```sh
+./target/release/levyc run examples/project
+./target/release/levyc build examples/project --release
+./examples/project/build/release/greeting
+```
+
+`levyc init demo` creates a `levy.toml` and `src/main.levy`. Inside `demo`
+or its subdirectories, run `levyc check`, `levyc run` or `levyc build`.
+See [Projects and modules](docs/PROJECTS.md) for profiles, configuration
+precedence, library builds, local dependencies and public re-exports.
+
+## CLI
 
 ```
-levyc check <file.levy>
-levyc build <file.levy> -o <out> [--release] [--contracts=off|requires|full]
-levyc run <file.levy>
+levyc init [directory] [--name NAME] [--lib]
+levyc check [file.levy|directory|levy.toml]
+levyc build [file.levy|directory|levy.toml] [-o <out>] [--header <file>]
+levyc run [file.levy|directory|levy.toml]
 levyc --explain E0302
 ```
 
+Common compiler options: `--root <dir>`, `--release` or `--profile debug|release`,
+and `--contracts=off|requires|full`.
 Debug dumps (place after the subcommand and input): `--emit-tokens`, `--emit-token-spans`,
 `--emit-ast`, `--emit-ir`, `--emit-c`. `--contracts=prove` is rejected in v1
 with E0809 (`contract mode \`prove\` requires the v2 verifier`).
@@ -63,7 +81,7 @@ sanitizer checks and JSON baseline comparisons.
 - `tools/` — grammar checker, tests and benchmark runner
 - `benchmarks/` — runtime workloads, C timing host and benchmark guide
 - `tests/` — fixture snapshots (`input.levy` + expected stage output)
-- `examples/` — worked programs extracted from the spec
+- `examples/` — worked programs from the spec and a multi-package project
 - `docs/` — roadmap, architecture, decisions, testing
 
 See `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/TESTING.md`, and

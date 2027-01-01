@@ -310,6 +310,9 @@ fn collect_let_pattern(
                         );
                         continue;
                     };
+                    if !finfo.is_pub && self.defs[def.0 as usize].module != module {
+                        self.err_pub("E1003", format!("field `{}.{}` is private", info.name, finfo.name), fpv.name.span);
+                    }
                     seen.push(fpv.name.text.clone());
                     if let Some(p) = fpv.pat {
                         self.collect_let_pattern(ctx, p, &finfo.ty, mutable, is_const, out, span);
@@ -913,7 +916,7 @@ fn check_expr(&mut self, ctx: &mut FnCtx, node: NodeId, expected: Option<Ty>) ->
                 self.err_pub("E0703", "`bail` is not allowed inside a `defer` body", span);
             }
             let target_name = target.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("::");
-            let target_ret = match self.lookup_path_item(module, &target, target_span, false) {
+            let target_ret = match self.lookup_path_item(module, &target, target_span) {
                 Some(ScopeItem::Def(mut def)) => {
                     if let Some((orig, concrete)) = self.current_self_target {
                         if def == orig {
@@ -1633,9 +1636,8 @@ fn check_path_value(&mut self, ctx: &mut FnCtx, node: NodeId, qual: &[Name], spa
     }
     // Enum variant with `Enum::Variant` path syntax.
     if qual.len() >= 2 {
-        let ename = &qual[qual.len() - 2];
         let vname = &qual[qual.len() - 1];
-        if let Some(def) = self.module_scope_own(module, &ename.text) {
+        if let Some(def) = self.visible_def(module, &qual[..qual.len() - 1]) {
             if let DefKind::Enum(info) = self.def_clone(def).kind {
                 if let Some(vi) = info.variants.iter().position(|v| v.name == vname.text) {
                     if !matches!(info.variants[vi].kind, VariantKindInfo::Unit) {
@@ -1778,10 +1780,9 @@ fn check_struct_lit(
     // `[Enum, Variant]` (or path resolution by module).
     let mut enum_ctor: Option<(DefId, usize, String)> = None;
     let mut struct_def: Option<(DefId, String)> = None;
-    if qual.len() == 2 {
-        let ename = &qual[0].text;
-        let vname = &qual[1].text;
-        let def = self.lookup_type_def_simple(module, ename);
+    if qual.len() >= 2 {
+        let vname = &qual[qual.len() - 1].text;
+        let def = self.visible_def(module, &qual[..qual.len() - 1]);
         if let Some(def) = def {
             if let DefKind::Enum(info) = self.def_clone(def).kind {
                 if let Some(vi) = info.variants.iter().position(|v| v.name == *vname) {
@@ -1893,7 +1894,12 @@ fn check_struct_lit(
         }
     }
     let template_fields: Vec<FieldInfo> = match &def.kind {
-        DefKind::Struct(info) => info.fields.clone(),
+        DefKind::Struct(info) => {
+            if def.module != module && info.fields.iter().any(|field| !field.is_pub) {
+                self.err_pub("E1003", format!("cannot construct `{}` outside its module because it has private fields", info.name), span);
+            }
+            info.fields.clone()
+        }
         DefKind::Enum(info) => {
             if let Some(vi) = variant_idx {
                 match &info.variants[vi].kind {
@@ -2037,13 +2043,7 @@ fn check_struct_lit(
     ty
 }
 
-fn lookup_type_def_simple(&self, module: usize, name: &str) -> Option<DefId> {
-    let own = self.module_scope_simple(module, name)?;
-    Some(own)
-}
-
 fn module_scope_simple(&self, module: usize, name: &str) -> Option<DefId> {
-    // `own` is private to check.rs, but included code has access.
     if let Some(&id) = self.module_scopes[module].own.get(name) {
         return Some(id);
     }
@@ -2059,12 +2059,10 @@ fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Na
     let field_base_ast = self.loaded.modules[module].ast.expr(base).clone();
     let mut enum_field_path: Option<(NodeId, Vec<NodeId>)> = None;
     match &field_base_ast {
-        ExprKind::Path { qual, .. } if qual.len() == 1 => enum_field_path = Some((base, Vec::new())),
+        ExprKind::Path { .. } => enum_field_path = Some((base, Vec::new())),
         ExprKind::TypeApply { base: inner, args } => {
-            if let ExprKind::Path { qual, .. } = self.loaded.modules[module].ast.expr(*inner) {
-                if qual.len() == 1 {
-                    enum_field_path = Some((*inner, args.clone()));
-                }
+            if let ExprKind::Path { .. } = self.loaded.modules[module].ast.expr(*inner) {
+                enum_field_path = Some((*inner, args.clone()));
             }
         }
         _ => {}
@@ -2075,7 +2073,7 @@ fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Na
             _ => Vec::new(),
         };
         if !qual.is_empty() {
-            if let Some(def) = self.module_scope_simple(module, &qual[0].text) {
+            if let Some(def) = self.visible_def(module, &qual) {
                 if let DefKind::Enum(info) = self.def_clone(def).kind {
                     if let Some(vi) = info.variants.iter().position(|v| v.name == name.text) {
                         if !matches!(info.variants[vi].kind, VariantKindInfo::Unit) {
@@ -2153,6 +2151,10 @@ fn check_field(&mut self, ctx: &mut FnCtx, node: NodeId, base: NodeId, name: &Na
             };
             let fields = self.fields_with_args_inst(&info.fields, *def, args);
             match fields.iter().find(|f| f.name == name.text) {
+                Some(f) if !f.is_pub && self.defs[def.0 as usize].module != module => {
+                    self.err_pub("E1003", format!("field `{}.{}` is private", info.name, name.text), name.span);
+                    Ty::Error
+                }
                 Some(f) => f.ty.clone(),
                 None => {
                     let avail = info.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -2309,7 +2311,7 @@ fn check_call(
             && matches!(qual[0].text.as_str(), "min" | "max")
             && args.len() == 2
             && self.lookup_local_ctx(ctx, &qual[0].text).is_none()
-            && self.module_scope_own(module, &qual[0].text).is_none()
+            && self.module_scope_simple(module, &qual[0].text).is_none()
         {
             let is_min = qual[0].text == "min";
             let ty = self.check_minmax_call(ctx, args, expected, span, is_min);
@@ -2322,7 +2324,7 @@ fn check_call(
             && qual[0].text == "len"
             && args.len() == 1
             && self.lookup_local_ctx(ctx, "len").is_none()
-            && self.module_scope_own(module, "len").is_none()
+            && self.module_scope_simple(module, "len").is_none()
         {
             let at = self.check_expr(ctx, args[0], None);
             let at = self.finalize_pub(module, args[0], &at);
@@ -2485,7 +2487,7 @@ fn check_call(
             }
             if res.is_none() {
                 if qual.len() == 1 {
-                    if let Some(&id) = self.module_scopes[module].own.get(&qual[0].text) {
+                    if let Some(id) = self.module_scope_simple(module, &qual[0].text) {
                         self.set_expr_res(module, callee, Resolution::Def(id));
                         res = Some(Resolution::Def(id));
                     }
@@ -2760,16 +2762,11 @@ fn check_call(
             let mut base_path_node: Option<NodeId> = None;
             let mut targs: Vec<NodeId> = Vec::new();
             match &base_expr {
-                ExprKind::Path { qual, .. } if qual.len() == 1 => {
-                    base_path_node = Some(base);
-                    let _ = qual;
-                }
+                ExprKind::Path { .. } => base_path_node = Some(base),
                 ExprKind::TypeApply { base: inner, args } => {
-                    if let ExprKind::Path { qual, .. } = ast.expr(*inner) {
-                        if qual.len() == 1 {
-                            base_path_node = Some(*inner);
-                            targs = args.clone();
-                        }
+                    if let ExprKind::Path { .. } = ast.expr(*inner) {
+                        base_path_node = Some(*inner);
+                        targs = args.clone();
                     }
                 }
                 _ => {}
@@ -2780,7 +2777,7 @@ fn check_call(
                     ExprKind::Path { qual, .. } => qual.clone(),
                     _ => Vec::new(),
                 };
-                if let Some(def) = self.module_scope_simple(module, &qual[0].text) {
+                if let Some(def) = self.visible_def(module, &qual) {
                     if let DefKind::Enum(info) = self.def_clone(def).kind {
                         let gens = self.defs[def.0 as usize].generics.clone();
                         let mut gbindings = vec![None; gens.len()];

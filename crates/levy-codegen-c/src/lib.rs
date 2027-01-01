@@ -53,15 +53,23 @@ pub fn generate(
     sm: &SourceMap,
     opts: CodegenOptions,
 ) -> Result<String, Vec<Diagnostic>> {
-    let mut diags = Vec::new();
     if prog.entry().is_none() && !prog.has_exports() {
-        diags.push(Diagnostic::error(
+        return Err(vec![Diagnostic::error(
             "E1001",
             "program has no `fn main()` entry point",
             Span::dummy(),
-        ));
-        return Err(diags);
+        )]);
     }
+    generate_translation_unit(prog, sm, opts)
+}
+
+/// A Levy source library can expose only `pub` items to its consumers.
+/// It need not have a program entry point or any C ABI exports.
+pub fn generate_translation_unit(
+    prog: &IrProgram,
+    sm: &SourceMap,
+    opts: CodegenOptions,
+) -> Result<String, Vec<Diagnostic>> {
     let mut gen = Gen {
         prog,
         sm,
@@ -88,7 +96,7 @@ pub fn generate(
         cur_contracts: IrFunctionContracts::default(),
         flat_order: Vec::new(),
         flat_ids: HashMap::new(),
-        diags,
+        diags: Vec::new(),
     };
     gen.run();
     if !gen.diags.is_empty() {

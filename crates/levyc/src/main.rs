@@ -5,13 +5,15 @@ use levy_diag::{render_all, Diagnostic, Severity, SourceMap, Span};
 use levy_ir::{dump_ir, lower};
 use levy_lexer::lex;
 use levy_parser::parse;
-use levy_sema::analyze_with_root;
+use levy_sema::analyze_project;
+use levy_sema::project::{Profile, Project};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod header;
+mod init;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cmd {
@@ -25,6 +27,8 @@ struct Options {
     input: Option<PathBuf>,
     output: Option<PathBuf>,
     release: bool,
+    opt_level: u8,
+    library: bool,
     contracts: ContractMode,
     contracts_explicit: bool,
     root: Option<PathBuf>,
@@ -37,16 +41,25 @@ struct Options {
 }
 
 fn usage() -> &'static str {
-    "usage: levyc <check|build|run> <file.levy> [options]\n       levyc --explain CODE\n  build options: -o <out> [--release] [--contracts=off|requires|full] [--root <dir>]\n  debug: --emit-tokens --emit-token-spans --emit-ast --emit-ir --emit-c"
+    "usage: levyc <check|build|run> [file.levy|directory] [options]\n       levyc init [directory] [--name NAME] [--lib]\n       levyc --explain CODE\n  default input: nearest levy.toml project\n  build options: -o <out> [--release|--profile debug|release] [--contracts=off|requires|full] [--root <dir>] [--header <file>]\n  debug: --emit-tokens --emit-token-spans --emit-ast --emit-ir --emit-c"
 }
 
-fn parse_args() -> Result<Options, i32> {
+fn parse_args() -> Result<(Options, Project), i32> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!("{}", usage());
         return Err(2);
     }
     let cmd = match args[0].as_str() {
+        "init" => {
+            return Err(match init::create(&args[1..]) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("error[E0905]: {e}");
+                    2
+                }
+            })
+        }
         "--explain" => {
             if args.len() == 2 {
                 for (i, &(code, text)) in levy_diag::SPEC_DIAGNOSTICS.iter().enumerate() {
@@ -76,6 +89,8 @@ fn parse_args() -> Result<Options, i32> {
         input: None,
         output: None,
         release: false,
+        opt_level: 0,
+        library: false,
         contracts: ContractMode::Full,
         contracts_explicit: false,
         root: None,
@@ -86,6 +101,7 @@ fn parse_args() -> Result<Options, i32> {
         emit_c: false,
         header: None,
     };
+    let mut selected = None;
     let mut i = 1;
     while i < args.len() {
         let a = &args[i];
@@ -98,7 +114,24 @@ fn parse_args() -> Result<Options, i32> {
                 }
                 opts.output = Some(PathBuf::from(&args[i]));
             }
-            "--release" => opts.release = true,
+            _ if a.starts_with("--profile=") || a == "--profile" || a == "--release" => {
+                let value = if a == "--release" {
+                    "release"
+                } else if let Some(p) = a.strip_prefix("--profile=") {
+                    p
+                } else {
+                    i += 1;
+                    args.get(i).map(String::as_str).unwrap_or("")
+                };
+                let profile = Profile::parse(value).map_err(|e| {
+                    eprintln!("error: {e}");
+                    2
+                })?;
+                if selected.replace(profile).is_some() {
+                    eprintln!("error: specify only one of --profile or --release");
+                    return Err(2);
+                }
+            }
             "--root" => {
                 i += 1;
                 if i >= args.len() {
@@ -157,25 +190,109 @@ fn parse_args() -> Result<Options, i32> {
         }
         i += 1;
     }
-    if opts.input.is_none() {
-        eprintln!("error: missing input file\n{}", usage());
-        return Err(2);
+    let project = configure(&mut opts, selected)?;
+    Ok((opts, project))
+}
+
+fn configure(opts: &mut Options, selected: Option<Profile>) -> Result<Project, i32> {
+    if opts
+        .input
+        .as_ref()
+        .is_some_and(|p| p.is_dir() || p.file_name().is_some_and(|s| s == "levy.toml"))
+    {
+        if opts.root.is_some() {
+            eprintln!("error: a project path and --root cannot be combined");
+            return Err(2);
+        }
+        let mut path = opts.input.take().unwrap();
+        if !path.is_dir() {
+            path.pop();
+            if path.as_os_str().is_empty() {
+                path.push(".");
+            }
+        }
+        opts.root = Some(path);
     }
-    // Author decision: debug builds default to full contracts, release builds
-    // default to requires; an explicit --contracts flag always wins.
+    let project_build = opts.input.is_none();
+    let project = Project::discover(opts.input.as_deref(), opts.root.as_deref()).map_err(|e| {
+        eprintln!("error[{}]: {}", e.code, e.message);
+        if e.code == "E0809" {
+            1
+        } else {
+            2
+        }
+    })?;
+    let package = project.primary();
+    let defaults = levy_sema::project::Manifest::default();
+    let config = package.manifest.as_ref().unwrap_or(&defaults);
+    let profile = selected.or(config.profile).unwrap_or(Profile::Debug);
+    opts.release = profile == Profile::Release;
+    let settings = if opts.release {
+        &config.release
+    } else {
+        &config.debug
+    };
+    opts.opt_level = settings
+        .opt_level
+        .or(config.build.opt_level)
+        .unwrap_or(if opts.release { 2 } else { 0 });
     if !opts.contracts_explicit {
-        opts.contracts = if opts.release { ContractMode::Requires } else { ContractMode::Full };
+        opts.contracts = match settings
+            .contracts
+            .as_deref()
+            .or(config.build.contracts.as_deref())
+        {
+            Some("off") => ContractMode::Off,
+            Some("requires") => ContractMode::Requires,
+            Some("full") => ContractMode::Full,
+            _ if opts.release => ContractMode::Requires,
+            _ => ContractMode::Full,
+        };
     }
-    Ok(opts)
+    if project_build {
+        opts.input = Some(package.entry());
+        opts.library = config.library;
+    } else if config.library {
+        opts.library = opts
+            .input
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|source| {
+                package
+                    .entry()
+                    .canonicalize()
+                    .is_ok_and(|entry| entry == source)
+            });
+    }
+    if opts.cmd == Cmd::Run && opts.library {
+        eprintln!("error[E0906]: cannot run a library; use `levyc check` or `levyc build`");
+        return Err(1);
+    }
+    if opts.cmd == Cmd::Build && opts.output.is_none() && project_build {
+        let name = config.name.as_deref().unwrap_or("app");
+        let basename = if opts.library {
+            format!("{name}.o")
+        } else {
+            name.to_string()
+        };
+        let output = settings
+            .output
+            .as_ref()
+            .or(config.build.output.as_ref())
+            .cloned()
+            .unwrap_or_else(|| Path::new("build").join(profile.name()).join(basename));
+        opts.output = Some(package.root.join(output));
+    }
+    Ok(project)
 }
 
 fn main() -> ExitCode {
-    let opts = match parse_args() {
+    let (opts, project) = match parse_args() {
         Ok(o) => o,
         Err(0) => return ExitCode::SUCCESS,
         Err(n) => return ExitCode::from(n as u8),
     };
-    match run_compiler(&opts) {
+    match run_compiler(&opts, &project) {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => ExitCode::from(code as u8),
     }
@@ -189,7 +306,7 @@ fn print_diags(diags: &[Diagnostic], sm: &SourceMap) -> bool {
     diags.iter().any(|d| d.severity == Severity::Error)
 }
 
-fn run_compiler(opts: &Options) -> Result<(), i32> {
+fn run_compiler(opts: &Options, project: &Project) -> Result<(), i32> {
     let path = opts.input.as_ref().unwrap();
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -213,7 +330,11 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
         for d in &lexed.diagnostics {
             eprintln!("{}\t{}\t{}", d.code, d.span.start, d.span.end);
         }
-        return if lexed.diagnostics.is_empty() { Ok(()) } else { Err(1) };
+        return if lexed.diagnostics.is_empty() {
+            Ok(())
+        } else {
+            Err(1)
+        };
     }
     if opts.emit_tokens {
         for t in &lexed.tokens {
@@ -235,7 +356,7 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
     if opts.emit_tokens || opts.emit_ast {
         return Ok(());
     }
-    let checked = analyze_with_root(path, &mut sm, opts.root.as_deref());
+    let checked = analyze_project(path, &mut sm, project);
     if print_diags(&checked.diagnostics, &sm) || checked.has_errors() {
         return Err(1);
     }
@@ -266,7 +387,12 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
         release: opts.release,
         contract_mode: opts.contracts,
     };
-    let c_src = match generate(&ir, &sm, cg_opts) {
+    let emit = if opts.library {
+        levy_codegen_c::generate_translation_unit
+    } else {
+        generate
+    };
+    let c_src = match emit(&ir, &sm, cg_opts) {
         Ok(s) => s,
         Err(diags) => {
             print_diags(&diags, &sm);
@@ -281,15 +407,28 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
         return Ok(());
     }
 
+    if !opts.library && ir.entry().is_none() {
+        eprintln!(
+            "error[E0906]: executable requires `fn main()`; use `check --emit-c` for a library"
+        );
+        return Err(1);
+    }
+
     let out_path = match opts.cmd {
         Cmd::Build => opts
             .output
             .clone()
-            .unwrap_or_else(|| PathBuf::from("a.out")),
+            .unwrap_or_else(|| PathBuf::from(if opts.library { "a.o" } else { "a.out" })),
         Cmd::Run => temp_exe_path(),
         Cmd::Check => unreachable!(),
     };
-    compile_c(&c_src, &out_path, opts.release, &ir.link_libraries())?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            eprintln!("error[E0902]: cannot create `{}`: {e}", parent.display());
+            1
+        })?;
+    }
+    compile_c(&c_src, &out_path, opts, &ir.link_libraries())?;
     if opts.cmd == Cmd::Build {
         eprintln!("built {}", out_path.display());
         return Ok(());
@@ -303,7 +442,11 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
             None => Err(1),
         },
         Err(e) => {
-            eprintln!("error[E0903]: failed to run `{}`: {}", out_path.display(), e);
+            eprintln!(
+                "error[E0903]: failed to run `{}`: {}",
+                out_path.display(),
+                e
+            );
             Err(1)
         }
     }
@@ -315,7 +458,11 @@ fn temp_exe_path() -> PathBuf {
     } else {
         env::temp_dir()
     };
-    dir.join(format!("levy-run-{}-{}", std::process::id(), unique_suffix()))
+    dir.join(format!(
+        "levy-run-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ))
 }
 
 fn unique_suffix() -> u128 {
@@ -336,7 +483,11 @@ fn runtime_dir() -> PathBuf {
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for cand in [dir.join("runtime"), dir.join("../runtime"), dir.join("../../runtime")] {
+            for cand in [
+                dir.join("runtime"),
+                dir.join("../runtime"),
+                dir.join("../../runtime"),
+            ] {
                 if cand.join("levy_rt.h").is_file() {
                     return cand;
                 }
@@ -364,9 +515,7 @@ fn command_exists(name: &str) -> bool {
     match Command::new(name).arg("--version").output() {
         Ok(_) => true,
         Err(_) => env::var_os("PATH")
-            .map(|paths| {
-                env::split_paths(&paths).any(|p| p.join(name).is_file())
-            })
+            .map(|paths| env::split_paths(&paths).any(|p| p.join(name).is_file()))
             .unwrap_or(false),
     }
 }
@@ -376,7 +525,8 @@ fn library_link_arg(lib: &str) -> Option<String> {
     if l.is_empty() || l == "c" || l == "libc" {
         return None;
     }
-    if l.contains('/') || l.contains('\\')
+    if l.contains('/')
+        || l.contains('\\')
         || l.ends_with(".a")
         || l.ends_with(".so")
         || l.ends_with(".dylib")
@@ -387,8 +537,8 @@ fn library_link_arg(lib: &str) -> Option<String> {
     Some(format!("-l{}", l))
 }
 
-fn compile_c(c_src: &str, out: &Path, release: bool, libs: &[String]) -> Result<(), i32> {
-    let cc = find_c_compiler(release).ok_or_else(|| {
+fn compile_c(c_src: &str, out: &Path, opts: &Options, libs: &[String]) -> Result<(), i32> {
+    let cc = find_c_compiler(opts.release).ok_or_else(|| {
         eprintln!(
             "error[E0901]: no C compiler found (looked for tcc, cc, gcc, clang); install one or set PATH"
         );
@@ -402,38 +552,30 @@ fn compile_c(c_src: &str, out: &Path, release: bool, libs: &[String]) -> Result<
     let stem = format!("levy-gen-{}-{}", std::process::id(), unique_suffix());
     let c_path = base.join(format!("{}.c", stem));
     if let Err(e) = fs::write(&c_path, c_src) {
-        eprintln!("error[E0902]: cannot write temporary C file `{}`: {}", c_path.display(), e);
+        eprintln!(
+            "error[E0902]: cannot write temporary C file `{}`: {}",
+            c_path.display(),
+            e
+        );
         return Err(1);
     }
     let rt_dir = runtime_dir();
     let mut cmd = Command::new(&cc);
     cmd.arg("-std=c11");
     cmd.args(["-Wall", "-Wextra", "-Werror"]);
-    if release {
-        cmd.arg("-O2");
-    } else {
-        cmd.arg("-O0");
+    cmd.arg(format!("-O{}", opts.opt_level));
+    if !opts.release {
         cmd.arg("-g");
     }
     cmd.arg("-I").arg(&rt_dir);
     cmd.arg(&c_path);
-    cmd.arg(rt_dir.join("levy_rt.c"));
-    cmd.arg(rt_dir.join("levy_contract.c"));
-    let mut link_flags: Vec<String> = Vec::new();
-    for lib in libs {
-        if let Some(flag) = library_link_arg(lib) {
-            if !link_flags.contains(&flag) {
-                link_flags.push(flag);
-            }
-        }
+    if opts.library {
+        cmd.args(["-c", "-DLEVY_NO_MAIN"]);
+    } else {
+        cmd.arg(rt_dir.join("levy_rt.c"));
+        cmd.arg(rt_dir.join("levy_contract.c"));
+        cmd.args(link_flags(libs));
     }
-    if !link_flags.iter().any(|f| f == "-pthread") {
-        link_flags.push("-pthread".to_string());
-    }
-    if !link_flags.iter().any(|f| f == "-lm") {
-        link_flags.push("-lm".to_string());
-    }
-    cmd.args(&link_flags);
     cmd.arg("-o").arg(out);
     let result = cmd.output();
     let _ = fs::remove_file(&c_path);
@@ -450,6 +592,24 @@ fn compile_c(c_src: &str, out: &Path, release: bool, libs: &[String]) -> Result<
             Err(1)
         }
     }
+}
+
+fn link_flags(libs: &[String]) -> Vec<String> {
+    let mut link_flags: Vec<String> = Vec::new();
+    for lib in libs {
+        if let Some(flag) = library_link_arg(lib) {
+            if !link_flags.contains(&flag) {
+                link_flags.push(flag);
+            }
+        }
+    }
+    if !link_flags.iter().any(|f| f == "-pthread") {
+        link_flags.push("-pthread".to_string());
+    }
+    if !link_flags.iter().any(|f| f == "-lm") {
+        link_flags.push("-lm".to_string());
+    }
+    link_flags
 }
 
 #[allow(dead_code)]

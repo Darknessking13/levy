@@ -1,0 +1,5 @@
+pub fn greet(name: [:]const u8) -> [+]u8
+    requires name.len > 0
+{
+    return str("Hello, ", name, "!");
+}
