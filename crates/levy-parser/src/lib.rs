@@ -21,6 +21,7 @@ pub fn parse(source: SourceId, src: &str, tokens: &[Token]) -> ParseResult {
         src,
         tokens,
         pos: 0,
+        depth: 0,
         ast: Ast::new(),
         diagnostics: Vec::new(),
     };
@@ -33,11 +34,26 @@ struct Parser<'a> {
     src: &'a str,
     tokens: &'a [Token],
     pos: usize,
+    depth: usize,
     ast: Ast,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> Parser<'a> {
+    // Stop at EOF on a resource error so unwinding productions cannot retry
+    // the same token indefinitely. Ordinary syntax errors still synchronize.
+    fn nested(&mut self, parse: impl FnOnce(&mut Self) -> NodeId) -> NodeId {
+        if self.depth >= 64 {
+            let span = self.span_here();
+            self.error(span, "syntax nesting limit exceeded");
+            self.pos = self.tokens.len();
+            return self.ast.add(NodeKind::ErrorExpr, span);
+        }
+        self.depth += 1;
+        let id = parse(self);
+        self.depth -= 1;
+        id
+    }
     // ------------------------------------------------------------------
     // Token helpers
     // ------------------------------------------------------------------
@@ -46,10 +62,10 @@ impl<'a> Parser<'a> {
         self.tokens
             .get(self.pos)
             .copied()
-            .unwrap_or_else(|| self.tokens.last().copied().unwrap_or(Token {
+            .unwrap_or_else(|| Token {
                 kind: TokenKind::Eof,
                 span: Span::new(self.source, self.src.len() as u32, self.src.len() as u32),
-            }))
+            })
     }
 
     fn peek_kind(&self) -> TokenKind {
@@ -1004,6 +1020,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_prefix_type(&mut self) -> NodeId {
+        self.nested(Self::parse_prefix_type_inner)
+    }
+
+    fn parse_prefix_type_inner(&mut self) -> NodeId {
         let start = self.span_here();
         match self.peek_kind() {
             TokenKind::Amp => {
@@ -1225,6 +1245,10 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------------
 
     fn parse_pattern(&mut self) -> NodeId {
+        self.nested(Self::parse_pattern_inner)
+    }
+
+    fn parse_pattern_inner(&mut self) -> NodeId {
         let first = self.parse_single_pattern();
         if !self.check(TokenKind::Pipe) {
             return first;
@@ -1433,6 +1457,10 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------------
 
     fn parse_block(&mut self) -> NodeId {
+        self.nested(Self::parse_block_inner)
+    }
+
+    fn parse_block_inner(&mut self) -> NodeId {
         let start = self.span_here();
         self.expect(TokenKind::LCurly);
         let mut stmts = Vec::new();
@@ -1656,6 +1684,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_mode(&mut self, no_struct: bool) -> NodeId {
+        self.nested(|p| p.parse_expr_inner(no_struct))
+    }
+
+    fn parse_expr_inner(&mut self, no_struct: bool) -> NodeId {
         if self.check(TokenKind::KwForall) || self.check(TokenKind::KwExists) {
             self.parse_quant(no_struct)
         } else {
@@ -1703,7 +1735,7 @@ impl<'a> Parser<'a> {
     fn parse_coalesce(&mut self, no_struct: bool) -> NodeId {
         let lhs = self.parse_or(no_struct);
         if let Some(op) = self.eat(TokenKind::QQ) {
-            let rhs = self.parse_coalesce(no_struct);
+            let rhs = self.nested(|p| p.parse_coalesce(no_struct));
             let span = self.ast.span(lhs).merge(self.ast.span(rhs));
             return self.ast.add(
                 NodeKind::Expr(ExprKind::Binary {
@@ -1950,7 +1982,7 @@ impl<'a> Parser<'a> {
             if op == UnaryOp::Addr && self.eat(TokenKind::KwConst).is_some() {
                 op = UnaryOp::AddrConst;
             }
-            let inner = self.parse_unary(ns);
+            let inner = self.nested(|p| p.parse_unary(ns));
             let span = t.span.merge(self.ast.span(inner));
             return self.ast.add(
                 NodeKind::Expr(ExprKind::Unary { op, expr: inner }),
@@ -2541,7 +2573,7 @@ impl<'a> Parser<'a> {
         let then_block = self.parse_block();
         let else_branch = if self.eat(TokenKind::KwElse).is_some() {
             if self.check(TokenKind::KwIf) {
-                Some(self.parse_if())
+                Some(self.nested(Self::parse_if))
             } else {
                 Some(self.parse_block())
             }

@@ -2075,16 +2075,10 @@ impl Sema {
         if !self.callable_value_kind(module, node, ty) {
             return false;
         }
-        let span = if matches!(ty.strip_refined(), Ty::Fn { .. })
-            || matches!(self.loaded.modules[module].ast.kind(node), NodeKind::Expr(ExprKind::Closure { .. }))
-        {
-            self.loaded.modules[module].ast.span(node)
-        } else {
-            self.loaded.modules[module].ast.span(node)
-        };
+        let span = self.loaded.modules[module].ast.span(node);
         let msg = format!("function value cannot escape into {}", dest);
         let d = Diagnostic::error("E0601", msg, span)
-            .label(
+            .primary_label(
                 span,
                 "closure cannot be bound to a variable, stored in data, or returned",
             )

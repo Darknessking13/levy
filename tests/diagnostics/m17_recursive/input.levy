@@ -1,0 +1,8 @@
+fn main() { walk(2); }
+
+recursive fn walk(n: i64) {
+    var scratch: [+]u8 = [];
+    if n > 0 {
+        walk(n - 1);
+    }
+}

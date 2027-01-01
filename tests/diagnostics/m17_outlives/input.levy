@@ -1,0 +1,9 @@
+fn f(flag: bool) {
+
+    var view: [:]const u8 = "";
+    if flag {
+        var buf: [+]u8 = [];
+        view = buf[..];
+    }
+}
+fn main() { f(true); }

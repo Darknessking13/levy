@@ -113,7 +113,7 @@ pub fn analyze_checked(checked: &CheckedProgram) -> Vec<Diagnostic> {
                         let _ = f;
                         // Skip generic templates; concrete specializations are
                         // synthesized as top-level defs (not AST items).
-                        if let Some(def) = checked.defs.iter().find(|d| d.node == item) {
+                        if let Some(def) = checked.defs.iter().find(|d| d.module == m && d.node == item) {
                             if !def.generics.is_empty() {
                                 continue;
                             }
@@ -127,6 +127,7 @@ pub fn analyze_checked(checked: &CheckedProgram) -> Vec<Diagnostic> {
         // Synthetic specializations (generic functions and closures) are
         // appended to checked.defs after the original source items.
         for def in checked.defs.iter().skip(checked.source_def_count) {
+            if def.module != m { continue; }
             if let DefKind::Fn(info) = &def.kind {
                 if let Some(body) = info.body {
                     analyzer.check_fn(def.module, def.node, body);
@@ -163,6 +164,7 @@ struct FnWalk<'a> {
     pool_free_events: Vec<(usize, u32, Span, String)>,
     len_marks: HashMap<u32, (u32, usize)>,
     view_origin: HashMap<u32, usize>,
+    view_spans: HashMap<u32, Span>,
     is_recursive_fn: bool,
     diags: Vec<Diagnostic>,
 }
@@ -175,7 +177,7 @@ struct Analyzer<'a> {
 
 impl<'a> Analyzer<'a> {
     fn check_fn(&mut self, module: usize, fn_node: NodeId, body: NodeId) {
-        let def = self.checked.defs.iter().find(|d| d.node == fn_node);
+        let def = self.checked.defs.iter().find(|d| d.module == module && d.node == fn_node);
         let fn_info = def.and_then(|d| match &d.kind {
             DefKind::Fn(f) => Some(f.clone()),
             _ => None,
@@ -202,6 +204,7 @@ impl<'a> Analyzer<'a> {
             pool_free_events: Vec::new(),
             len_marks: HashMap::new(),
             view_origin: HashMap::new(),
+            view_spans: HashMap::new(),
             is_recursive_fn: fn_info.is_recursive,
             diags: Vec::new(),
         };
@@ -311,7 +314,8 @@ impl<'a> Analyzer<'a> {
                         Ty::Slice { .. } => "slice",
                         _ => "value",
                     };
-                    culprit = Some((view_meta.name.clone(), view_meta.decl_span, use_span, kind));
+                    let origin = w.view_spans.get(&view_id).copied().unwrap_or(view_meta.decl_span);
+                    culprit = Some((view_meta.name.clone(), origin, use_span, kind));
                     break;
                 }
             }
@@ -325,7 +329,7 @@ impl<'a> Analyzer<'a> {
                     span,
                 )
                 .label(decl_span, format!("`{}` borrows from `{}` here", view_name, arr_meta.name))
-                .label(
+                .primary_label(
                     span,
                     format!("shrinks `{}` while `{}` is live", arr_meta.name, view_name),
                 );
@@ -335,7 +339,7 @@ impl<'a> Analyzer<'a> {
                 let shrink_desc = if method == "reassignment" {
                     format!("reassigning `{}`", arr_meta.name)
                 } else {
-                    format!("shrinking `{}` (`.{}`)", arr_meta.name, method)
+                    format!("shrinking `{}`", arr_meta.name)
                 };
                 d = d.help(format!(
                     "finish using `{}` before {}, or use `copy({})` if owned bytes are needed",
@@ -601,7 +605,7 @@ impl<'a> FnWalk<'a> {
         }
     }
 
-    fn roots_contain_growshrink(&self, roots: &HashSet<u32>) -> Option<(String, Span)> {
+    fn roots_contain_growshrink(&self, roots: &HashSet<u32>) -> Option<LocalMeta> {
         let mut ids: Vec<u32> = roots.iter().copied().collect();
         ids.sort_unstable();
         for r in ids {
@@ -615,7 +619,7 @@ impl<'a> FnWalk<'a> {
                 _ => false,
             };
             if growshrink {
-                return Some((meta.name.clone(), meta.decl_span));
+                return Some(meta);
             }
         }
         None
@@ -972,7 +976,7 @@ impl<'a> FnWalk<'a> {
             return;
         }
         let roots = self.stored_roots(rhs);
-        self.check_outlives_roots(dst_name, dst_depth, roots, span, is_return);
+        self.check_outlives_roots(dst_name, dst_depth, roots, span, is_return, None);
     }
 
     fn check_outlives_roots(
@@ -982,6 +986,7 @@ impl<'a> FnWalk<'a> {
         roots: HashSet<u32>,
         span: Span,
         is_return: bool,
+        destination: Option<&LocalMeta>,
     ) {
         let mut sorted: Vec<u32> = roots.into_iter().collect();
         sorted.sort_unstable();
@@ -996,20 +1001,26 @@ impl<'a> FnWalk<'a> {
                 }
             }
             if is_return || meta.depth > dst_depth {
-                let d = Diagnostic::error(
+                let mut d = Diagnostic::error(
                     "E0101",
                     format!("reference `{}` outlives its root `{}`", dst_name, meta.name),
                     span,
                 )
                 .label(
                     meta.decl_span,
-                    format!("`{}` is owned here (depth {})", meta.name, meta.depth),
-                )
-                .label(span, format!("`{}` cannot outlive `{}`", dst_name, meta.name))
-                .help(format!(
-                    "declare `{}` in the same or outer scope as `{}`, or copy the bytes if owned storage is needed",
-                    meta.name, dst_name
-                ));
+                    format!("`{}` is owned here (depth {}) and freed at `}}`", meta.name, meta.depth),
+                );
+                if let Some(dst) = destination {
+                    let kind = if matches!(dst.ty.strip_refined(), Ty::Slice { .. }) { "slice" } else { "reference" };
+                    let owner = self.checked.ty_string(meta.ty.deref_for_access());
+                    let copy = if owner == "[+]u8" { "copy the bytes into `[+]u8`" } else { "copy the data into owned storage" };
+                    d = d.label(dst.decl_span, format!("`{dst_name}` lives in outer scope (depth {dst_depth})"))
+                        .primary_label(span, format!("{kind} rooted at `{}` cannot be stored into `{dst_name}`", meta.name))
+                        .help(format!("declare `{}` in the same or outer scope as `{dst_name}`, or {copy}", meta.name));
+                } else {
+                    d = d.primary_label(span, format!("`{dst_name}` cannot outlive `{}`", meta.name))
+                        .help("return an owning value or a view rooted in a parameter");
+                }
                 self.diags.push(d);
             }
         }
@@ -1090,12 +1101,28 @@ impl<'a> FnWalk<'a> {
                 continue;
             }
             let roots = self.stored_roots(e);
-            if let Some((root_name, root_span)) = self.roots_contain_growshrink(&roots) {
+            if let Some(root) = self.roots_contain_growshrink(&roots) {
+                let root_name = root.name;
+                let root_ty = self.checked.ty_string(root.ty.deref_for_access());
+                let grow_ty = root_ty.replacen("[+-]", "[+]", 1);
+                let field = match self.ast().expr(init) {
+                    ExprKind::StructLit { fields, .. } => fields.iter().find_map(|id| {
+                        match self.ast().kind(*id) {
+                            NodeKind::FieldInit(fi) if fi.value == e => fi.name.as_ref(),
+                            _ => None,
+                        }
+                    }),
+                    _ => None,
+                };
+                let stored = match field {
+                    Some(f) => format!("stored into struct field `{container_name}.{}`", f.text),
+                    None => format!("stored into `{container_name}`"),
+                };
                 let view_name = match self.ast().expr(e) {
                     ExprKind::Path { qual, .. } if !qual.is_empty() => qual[0].text.clone(),
                     _ => "reference".to_string(),
                 };
-                let d = Diagnostic::error(
+                let mut d = Diagnostic::error(
                     "E0107",
                     format!(
                         "cannot store reference into grow-shrink array `{}` inside `{}`",
@@ -1103,23 +1130,25 @@ impl<'a> FnWalk<'a> {
                     ),
                     self.ast().span(e),
                 )
-                .label(root_span, format!("`{}` is a grow-shrink `[+-]` array", root_name))
-                .label(
-                    self.ast().span(e),
-                    format!("stored into `{}`", container_name),
-                )
+                .label(root.decl_span, format!("`{root_name}` is a grow-shrink `{root_ty}`"))
+                .primary_label(self.ast().span(e), stored)
                 .note("views into `[+-]T` may only live in local variables/parameters because pops retype stack memory")
                 .help(if view_name == "reference" {
                     format!(
-                        "change `{}` to grow-only `[+]` array, or copy the scalar value out of the reference",
+                        "change `{}` to grow-only `{grow_ty}`, or copy the scalar value out of the reference",
                         root_name
                     )
                 } else {
                     format!(
-                        "change `{}` to grow-only `[+]` array, or copy the scalar value `*{}`",
+                        "change `{}` to grow-only `{grow_ty}`, or copy the scalar value `*{}`",
                         root_name, view_name
                     )
                 });
+                if let Resolution::Local(l) = self.checked.resolution(self.module, e) {
+                    if let Some(&origin) = self.view_spans.get(&l.0) {
+                        d = d.label(origin, format!("reference rooted at grow-shrink `{root_name}`"));
+                    }
+                }
                 let _ = span;
                 self.diags.push(d);
             }
@@ -1240,7 +1269,8 @@ impl<'a> FnWalk<'a> {
                         if is_ref_like(&meta.ty) || self.ty_contains_ref(&meta.ty) {
                             self.roots.insert(*lid, stored.clone());
                             self.view_origin.insert(*lid, self.stmt_index);
-                            self.check_outlives_roots(&meta.name, meta.depth, stored.clone(), meta.decl_span, false);
+                            self.view_spans.insert(*lid, ast.span(init_node));
+                            self.check_outlives_roots(&meta.name, meta.depth, stored.clone(), ast.span(init_node), false, Some(meta));
                             // R2: a view into a call rvalue cannot be stored.
                             if is_ref_like(&meta.ty) && is_call_temp_view(&ast, self.checked, self.module, init_node) {
                                 let d = Diagnostic::error(
@@ -1299,7 +1329,8 @@ impl<'a> FnWalk<'a> {
                                     let roots = self.stored_roots(rhs);
                                     self.roots.insert(lid, roots.clone());
                                     self.view_origin.insert(lid, self.stmt_index);
-                                    self.check_outlives_roots(&meta.name, meta.depth, roots, self.ast().span(lhs), false);
+                                    self.view_spans.insert(lid, ast.span(rhs));
+                                    self.check_outlives_roots(&meta.name, meta.depth, roots, ast.span(rhs), false, Some(&meta));
                                 }
                             }
                         }
@@ -1465,24 +1496,28 @@ impl<'a> FnWalk<'a> {
                     if is_rec && fn_info.is_recursive {
                         if let Some(lid) = self.active_nonfixed() {
                             if let Some(meta) = self.meta_for_local(lid) {
+                                let ty = self.checked.ty_string(&meta.ty);
+                                let name = &meta.name;
+                                let init = if matches!(meta.ty.strip_refined(), Ty::ArraySeq { .. }) { " = []" } else { "" };
                                 let dg = Diagnostic::error(
                                     "E0503",
                                     format!(
                                         "non-fixed local `{}` cannot remain live across recursive call to `{}`",
-                                        meta.name, fn_info.name
+                                        meta.name, d.name
                                     ),
                                     ast.span(node),
                                 )
+                                .context(fn_info.signature_span)
                                 .label(
                                     meta.decl_span,
-                                    format!("`{}` occupies a data stack until its block closes", meta.name),
+                                    format!("`{}` occupies a data stack until `}}` of `{}`", meta.name, fn_info.name),
                                 )
-                                .label(
+                                .primary_label(
                                     ast.span(node),
-                                    format!("recursive call back into `{}` while `{}` is still in scope", fn_info.name, meta.name),
+                                    format!("recursive call back into `{}` while `{}` is still in scope", d.name, meta.name),
                                 )
-                                .note("keeping this local alive across recursion would require unbounded data stacks")
-                                .help("scope the non-fixed local inside a nested block before recursing, or pass `&[+]T` in from a non-recursive caller");
+                                .note(format!("keeping `{name}` alive across recursion would require unbounded data stacks"))
+                                .help(format!("scope `{name}` inside `{{ var {name}: {ty}{init}; ... }}` before recursing, or pass `&{ty}` in from a non-recursive caller"));
                                 self.diags.push(dg);
                             }
                         }

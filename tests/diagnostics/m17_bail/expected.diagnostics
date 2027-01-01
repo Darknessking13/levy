@@ -1,0 +1,8 @@
+error[E0702]: `bail ... to parse_doc` has no matching active `parse_doc` frame on call path
+ --> input.levy:14:9
+   |
+14 |         bail Err(ParseErr.Eof) to parse_doc;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `parse_doc` is not active on all paths reaching this `bail`
+   |
+  = note: called from `main` -> `validate_only` -> `lex_token` (missing `parse_doc`)
+  = help: call `lex_token` only within `parse_doc`'s dynamic call tree, or return `T ! ParseErr` with `?`

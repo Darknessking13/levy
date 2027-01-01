@@ -50,6 +50,7 @@ impl Sema {
             ctx.type_fragment = true;
             ctx.contract = Some(ContractCtx {
                 phase: ContractPhase::Refinement,
+                clause: info.pred,
                 ref_params: HashSet::new(),
                 err_ty: None,
                 in_old: false,
@@ -271,6 +272,7 @@ impl Sema {
             ctx.self_def = Some(def_id);
             ctx.contract = Some(ContractCtx {
                 phase,
+                clause: clause.expr,
                 ref_params: ref_params.clone(),
                 err_ty: err_ty.clone(),
                 in_old: false,
@@ -343,6 +345,7 @@ impl Sema {
             };
             ctx.contract = Some(ContractCtx {
                 phase,
+                clause: clause.expr,
                 ref_params: ref_params.clone(),
                 err_ty: self.contract_error_ty(&ret),
                 in_old: false,
@@ -1440,10 +1443,23 @@ impl Sema {
                 break;
             }
         }
-        for (fid, info) in &infos {
+        for (fid, _, _) in &fn_bodies {
+            let info = &infos[fid];
             if info.ensures && !info.has_ensures_err && may_err.contains(fid) {
                 let sp = info.signature_span;
                 let ensures_span = info.ensures_span.unwrap_or(sp);
+                let mut help = "add `ensures_err _ => true`".to_string();
+                if let DefKind::Fn(f) = &self.defs[fid.0 as usize].kind {
+                    if let Ty::ErrorUnion(_, err) = f.ret.strip_refined() {
+                        if let Ty::Enum { def, .. } = err.strip_refined() {
+                            if let DefKind::Enum(e) = &self.defs[def.0 as usize].kind {
+                                if let Some(v) = e.variants.first() {
+                                    help = format!("add e.g. `ensures_err {}.{} => true` or `ensures_err _ => true`", e.name, v.name);
+                                }
+                            }
+                        }
+                    }
+                }
                 let d = levy_diag::Diagnostic::error(
                     "E0807",
                     "function with `ensures` can exit with an error but has no `ensures_err`",
@@ -1452,7 +1468,7 @@ impl Sema {
                 .primary_label(sp, "returns `Err` and declares `ensures`")
                 .label(ensures_span, "add `ensures_err _ => ...` or a specific error clause")
                 .note("any `ensures` function that can return `Err`, use `?`, or `bail ... to` must state its error postcondition (§6.2 rule 3)")
-                .help("add e.g. `ensures_err FetchErr.NotFound => true` or `ensures_err _ => true`");
+                .help(help);
                 self.diagnostics.push(d);
             }
         }
@@ -1552,7 +1568,7 @@ impl Sema {
                     span,
                 )
                 .primary_label(span, "snapshot operator outside a postcondition")
-                .help("capture the value in a local before the function, or use `requires n > 0`");
+                .help("refer to the current value directly outside a postcondition");
                 self.diagnostics.push(d);
             }
             self.set_expr_res(ctx.module, node, Resolution::Old);
@@ -1587,13 +1603,24 @@ impl Sema {
         let cc = ctx.contract.clone();
         let in_post = cc.as_ref().map(|c| matches!(c.phase, ContractPhase::Ensures | ContractPhase::EnsuresErr)).unwrap_or(false);
         if !in_post {
+            let mut help = "refer to the current value directly outside a postcondition".to_string();
+            if let (Some(c), [arg]) = (&cc, args) {
+                if c.phase == ContractPhase::Requires {
+                    let clause = self.span_of(module, c.clause);
+                    let src = &self.loaded.modules[module].source_text;
+                    let before = &src[clause.start as usize..span.start as usize];
+                    let after = &src[span.end as usize..clause.end as usize];
+                    let value = self.source_text_for(module, *arg);
+                    help = format!("capture the value in a local before the function, or use `requires {before}{value}{after}`");
+                }
+            }
             let d = levy_diag::Diagnostic::error(
                 "E0802",
                 "`old(...)` may only appear in an `ensures` or `ensures_err` clause",
                 span,
             )
             .primary_label(span, "snapshot operator outside a postcondition")
-            .help("capture the value in a local before the function, or use `requires n > 0`");
+            .help(help);
             self.diagnostics.push(d);
         }
         let nested = cc.as_ref().map(|c| c.in_old).unwrap_or(false);

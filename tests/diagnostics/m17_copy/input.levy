@@ -1,0 +1,4 @@
+fn main() {
+    var words: [+][]u8 = [];
+    let copy_w = words;
+}

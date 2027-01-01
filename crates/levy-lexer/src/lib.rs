@@ -719,9 +719,11 @@ impl<'a> Lexer<'a> {
             }
             _ => {
                 let _ = start;
+                let escaped = self.src[esc_start + 1..].chars().next().unwrap();
+                self.pos = esc_start + 1 + escaped.len_utf8();
                 self.error(
                     "L0009",
-                    format!("unknown escape sequence `\\{}`", c as char),
+                    format!("unknown escape sequence `\\{}`", escaped),
                     esc_start,
                     self.pos,
                 );
@@ -1177,7 +1179,7 @@ pub fn decode_string_bytes(raw: &str) -> Result<Vec<u8>, String> {
                     if i + 2 >= bytes.len() {
                         return Err("incomplete \\x escape".into());
                     }
-                    let h = &inner[i + 1..i + 3];
+                    let h = inner.get(i + 1..i + 3).ok_or("bad \\x escape")?;
                     let v = u32::from_str_radix(h, 16).map_err(|_| "bad \\x escape".to_string())?;
                     out.push(v as u8);
                     i += 3;

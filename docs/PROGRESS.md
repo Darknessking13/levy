@@ -1,7 +1,7 @@
 # Progress
 
-Last updated: M0–M16 integrated; [benchmark harness](../benchmarks/README.md)
-available. M17 and M18 remain paused.
+Last updated: M0–M17 integrated; [benchmark harness](../benchmarks/README.md)
+available.
 
 ## Baseline (committed M0–M5)
 
@@ -58,7 +58,7 @@ Remaining from author decisions at baseline:
 | M14 | Done | Isolated `thread fn` programs, `spawn`/`spawn_contained`/`wait`/`wait_msg`, mutex/condvar queues with refcounted split `Sender[T]`/`Receiver[T]` endpoints, Flat/cyclic checks, flat serialization of non-fixed values, per-worker mutable-global snapshots, contained abort capture, and strict gcc+clang sanitizer coverage. See M14 notes below. |
 | M15 | Done | `extern fn`, `extern "lib"` blocks/direct declarations, `= "symbol"` renames, `export fn`/`export "c_sym"`, C-ABI boundary diagnostics, ABI wrapper codegen for primitives/structs/arrays/refs/slices/bools/`c_ptr`, `levy_init`/`levy_exit`, `--header`, and link-library flags. Tests: `run_ffi_libc_fixture`, `ffi_header_snapshot`, `ffi_interop_sanitized_with_multiple_c_compilers`, `m15_boundary_types_diagnostic`, `m15_declaration_errors_diagnostic`. |
 | M16 | Done | Real Levy `std::str`, `std::arr`, `std::io`, and `std::thread` implementations loaded by the module loader; dynamic variadic `str`/`format` builders; hidden minimal runtime primitives for IO/parse/thread; §10.1/10.2/10.4/10.5 examples and stdlib fixtures; integrated with M14 thread/queue support. Tests: `run_m16_str_fixture`, `run_m16_arr_fixture`, `run_m16_io_fixture`, `run_m16_io_streams_fixture`, `run_m16_format_variadic_fixture`, `run_m16_stdlib_unit_fixture`, `run_m16_spec_section10_examples`, `m16_sanitized_with_multiple_c_compilers`. |
-| M17 | Not started | Only listed E0205/E0302/E0401/E0809 exact texts verified; multi-label rendering simplified. |
+| M17 | Done | All 20 §11 examples, `levyc --explain`, recovery corpus, seven §12.6.2 runtime checks. |
 | M18 | Not started | No bootstrap plan/gap list/self-host subset beyond docs. |
 
 ## M6 aggregate architecture (landed)
@@ -855,7 +855,7 @@ build` through native linking, and exported Levy functions timed inside a C
 host. Four compiler workloads and nine runtime workloads use the release
 compiler from the integrated M0–M16 tree (`19d0da7`). No compiler, runtime,
 standard library or fixture changes were needed. The timing host requires
-POSIX `clock_gettime`. M17 and M18 are still paused.
+POSIX `clock_gettime`.
 
 - `python3 -B tools/test_bench.py`: 8 passed.
 - `python3 tools/bench.py --quick --contracts all`: 51 measurements passed.
@@ -882,4 +882,24 @@ are shared between Levy modes. No compiler or standard library changes.
   GCC/Clang ASan/UBSan builds and runs passed for generated and handwritten
   C. All 11 Rust variants passed with overflow checks and debug assertions.
 - `python3 -B tools/test_bench.py`: 11 passed. `cargo test -q --workspace`:
-  131 passed, 0 failed, 0 ignored. M17 and M18 remain paused.
+  131 passed, 0 failed, 0 ignored.
+
+## M17 — Diagnostics
+
+- `tests/diagnostics/section11.txt` maps the registry to 20 complete stderr
+  snapshots. Each runs in two compiler processes; headlines, notes and help
+  are checked against §11. `levyc --explain CODE` covers these 20 codes.
+- Primary/secondary annotations, contextual lines, cross-file excerpts,
+  source ordering, normalized UTF-8 coordinates and deterministic shortest
+  failing `bail` paths. See `DECISIONS.md` for the fixture commit and the
+  coordinate convention where the examples disagree with the source.
+- Lexer/parser recovery: 2,048 seeded mutations, malformed escapes, BOM/CRLF,
+  multiple errors and seven deep nesting cases. The parser reports E0001 at
+  64 nested recursive productions. This is bounded corpus testing, not a
+  guarantee for arbitrary input or a limit on the total size of the AST.
+- `cargo test -q -p levyc --test m17`: 4 passed, including exact runtime
+  stderr for all seven contract kinds on GCC and Clang (14 strict C11
+  ASan/UBSan builds and runs). `python3 tools/check_grammar.py`: 25 parsed,
+  6 known informative, 0 unexpected failures. No new compiler stubs.
+- `cargo test -q --workspace`: 136 passed, 0 failed, 0 ignored.
+  `python3 -B tools/test_bench.py`: 11 passed.

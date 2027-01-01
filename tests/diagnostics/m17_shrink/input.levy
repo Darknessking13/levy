@@ -1,0 +1,7 @@
+import std::io;
+fn main() {
+    var items: [+]u8 = [65, 66, 67];
+    let head = items[..2];
+    items.clear();
+    io::println(head);
+}

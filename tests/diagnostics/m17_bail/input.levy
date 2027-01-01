@@ -1,0 +1,16 @@
+enum ParseErr { Eof }
+fn parse_doc() -> i32 ! ParseErr {
+    lex_token();
+    return Ok(0);
+}
+fn main() {
+    validate_only();
+}
+fn validate_only() {
+    lex_token();
+}
+fn lex_token() {
+    if true {
+        bail Err(ParseErr.Eof) to parse_doc;
+    }
+}

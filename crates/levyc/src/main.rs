@@ -36,7 +36,7 @@ struct Options {
 }
 
 fn usage() -> &'static str {
-    "usage: levyc <check|build|run> <file.levy> [options]\n  build options: -o <out> [--release] [--contracts=off|requires|full] [--root <dir>]\n  debug: --emit-tokens --emit-ast --emit-ir --emit-c"
+    "usage: levyc <check|build|run> <file.levy> [options]\n       levyc --explain CODE\n  build options: -o <out> [--release] [--contracts=off|requires|full] [--root <dir>]\n  debug: --emit-tokens --emit-ast --emit-ir --emit-c"
 }
 
 fn parse_args() -> Result<Options, i32> {
@@ -46,6 +46,18 @@ fn parse_args() -> Result<Options, i32> {
         return Err(2);
     }
     let cmd = match args[0].as_str() {
+        "--explain" => {
+            if args.len() == 2 {
+                for (i, &(code, text)) in levy_diag::SPEC_DIAGNOSTICS.iter().enumerate() {
+                    if args[1] == code {
+                        println!("{code} (§11.{}): {text}", i + 1);
+                        return Err(0);
+                    }
+                }
+            }
+            eprintln!("expected a diagnostic code from §11, e.g. levyc --explain E0302");
+            return Err(2);
+        }
         "check" => Cmd::Check,
         "build" => Cmd::Build,
         "run" => Cmd::Run,
@@ -187,7 +199,8 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
     let name = path.display().to_string();
     let sid = sm.add_file_with_path(name, path.clone(), &src);
 
-    let lexed = lex(sid, &src);
+    let src = &sm.file(sid).unwrap().src;
+    let lexed = lex(sid, src);
     if opts.emit_tokens {
         for t in &lexed.tokens {
             let text = &sm.file(sid).map(|f| f.text(t.span)).unwrap_or("");
@@ -197,7 +210,7 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
     if print_diags(&lexed.diagnostics, &sm) {
         return Err(1);
     }
-    let parsed = parse(sid, &src, &lexed.tokens);
+    let parsed = parse(sid, src, &lexed.tokens);
     if opts.emit_ast {
         println!("{}", levy_ast::dump_ast(&parsed.ast));
     }
@@ -224,7 +237,7 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
         let hdr = header::generate_header(&checked, &ir);
         if let Err(e) = fs::write(hpath, hdr) {
             eprintln!(
-                "error[E0802]: cannot write header `{}`: {}",
+                "error[E0902]: cannot write header `{}`: {}",
                 hpath.display(),
                 e
             );
@@ -276,7 +289,7 @@ fn run_compiler(opts: &Options) -> Result<(), i32> {
             None => Err(1),
         },
         Err(e) => {
-            eprintln!("error[E0803]: failed to run `{}`: {}", out_path.display(), e);
+            eprintln!("error[E0903]: failed to run `{}`: {}", out_path.display(), e);
             Err(1)
         }
     }
@@ -363,7 +376,7 @@ fn library_link_arg(lib: &str) -> Option<String> {
 fn compile_c(c_src: &str, out: &Path, release: bool, libs: &[String]) -> Result<(), i32> {
     let cc = find_c_compiler(release).ok_or_else(|| {
         eprintln!(
-            "error[E0801]: no C compiler found (looked for tcc, cc, gcc, clang); install one or set PATH"
+            "error[E0901]: no C compiler found (looked for tcc, cc, gcc, clang); install one or set PATH"
         );
         1
     })?;
@@ -375,7 +388,7 @@ fn compile_c(c_src: &str, out: &Path, release: bool, libs: &[String]) -> Result<
     let stem = format!("levy-gen-{}-{}", std::process::id(), unique_suffix());
     let c_path = base.join(format!("{}.c", stem));
     if let Err(e) = fs::write(&c_path, c_src) {
-        eprintln!("error[E0802]: cannot write temporary C file `{}`: {}", c_path.display(), e);
+        eprintln!("error[E0902]: cannot write temporary C file `{}`: {}", c_path.display(), e);
         return Err(1);
     }
     let rt_dir = runtime_dir();
@@ -414,12 +427,12 @@ fn compile_c(c_src: &str, out: &Path, release: bool, libs: &[String]) -> Result<
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
-            eprintln!("error[E0804]: C compiler `{}` failed:", cc);
+            eprintln!("error[E0904]: C compiler `{}` failed:", cc);
             eprintln!("{}", stderr.trim_end());
             Err(1)
         }
         Err(e) => {
-            eprintln!("error[E0801]: failed to invoke C compiler `{}`: {}", cc, e);
+            eprintln!("error[E0901]: failed to invoke C compiler `{}`: {}", cc, e);
             Err(1)
         }
     }

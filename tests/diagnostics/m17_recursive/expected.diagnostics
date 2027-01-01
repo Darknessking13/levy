@@ -1,0 +1,12 @@
+error[E0503]: non-fixed local `scratch` cannot remain live across recursive call to `walk`
+ --> input.levy:6:9
+  |
+3 | recursive fn walk(n: i64) {
+4 |     var scratch: [+]u8 = [];
+  |         ------- `scratch` occupies a data stack until `}` of `walk`
+5 |     if n > 0 {
+6 |         walk(n - 1);
+  |         ^^^^^^^^^^^ recursive call back into `walk` while `scratch` is still in scope
+  |
+  = note: keeping `scratch` alive across recursion would require unbounded data stacks
+  = help: scope `scratch` inside `{ var scratch: [+]u8 = []; ... }` before recursing, or pass `&[+]u8` in from a non-recursive caller

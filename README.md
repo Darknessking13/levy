@@ -1,4 +1,4 @@
-# Levy (v1 compiler — milestones M0–M16)
+# Levy (v1 compiler — milestones M0–M17)
 
 A Rust implementation of the Levy compiler targeting C11. The integrated
 compiler supports arrays and slices, generics, closures, contracts, refinements,
@@ -24,6 +24,7 @@ CLI:
 levyc check <file.levy>
 levyc build <file.levy> -o <out> [--release] [--contracts=off|requires|full]
 levyc run <file.levy>
+levyc --explain E0302
 ```
 
 Debug dumps (place after the subcommand and input): `--emit-tokens`,

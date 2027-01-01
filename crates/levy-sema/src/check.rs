@@ -32,6 +32,7 @@ pub(crate) enum ContractPhase {
 #[derive(Clone)]
 pub(crate) struct ContractCtx {
     pub phase: ContractPhase,
+    pub clause: NodeId,
     pub ref_params: HashSet<LocalId>,
     pub err_ty: Option<Ty>,
     pub in_old: bool,
@@ -56,6 +57,7 @@ pub(crate) struct FnCtx {
     /// Spec fn body validation (immutable lets + final expression only).
     pub spec_body: bool,
     moved: std::collections::HashSet<LocalId>,
+    borrow_argument: Option<(NodeId, String)>,
 }
 
 impl FnCtx {
@@ -75,6 +77,7 @@ impl FnCtx {
             type_fragment: false,
             spec_body: false,
             moved: std::collections::HashSet::new(),
+            borrow_argument: None,
         }
     }
 }
@@ -179,7 +182,11 @@ pub struct Sema {
 
 pub fn check(loaded: LoadedProgram, initial: Vec<Diagnostic>) -> CheckedProgram {
     let mut s = Sema::new(loaded, initial);
-    s.run();
+    // An imported module may have recovered syntax errors. Avoid interpreting
+    // placeholder nodes as valid declarations or reporting cascading errors.
+    if !levy_diag::has_errors(&s.diagnostics) {
+        s.run();
+    }
     let mut seen = std::collections::HashSet::new();
     s.diagnostics.retain(|d| {
         seen.insert((
@@ -2772,6 +2779,10 @@ impl Sema {
     /// Emit E0201 when a non-fixed lvalue is copied implicitly (by-value let,
     /// assignment, call argument, or struct/array literal element).
     pub(crate) fn check_implicit_copy(&mut self, module: usize, node: NodeId, dst_ty: &Ty) {
+        self.check_copy_into(module, node, dst_ty, None);
+    }
+
+    fn check_copy_into(&mut self, module: usize, node: NodeId, dst_ty: &Ty, binding: Option<String>) {
         if matches!(dst_ty.strip_refined(), Ty::Ref { .. } | Ty::Slice { .. }) {
             return;
         }
@@ -2785,14 +2796,14 @@ impl Sema {
         let ast = &self.loaded.modules[module].ast;
         let ek = ast.expr(node).clone();
         // Explicit copy(...) and rvalue constructors do not copy an lvalue.
-        let (name, span, src_ty) = match ek {
+        let (name, span, src_ty, decl) = match ek {
             ExprKind::Path { ref qual, .. } if qual.len() == 1 => {
                 let lid = match self.module_infos[module].resolutions[node.0 as usize] {
                     Resolution::Local(l) => l,
                     _ => return,
                 };
                 let info = self.local_info(lid).clone();
-                (info.name, ast.span(node), info.ty)
+                (info.name, ast.span(node), info.ty, info.decl_span)
             }
             ExprKind::Field { base, ref name } => {
                 let t = self.module_infos[module].node_types[node.0 as usize].clone();
@@ -2800,7 +2811,7 @@ impl Sema {
                     ExprKind::Path { qual, .. } if qual.len() == 1 => qual[0].text.clone(),
                     _ => name.text.clone(),
                 };
-                (root, ast.span(node), t)
+                (root, ast.span(node), t, ast.span(base))
             }
             _ => return,
         };
@@ -2808,16 +2819,19 @@ impl Sema {
             return;
         }
         let ty_s = self.ty_string(&src_ty);
+        let dest = binding.unwrap_or_else(|| format!("copy_{}", name));
+        let value = self.source_text_for(module, node);
         let span = if span.is_dummy() { ast.span(node) } else { span };
         let d = levy_diag::Diagnostic::error(
             "E0201",
             format!("cannot implicitly copy non-fixed value `{}` of type `{}`", name, ty_s),
             span,
         )
-        .label(span, "copying a non-fixed array is O(n) and must be explicit")
+        .context(decl)
+        .primary_label(span, "copying a non-fixed array is O(n) and must be explicit")
         .help(format!(
-            "write `let copy_{} = copy({});` to clone, or `let r = &{};` to borrow",
-            name, name, name
+            "write `let {} = copy({});` to clone, or `let r = &{};` to borrow",
+            dest, value, value
         ));
         self.diagnostics.push(d);
     }
@@ -2931,7 +2945,7 @@ impl Sema {
             defer_calls: Vec<(u32, Span)>,
             refs: Vec<(u32, Span)>,
         }
-        let mut infos: HashMap<u32, FnGraphInfo> = HashMap::new();
+        let mut infos = std::collections::BTreeMap::<u32, FnGraphInfo>::new();
         let mut main_def: Option<u32> = None;
         let mut fn_defs: Vec<(u32, usize, NodeId)> = Vec::new();
         for i in 0..self.defs.len() {
@@ -3022,7 +3036,7 @@ impl Sema {
                 }
             }
         }
-        let mut edges: HashMap<u32, HashSet<u32>> = HashMap::new();
+        let mut edges = HashMap::<u32, std::collections::BTreeSet<u32>>::new();
         let mut indeg: HashMap<u32, u32> = infos.keys().map(|k| (*k, 0)).collect();
         for (fid, info) in &infos {
             let set = edges.entry(*fid).or_default();
@@ -3034,61 +3048,62 @@ impl Sema {
                 }
             }
         }
-        let reachable = |start: u32, blocked: Option<u32>| -> HashSet<u32> {
-            let mut seen = HashSet::new();
-            let mut stack = vec![start];
-            while let Some(n) = stack.pop() {
-                if Some(n) == blocked || !seen.insert(n) {
-                    continue;
-                }
-                if let Some(next) = edges.get(&n) {
-                    for &m in next {
-                        stack.push(m);
-                    }
-                }
-            }
-            seen
-        };
-        let rooted: HashSet<u32> = match main_def {
-            Some(m) => reachable(m, None),
-            None => HashSet::new(),
-        };
-        let mut roots: HashSet<u32> = indeg
+        let mut roots: Vec<u32> = indeg
             .iter()
             .filter(|(_, d)| **d == 0)
             .map(|(id, _)| *id)
             .collect();
-        if let Some(m) = main_def {
-            roots.insert(m);
-        }
+        roots.extend(main_def);
+        roots.sort_unstable_by_key(|id| (Some(*id) != main_def, *id));
+        roots.dedup();
+        // A witness is a path from an entry point avoiding the target. Visit
+        // neighbors in definition order so equally short witnesses are stable.
+        let witness = |goal: u32, blocked: u32| -> Option<String> {
+            let mut parent = HashMap::new();
+            let mut queue = std::collections::VecDeque::new();
+            for &root in &roots {
+                if root != blocked {
+                    parent.insert(root, root);
+                    queue.push_back(root);
+                }
+            }
+            while let Some(mut id) = queue.pop_front() {
+                if id == goal {
+                    let mut path = Vec::new();
+                    loop {
+                        path.push(format!("`{}`", infos[&id].name));
+                        if parent[&id] == id { break; }
+                        id = parent[&id];
+                    }
+                    path.reverse();
+                    return Some(path.join(" -> "));
+                }
+                for &next in &edges[&id] {
+                    if next != blocked && !parent.contains_key(&next) {
+                        parent.insert(next, id);
+                        queue.push_back(next);
+                    }
+                }
+            }
+            None
+        };
         for (fid, info) in &infos {
             for &(target, span) in &info.bails {
                 if *fid == target {
                     continue;
                 }
-                if !rooted.is_empty() && !rooted.contains(fid) {
-                    let any_root = roots.iter().any(|r| reachable(*r, None).contains(fid));
-                    if !any_root {
-                        continue;
-                    }
-                }
                 let tname = infos
                     .get(&target)
                     .map(|x| x.name.clone())
                     .unwrap_or_else(|| format!("fn#{}", target));
-                let mut bad = false;
-                for r in &roots {
-                    if *r == target {
-                        continue;
-                    }
-                    if reachable(*r, None).contains(fid)
-                        && reachable(*r, Some(target)).contains(fid)
-                    {
-                        bad = true;
-                        break;
-                    }
-                }
-                if bad {
+                if let Some(path) = witness(*fid, target) {
+                    let error = match &self.defs[target as usize].kind {
+                        DefKind::Fn(f) => match f.ret.strip_refined() {
+                            Ty::ErrorUnion(_, e) => self.ty_string(e),
+                            _ => "E".into(),
+                        },
+                        _ => "E".into(),
+                    };
                     let d = Diagnostic::error(
                         "E0702",
                         format!(
@@ -3097,17 +3112,14 @@ impl Sema {
                         ),
                         span,
                     )
-                    .label(
+                    .primary_label(
                         span,
                         format!("`{}` is not active on all paths reaching this `bail`", tname),
                     )
-                    .note(format!(
-                        "every static call path reaching this `bail` must already have an active `{}` frame",
-                        tname
-                    ))
+                    .note(format!("called from {path} (missing `{tname}`)"))
                     .help(format!(
-                        "call this function only within `{}`'s dynamic call tree, or return `T ! E` with `?`",
-                        tname
+                        "call `{}` only within `{tname}`'s dynamic call tree, or return `T ! {error}` with `?`",
+                        info.name
                     ));
                     self.diagnostics.push(d);
                 }

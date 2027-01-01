@@ -102,7 +102,7 @@ fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: NodeId) {
                 );
             }
             if let Some(init_node) = init {
-                self.check_implicit_copy(ctx.module, init_node, &bind_ty);
+                self.check_copy_into(ctx.module, init_node, &bind_ty, self.pattern_let_name(ctx.module, pat));
                 if Self::is_endpoint_ty(&bind_ty) {
                     self.mark_moved_node(ctx, init_node);
                 }
@@ -1243,6 +1243,8 @@ fn check_unary(
                 if let Some(info) = self.place_info(ctx, expr) {
                     if !info.mutable && !info.is_const {
                         let name = info.root_name.clone().unwrap_or_else(|| "binding".to_string());
+                        let callee = ctx.borrow_argument.as_ref().filter(|(arg, _)| *arg == node)
+                            .map(|(_, name)| format!("`{name}`")).unwrap_or_else(|| "the callee".into());
                         let d = levy_diag::Diagnostic::error(
                             "E0205",
                             format!(
@@ -1251,13 +1253,13 @@ fn check_unary(
                             ),
                             span,
                         )
-                        .label(info.decl_span, format!("declared `let` (immutable) here"))
-                        .label(
+                        .label(info.decl_span, "declared `let` (immutable) here")
+                        .primary_label(
                             span,
                             format!("mutable borrow `&{}` requires `var`", self.ty_str(&info.ty)),
                         )
                         .help(format!(
-                            "change `let {}` to `var {}`, or accept `&const {}` if the callee only reads it",
+                            "change `let {}` to `var {}`, or accept `&const {}` if {callee} only reads it",
                             name, name, self.ty_str(&info.ty)
                         ));
                         self.diagnostics.push(d);
@@ -1382,7 +1384,7 @@ fn check_binary(
             if lt.is_int() && rt.is_int() {
                 match (lt.as_int(), rt.as_int()) {
                     (Some(a), Some(b)) if a != b => {
-                        self.mixed_width_error(span, &lt, &rt, op, true);
+                        self.mixed_width_error(module, lhs, rhs, op_span, &lt, &rt, op);
                     }
                     _ => {}
                 }
@@ -1416,7 +1418,7 @@ fn check_binary(
                 // already diagnosed
             } else if lt.is_int() && rt.is_int() {
                 if lt.as_int() != rt.as_int() {
-                    self.mixed_width_error(span, &lt, &rt, op, true);
+                    self.mixed_width_error(module, lhs, rhs, op_span, &lt, &rt, op);
                 }
             } else if self.can_coerce_pub(&lt, &rt) || self.can_coerce_pub(&rt, &lt) {
                 // structural equality is permitted for equal types
@@ -1474,20 +1476,20 @@ fn check_binary(
                 Ty::Error
             } else if lt.as_int().is_some() && rt.as_int().is_some() {
                 if lt.as_int() != rt.as_int() {
-                    self.mixed_width_error(span, &lt, &rt, op, false);
+                    self.mixed_width_error(module, lhs, rhs, op_span, &lt, &rt, op);
                     Ty::Error
                 } else {
                     lt.clone()
                 }
             } else if let (Ty::Float(a), Ty::Float(b)) = (&lt, &rt) {
                 if a != b {
-                    self.mixed_width_error(span, &lt, &rt, op, false);
+                    self.mixed_width_error(module, lhs, rhs, op_span, &lt, &rt, op);
                     Ty::Error
                 } else {
                     lt.clone()
                 }
             } else {
-                self.mixed_width_error(span, &lt, &rt, op, false);
+                self.mixed_width_error(module, lhs, rhs, op_span, &lt, &rt, op);
                 Ty::Error
             }
         }
@@ -1496,7 +1498,7 @@ fn check_binary(
     result
 }
 
-fn mixed_width_error(&mut self, span: Span, lt: &Ty, rt: &Ty, op: BinOp, _is_cmp: bool) {
+fn mixed_width_error(&mut self, module: usize, lhs: NodeId, rhs: NodeId, span: Span, lt: &Ty, rt: &Ty, op: BinOp) {
     let verb = match op {
         BinOp::Add | BinOp::AddWrap => "add",
         BinOp::Sub | BinOp::SubWrap => "subtract",
@@ -1512,19 +1514,21 @@ fn mixed_width_error(&mut self, span: Span, lt: &Ty, rt: &Ty, op: BinOp, _is_cmp
     };
     let l = self.ty_str(lt);
     let r = self.ty_str(rt);
-    let (sym_l, sym_r) = match op {
-        BinOp::Add | BinOp::AddWrap => ("+", "+"),
-        _ => (op.symbol(), op.symbol()),
-    };
+    let sym = op.symbol();
+    let a = self.source_text_for(module, lhs);
+    let b = self.source_text_for(module, rhs);
+    let common = if lt.is_int() && rt.is_int() { "i64" } else { "f64" };
     let d = levy_diag::Diagnostic::error(
         "E0302",
         format!("cannot {} `{}` and `{}` without an explicit cast", verb, l, r),
         span,
     )
+    .label(self.span_of(module, lhs), format!("`{l}`"))
+    .primary_label(span, "")
+    .label(self.span_of(module, rhs), format!("`{r}`"))
     .note("Levy performs arithmetic at exact operand widths and never widens signed/unsigned implicitly")
     .help(format!(
-        "cast explicitly, e.g., `(a as i64) {} (b as i64)` or `a {} (b as {})`",
-        sym_l, sym_r, r
+        "cast explicitly, e.g., `({a} as {common}) {sym} ({b} as {common})` or `{a} {sym} ({b} as {l})`"
     ));
     self.diagnostics.push(d);
 }
@@ -2525,7 +2529,9 @@ fn check_call(
                         }
                         for (i, &a) in args.iter().enumerate() {
                             if let Some(p) = f.params.get(i) {
+                                let saved = ctx.borrow_argument.replace((a, f.name.clone()));
                                 let at = self.check_expr(ctx, a, Some(p.ty.clone()));
+                                ctx.borrow_argument = saved;
                                 let at = self.finalize_pub(module, a, &at);
                                 self.reject_escaping_callable(
                                     module,
@@ -4074,7 +4080,7 @@ fn check_match(
         let _ = arm_id;
     }
     // Exhaustiveness.
-    self.check_exhaustive(&cov, &st, span);
+    self.check_exhaustive(&cov, &st, span, self.span_of(module, scrut));
     let result = result_ty.unwrap_or(Ty::Unit);
     self.set_expr_ty(module, node, result.clone());
     result
@@ -4254,7 +4260,7 @@ fn coverage_subsumes(&self, prev: &Coverage, arm: &Coverage, ty: &Ty) -> bool {
     }
 }
 
-fn check_exhaustive(&mut self, cov: &Coverage, st: &Ty, span: Span) {
+fn check_exhaustive(&mut self, cov: &Coverage, st: &Ty, span: Span, scrut: Span) {
     if cov.wildcard || st.is_error() {
         return;
     }
@@ -4292,8 +4298,10 @@ fn check_exhaustive(&mut self, cov: &Coverage, st: &Ty, span: Span) {
                             "non-exhaustive `match`: variant `{}` not covered",
                             display
                         ),
-                        span,
+                        scrut,
                     )
+                    .primary_label(scrut, format!("patterns do not cover all cases of `{}`", info.name))
+                    .context(span)
                     .help(format!(
                         "add an arm for `{}` or a catch-all `_ => ...`",
                         arm_hint

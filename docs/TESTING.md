@@ -30,9 +30,9 @@ cargo test --workspace
   break/continue, recursion), Euclidean modulo/arithmetic, debug overflow
   abort, release overflow wrap, strict C compile (`-std=c11 -Wall -Wextra
   -Werror`) and `#line`/`levy_` checks, CLI help/bad-flag/missing-file/E0809.
-- **Honest unsupported diagnostics:** checking array/index code yields E1009
-  with milestone and span; checking later examples reports M10/M11/M12/M14/M16
-  diagnostics rather than panics.
+- **Diagnostics:** `cargo test -p levyc --test m17` runs the §11 snapshot
+  matrix, recovery corpus and all seven §12.6.2 failure cases. The latter
+  require both GCC and Clang with AddressSanitizer and UndefinedBehaviorSanitizer.
 - **Runtime strict compile:** `tools/run_tests.sh` compiles `levy_rt.c` and
   `levy_contract.c` with `-std=c11 -Wall -Wextra -Werror`.
 

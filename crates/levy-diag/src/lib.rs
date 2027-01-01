@@ -6,6 +6,31 @@
 
 use std::path::PathBuf;
 
+/// In §11 order (which differs from numeric order). Explanations are also
+/// available without a source file through `levyc --explain CODE`.
+pub const SPEC_DIAGNOSTICS: &[(&str, &str)] = &[
+    ("E0101", "A reference or slice cannot outlive the storage it views. Move the owner to the outer scope."),
+    ("E0104", "Finish using all live views before shrinking an array or freeing a pool slot."),
+    ("E0107", "Keep views into grow-shrink arrays local, or copy the element into the container."),
+    ("E0201", "Cloning non-fixed data requires an explicit copy(value). Borrow it to avoid a copy."),
+    ("E0205", "A mutable borrow requires a mutable binding. Use var or borrow with &const."),
+    ("E0302", "Operands must agree in width and signedness. Choose a common type and cast explicitly."),
+    ("E0401", "Cover every possible value with match arms or add a catch-all arm."),
+    ("E0503", "End the scope of non-fixed locals before recursion, or borrow storage from the caller."),
+    ("E0601", "Closures and function values can only be passed to compile-time callable parameters."),
+    ("E0702", "Every call path to a bail must have an active frame for its target."),
+    ("E0801", "A contract can call only pure or spec functions."),
+    ("E0802", "Use old(expr) in postconditions only. Snapshots cannot be nested."),
+    ("E0805", "Use result in ensures and err in ensures_err. Preconditions can refer to parameters."),
+    ("E0803", "A loop with an invariant needs an integer decreases measure."),
+    ("E0804", "Use the decidable type-level fragment for predicates and constant array lengths."),
+    ("E0806", "A spec function is erased. Use a pure function for runtime calls."),
+    ("E0807", "A function with ensures that can exit with an error needs an ensures_err clause."),
+    ("E0808", "Pure and spec functions cannot mutate caller-owned data."),
+    ("E0810", "Use an integer measure that stays non-negative and strictly decreases."),
+    ("E0811", "An ensures_err target must match the error type, one of its variants, or _."),
+];
+
 /// Index of a source file in a [`SourceMap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceId(pub u32);
@@ -24,11 +49,19 @@ pub struct Span {
 
 impl Span {
     pub fn new(source: SourceId, start: u32, end: u32) -> Span {
-        Span { source, start, end: end.max(start) }
+        Span {
+            source,
+            start,
+            end: end.max(start),
+        }
     }
 
     pub fn dummy() -> Span {
-        Span { source: SourceId::DUMMY, start: 0, end: 0 }
+        Span {
+            source: SourceId::DUMMY,
+            start: 0,
+            end: 0,
+        }
     }
 
     /// Smallest span covering both `self` and `other` (must be same source).
@@ -62,6 +95,13 @@ pub struct SourceFile {
 }
 
 impl SourceFile {
+    fn boundary(&self, offset: u32) -> usize {
+        let mut i = (offset as usize).min(self.src.len());
+        while !self.src.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
     fn new(name: String, path: Option<PathBuf>, src: String) -> SourceFile {
         let mut line_starts = vec![0u32];
         for (i, b) in src.bytes().enumerate() {
@@ -69,13 +109,18 @@ impl SourceFile {
                 line_starts.push((i + 1) as u32);
             }
         }
-        SourceFile { name, path, src, line_starts }
+        SourceFile {
+            name,
+            path,
+            src,
+            line_starts,
+        }
     }
 
     /// 1-based (line, column) for a byte offset. Columns count Unicode
     /// scalar values from the start of the line.
     pub fn line_col(&self, offset: u32) -> (u32, u32) {
-        let off = (offset as usize).min(self.src.len()) as u32;
+        let off = self.boundary(offset) as u32;
         let line_idx = match self.line_starts.binary_search(&off) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
@@ -94,7 +139,9 @@ impl SourceFile {
     }
 
     pub fn line_text(&self, line: u32) -> &str {
-        let Some(start) = self.line_start(line) else { return "" };
+        let Some(start) = self.line_start(line) else {
+            return "";
+        };
         let start = start as usize;
         let rest = &self.src[start..];
         let end = rest.find('\n').unwrap_or(rest.len());
@@ -103,8 +150,8 @@ impl SourceFile {
     }
 
     pub fn text(&self, span: Span) -> &str {
-        let start = (span.start as usize).min(self.src.len());
-        let end = (span.end as usize).min(self.src.len()).max(start);
+        let start = self.boundary(span.start);
+        let end = self.boundary(span.end).max(start);
         &self.src[start..end]
     }
 }
@@ -154,7 +201,8 @@ impl SourceMap {
     ) -> SourceId {
         let id = SourceId(self.files.len() as u32);
         let norm = normalize_source(raw);
-        self.files.push(SourceFile::new(name.into(), Some(path), norm));
+        self.files
+            .push(SourceFile::new(name.into(), Some(path), norm));
         id
     }
 
@@ -163,7 +211,9 @@ impl SourceMap {
     }
 
     pub fn file_name(&self, id: SourceId) -> &str {
-        self.file(id).map(|f| f.name.as_str()).unwrap_or("<unknown>")
+        self.file(id)
+            .map(|f| f.name.as_str())
+            .unwrap_or("<unknown>")
     }
 
     pub fn line_col(&self, span: Span) -> (u32, u32) {
@@ -208,10 +258,18 @@ pub struct Label {
 
 impl Label {
     pub fn primary(span: Span, message: impl Into<String>) -> Label {
-        Label { span, message: message.into(), primary: true }
+        Label {
+            span,
+            message: message.into(),
+            primary: true,
+        }
     }
     pub fn secondary(span: Span, message: impl Into<String>) -> Label {
-        Label { span, message: message.into(), primary: false }
+        Label {
+            span,
+            message: message.into(),
+            primary: false,
+        }
     }
 }
 
@@ -234,6 +292,8 @@ pub struct Diagnostic {
     pub message: String,
     pub span: Span,
     pub labels: Vec<Label>,
+    /// Additional source to display without underlining it.
+    pub context: Vec<Span>,
     pub notes: Vec<String>,
     pub helps: Vec<String>,
 }
@@ -246,6 +306,7 @@ impl Diagnostic {
             message: message.into(),
             span,
             labels: Vec::new(),
+            context: Vec::new(),
             notes: Vec::new(),
             helps: Vec::new(),
         }
@@ -263,12 +324,25 @@ impl Diagnostic {
     }
 
     pub fn label(mut self, span: Span, message: impl Into<String>) -> Diagnostic {
-        self.labels.push(Label { span, message: message.into(), primary: false });
+        self.labels.push(Label {
+            span,
+            message: message.into(),
+            primary: false,
+        });
         self
     }
 
     pub fn primary_label(mut self, span: Span, message: impl Into<String>) -> Diagnostic {
-        self.labels.push(Label { span, message: message.into(), primary: true });
+        self.labels.push(Label {
+            span,
+            message: message.into(),
+            primary: true,
+        });
+        self
+    }
+
+    pub fn context(mut self, span: Span) -> Diagnostic {
+        self.context.push(span);
         self
     }
 
@@ -287,7 +361,12 @@ impl Diagnostic {
         let header = if self.code.is_empty() {
             format!("{}: {}", self.severity.as_str(), self.message)
         } else {
-            format!("{}[{}]: {}", self.severity.as_str(), self.code, self.message)
+            format!(
+                "{}[{}]: {}",
+                self.severity.as_str(),
+                self.code,
+                self.message
+            )
         };
         out.push_str(&header);
         out.push('\n');
@@ -298,83 +377,103 @@ impl Diagnostic {
             .find(|l| l.primary)
             .map(|l| l.span)
             .unwrap_or(self.span);
-        let show_loc = !main_span.is_dummy() && sources.file(main_span.source).is_some();
-        let mut used_spans: Vec<Span> = Vec::new();
-        if show_loc {
-            used_spans.push(main_span);
-            for lbl in &self.labels {
-                if !lbl.span.is_dummy() && lbl.span.source == main_span.source {
-                    used_spans.push(lbl.span);
-                }
+        let mut files = vec![main_span];
+        for label in &self.labels {
+            if !files.iter().any(|s| s.source == label.span.source) {
+                files.push(label.span);
             }
-            let (line, col) = sources.line_col(main_span);
+        }
+        for location in files {
+            let Some(file) = sources.file(location.source) else {
+                continue;
+            };
+            let (line, col) = sources.line_col(location);
             out.push_str(&format!(
-                " --> {}:{}:{}\n",
-                sources.file_name(main_span.source),
+                " {} {}:{}:{}\n",
+                if location.source == main_span.source {
+                    "-->"
+                } else {
+                    ":::"
+                },
+                file.name,
                 line,
                 col
             ));
 
-            // Collect (line, col_start, col_end, marker, message, primary)
-            let mut annots: Vec<(u32, u32, u32, bool, String)> = Vec::new();
+            // Columns count Unicode scalars. Compute the exclusive end directly:
+            // subtracting a byte could point inside a multi-byte scalar.
+            let mut annots = Vec::new();
             for lbl in &self.labels {
-                if lbl.span.is_dummy() || lbl.span.source != main_span.source {
+                if lbl.span.source != location.source {
                     continue;
                 }
                 let (l1, c1) = sources.line_col(lbl.span);
-                let end_off = if lbl.span.end > lbl.span.start {
-                    lbl.span.end - 1
-                } else {
-                    lbl.span.start
-                };
-                let (l2, c2) = sources
-                    .file(lbl.span.source)
-                    .map(|f| f.line_col(end_off))
-                    .unwrap_or((1, 1));
-                if l1 == l2 {
-                    annots.push((l1, c1, c2 + 1, lbl.primary, lbl.message.clone()));
-                } else {
-                    annots.push((l1, c1, c1 + 1, lbl.primary, lbl.message.clone()));
-                }
+                let (l2, c2) = file.line_col(lbl.span.end);
+                let end = if l1 == l2 { c2.max(c1 + 1) } else { c1 + 1 };
+                annots.push((l1, c1, end, lbl.primary, lbl.message.as_str()));
             }
             if annots.is_empty() {
-                let (l1, c1) = sources.line_col(main_span);
-                annots.push((l1, c1, c1 + 1, true, String::new()));
+                annots.push((line, col, col + 1, true, ""));
             }
             annots.sort_by_key(|a| (a.0, a.1));
 
             let mut line_nums: Vec<u32> = annots.iter().map(|a| a.0).collect();
+            for span in self.context.iter().filter(|s| s.source == location.source) {
+                let first = file.line_col(span.start).0;
+                let last = file.line_col(span.end.saturating_sub(1)).0;
+                line_nums.extend(first..=last);
+            }
             line_nums.sort();
             line_nums.dedup();
+            // Keep short excerpts continuous; avoid dumping entire functions.
+            if line_nums.last().unwrap() - line_nums[0] <= 5 {
+                line_nums = (line_nums[0]..=*line_nums.last().unwrap()).collect();
+            }
             let max_line = *line_nums.iter().max().unwrap_or(&1);
             let gutter = max_line.to_string().len();
 
             out.push_str(&format!("{} |\n", " ".repeat(gutter)));
             for ln in line_nums {
-                let text = sources.line_text(main_span.source, ln);
+                let text = file.line_text(ln);
                 out.push_str(&format!("{:>width$} | {}\n", ln, text, width = gutter));
-                for (a_ln, c1, c2, primary, msg) in annots.iter().filter(|a| a.0 == ln) {
-                    let _ = a_ln;
-                    let pad = c1.saturating_sub(1) as usize;
-                    let len = c2.saturating_sub(*c1).max(1) as usize;
-                    let marker = if *primary { '^' } else { '-' };
-                    let marks: String = std::iter::repeat(marker).take(len).collect();
-                    if msg.is_empty() {
-                        out.push_str(&format!(
-                            "{} | {}{}\n",
-                            " ".repeat(gutter),
-                            " ".repeat(pad),
-                            marks
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "{} | {}{} {}\n",
-                            " ".repeat(gutter),
-                            " ".repeat(pad),
-                            marks,
-                            msg
-                        ));
+                let prefix = format!("{} | ", " ".repeat(gutter));
+                let pad = |start: u32, end: u32| -> String {
+                    text.chars()
+                        .skip((start - 1) as usize)
+                        .take((end - start) as usize)
+                        .map(|ch| if ch == '\t' { '\t' } else { ' ' })
+                        .collect()
+                };
+                let mut row: Vec<_> = annots.iter().filter(|a| a.0 == ln).collect();
+                while !row.is_empty() {
+                    let count = row
+                        .windows(2)
+                        .position(|w| w[0].2 > w[1].1)
+                        .map_or(row.len(), |i| i + 1);
+                    let group = &row[..count];
+                    out.push_str(&prefix);
+                    let mut col = 1;
+                    for &&(_, start, end, primary, _) in group {
+                        out.push_str(&pad(col, start));
+                        out.push_str(
+                            &if primary { "^" } else { "-" }.repeat((end - start) as usize),
+                        );
+                        col = end;
                     }
+                    let message = group[count - 1].4;
+                    if !message.is_empty() {
+                        out.push(' ');
+                        out.push_str(message);
+                    }
+                    out.push('\n');
+                    for &&(_, start, _, _, msg) in group[..count - 1].iter().rev() {
+                        if msg.is_empty() {
+                            continue;
+                        }
+                        let indent = pad(1, start);
+                        out.push_str(&format!("{prefix}{indent}|\n{prefix}{indent}{msg}\n"));
+                    }
+                    row.drain(..count);
                 }
             }
             out.push_str(&format!("{} |\n", " ".repeat(gutter)));
@@ -390,8 +489,10 @@ impl Diagnostic {
     }
 }
 
-/// Render all diagnostics in order to a single string.
+/// Use source order even when diagnostics came from hash-based analyses.
 pub fn render_all(diags: &[Diagnostic], sources: &SourceMap) -> String {
+    let mut diags: Vec<_> = diags.iter().collect();
+    diags.sort_by_key(|d| (d.span.source, d.span.start, d.span.end, &d.code, &d.message));
     let mut out = String::new();
     for (i, d) in diags.iter().enumerate() {
         if i > 0 {
@@ -419,6 +520,19 @@ mod tests {
         let (l, c) = f.line_col(11);
         assert_eq!((l, c), (2, 1));
         assert_eq!(f.line_text(1), "let a = 1;");
+    }
+
+    #[test]
+    fn unicode_and_secondary_files() {
+        let mut sm = SourceMap::new();
+        let a = sm.add_file("a.levy", "\tλé\r\n");
+        let b = sm.add_file("b.levy", "β");
+        let sp = Span::new(a, 3, 5);
+        let d = Diagnostic::error("E0001", "test", sp)
+            .label(Span::new(b, 0, 2), "origin")
+            .primary_label(sp, "here");
+        assert_eq!(sm.file(a).unwrap().line_col(4), (1, 3));
+        assert_eq!(d.render(&sm), "error[E0001]: test\n --> a.levy:1:3\n  |\n1 | \tλé\n  | \t ^ here\n  |\n ::: b.levy:1:1\n  |\n1 | β\n  | - origin\n  |\n");
     }
 
     #[test]

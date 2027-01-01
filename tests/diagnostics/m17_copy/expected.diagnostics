@@ -1,0 +1,8 @@
+error[E0201]: cannot implicitly copy non-fixed value `words` of type `[+][]u8`
+ --> input.levy:3:18
+  |
+2 |     var words: [+][]u8 = [];
+3 |     let copy_w = words;
+  |                  ^^^^^ copying a non-fixed array is O(n) and must be explicit
+  |
+  = help: write `let copy_w = copy(words);` to clone, or `let r = &words;` to borrow
