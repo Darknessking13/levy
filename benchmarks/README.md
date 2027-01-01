@@ -1,6 +1,6 @@
 # Levy benchmarks
 
-From the repository root, with Python 3.9+, Cargo and a POSIX C11 toolchain
+From the repository root, with Python 3.9+, Cargo, `rustc` and a POSIX C11 toolchain
 (`cc`, GCC or Clang, pthreads and `clock_gettime`):
 
 ```sh
@@ -8,11 +8,16 @@ python3 tools/bench.py --quick                     # smoke test
 python3 tools/bench.py                             # both suites, release defaults
 python3 tools/bench.py compiler                    # check and native build
 python3 tools/bench.py check --case functions --functions 512
+python3 tools/bench.py runtime                     # Levy, C and Rust side by side
+python3 tools/bench.py runtime --languages levy c   # choose a subset
 python3 tools/bench.py runtime --contracts all
 python3 tools/bench.py runtime --case arithmetic --case contracts --contracts all --samples 15
 ```
 
-The harness builds the release compiler once with Cargo before measuring.
+Runtime cases default to `--languages levy c rust`. `--languages levy` runs
+the original suite. Compiler phases always measure Levy. A runtime run with
+only C and/or Rust skips the Cargo build. Otherwise the harness builds the
+release compiler once with Cargo before measuring.
 `--levyc /path/to/levyc` selects an existing binary. Both choices use `std/`
 and `runtime/` from this checkout. `--list` shows the available cases.
 Defaults: `--contracts requires --warmups 1 --samples 7`. `--quick` uses
@@ -24,9 +29,9 @@ one sample and zero warmups; use it for correctness checks only.
 | --- | --- |
 | `check` | A fresh `levyc check --release` process, from launch through C generation in memory. |
 | `build` | A fresh `levyc build --release` process, including C compilation of the program and runtime, linking and writing the executable. The harness runs each output and checks stdout **after** stopping the clock. |
-| `runtime` | One call to an exported Levy function with a runtime seed and iteration count. The clock includes the export wrapper, workload and checksum computation. |
+| `runtime` | One call to an exported function with a runtime seed and iteration count. The clock includes the export wrapper, workload and checksum computation. |
 
-For runtime cases, `levyc check --release --emit-c --header ...` generates
+For Levy runtime cases, `levyc check --release --emit-c --header ...` generates
 the code once per case and mode. The harness builds the program and the
 [C host](driver.c) as separate translation units at `-O2` without LTO.
 Every sample launches a fresh process. The host reads the inputs from argv,
@@ -35,6 +40,38 @@ calls `levy_init`, measures `levy_bench` with `CLOCK_MONOTONIC`, calls
 runner checks every result, including warmups, against a fixed checksum.
 Process startup, initialization, teardown and printing are outside this timer.
 For the queue case, spawning and joining the worker are part of the workload.
+
+## Comparing languages
+
+The [C and Rust implementations](reference/) export the same `levy_bench`
+signature to the same timing host. Their init and exit hooks are empty.
+Levy-generated C and handwritten C use the same compiler at `-O2` with
+strict C11 warnings. `rustc` builds a static library with `-Copt-level=2`
+and `-Cpanic=abort` using only the standard library. Each implementation
+gets the same count, seed, warmups, sample count and expected checksum.
+The runner rotates the first implementation each round.
+
+The final table shows median **nanoseconds per unit** (lower is faster).
+`Levy/C` and `Levy/Rust` divide Levy's median time by the respective median:
+2.00 means Levy took twice as long; 0.50 means it took half as long. JSON
+includes `language`, `contracts`, and, for Levy, `levy_over_c` and
+`levy_over_rust` when those references were measured. Levy retains its
+original result IDs for comparison with earlier reports.
+
+Only `contracts` changes the C and Rust implementations by mode. Ordinary
+assertions mirror Levy's parameter refinement and precondition in `requires`,
+adding result, postcondition and local refinement checks in `full`. For other
+cases each C and Rust reference runs once per round, and its median appears
+beside every selected Levy mode. Its JSON `contracts` field is `null`.
+
+These comparisons include implementation differences. All three sorts use
+the same heapsort. All queues are unbounded FIFOs with one producer, one
+consumer, a mutex and a condition variable. C and Rust store integers in
+the queue; Levy's general queue copies each payload into allocated storage.
+The reference pools use checked generational handles and a free list, with
+out-of-line operations to keep the single live slot from being optimized
+away. Formatting uses `snprintf` in C and `write!` into a Rust `String`.
+Allocators, representation, inlining and bounds checks vary by language.
 
 ## Workloads
 
@@ -57,7 +94,7 @@ source sizes count the entry file; imported modules also contribute to timing.
 | `format` | Append 120,000 decimal records to a growable byte buffer and scan the bytes | record |
 
 `ns/unit` divides the median time for the entire workload by the unit count.
-It includes setup inside the Levy function and any final scans. For example,
+It includes setup inside the timed function and any final scans. For example,
 the sort result includes number generation and a weighted sum over sorted
 elements. It cannot be interpreted as the cost of an individual comparison.
 
@@ -66,7 +103,7 @@ elements. It cannot be interpreted as the cost of an individual comparison.
 Compare against the [M0–M16 baseline](baselines/m0-m16.json):
 
 ```sh
-python3 tools/bench.py --contracts all --baseline benchmarks/baselines/m0-m16.json
+python3 tools/bench.py --languages levy --contracts all --baseline benchmarks/baselines/m0-m16.json
 ```
 
 This run used the harness at `67c49bb`, with the compiler, runtime and
@@ -114,14 +151,17 @@ python3 -B tools/test_bench.py
 python3 tools/bench.py --sanitize --contracts all
 ```
 
-Sanitizer validation builds and runs each selected input with **both** GCC
-and Clang, strict C11 warnings as errors, ASan and UBSan. This mode produces
+Sanitizer validation builds and runs generated and handwritten C with **both**
+GCC and Clang, strict C11 warnings as errors, ASan and UBSan. Rust uses stable
+`rustc` with overflow checks and debug assertions enabled; this does not
+instrument Rust with ASan/UBSan. This mode produces
 no timing report. Each subprocess has a 120-second timeout. A failed build,
 timeout, nonzero exit or incorrect output stops the run.
 
 To add a runtime case, create `benchmarks/<name>.levy` with
 `export "levy_bench" fn bench(n: i64, seed: i64) -> i64` and register its
 count, independently computed checksum (seed 17) and unit in `KERNELS` in
-`tools/bench.py`. Make the return value depend on the work and keep I/O
+`tools/bench.py`. Add `reference/<name>.c` and `reference/<name>.rs` with
+the matching ABI and workload. Make the return value depend on the work and keep I/O
 outside the function. For a compiler case, add source and expected stdout
 bytes to `compiler_inputs()`.

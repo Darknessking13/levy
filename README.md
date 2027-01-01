@@ -32,8 +32,9 @@ with E0809 (`contract mode \`prove\` requires the v2 verifier`).
 
 ## Benchmarks
 
-Run `python3 tools/bench.py` for release compiler and runtime measurements.
-Use `python3 tools/bench.py runtime --contracts all` to compare contract modes.
+Run `python3 tools/bench.py runtime` to compare Levy, C and Rust side by side.
+Add `--contracts all` to compare contract modes, or `--languages levy` to
+measure Levy alone. `python3 tools/bench.py` also measures the Levy compiler.
 See the [benchmark guide](benchmarks/README.md) for workloads, timing boundaries,
 sanitizer checks and JSON baseline comparisons.
 

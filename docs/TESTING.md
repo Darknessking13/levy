@@ -40,8 +40,10 @@ cargo test --workspace
 
 Run `python3 -B tools/test_bench.py` for harness unit tests and
 `python3 tools/bench.py --quick --contracts all` for end-to-end smoke tests.
-See the [benchmark guide](../benchmarks/README.md) for the separate GCC and
-Clang sanitizer pass and timing methodology.
+The runtime suite checks the same expected results in Levy, C and Rust.
+`python3 tools/bench.py runtime --sanitize --contracts all` checks generated
+and handwritten C under GCC and Clang ASan/UBSan and enables Rust overflow
+checks and debug assertions. See the [benchmark guide](../benchmarks/README.md).
 
 ## Grammar checker
 
