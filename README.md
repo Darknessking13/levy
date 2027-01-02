@@ -14,6 +14,15 @@
   <strong>A systems language with contracts, pools, threads, closures, generics and a pure-Levy standard library — compiled by Rust to portable C11.</strong>
 </p>
 
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#why-levy">Why Levy</a> ·
+  <a href="#standard-library">Standard library</a> ·
+  <a href="#testing-with-stdtesty">Testing</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="spec/LEVY_SPEC.md">Spec</a>
+</p>
+
 Levy is an integrated v1 compiler (milestones M0–M20) targeting readable,
 portable C11. Programs are checked for ownership, bounds, contracts and
 refinements, then lowered to C and built with your local C toolchain. The
@@ -22,6 +31,8 @@ standard-library projects and a release workflow for prebuilt compiler archives.
 
 See [progress](docs/PROGRESS.md) for coverage and known limitations, and
 [the language spec](spec/LEVY_SPEC.md) for the normative reference.
+
+<img src="docs/assets/divider.svg" alt="" width="100%">
 
 ## Why Levy
 
@@ -73,6 +84,8 @@ cd demo
 ../target/release/levyc build --release
 ```
 
+<img src="docs/assets/divider.svg" alt="" width="100%">
+
 ## How it compiles
 
 <p align="center">
@@ -110,6 +123,8 @@ library:
 
 See [Projects and modules](docs/PROJECTS.md) for profiles, configuration
 precedence, library builds, local dependencies and public re-exports.
+
+<img src="docs/assets/divider.svg" alt="" width="100%">
 
 ## Standard library
 
@@ -185,6 +200,8 @@ cargo test --locked --offline -p levyc --test m20
 `m20` builds every standard-library project in debug and release and exercises
 `std::testy`. The test workflow also covers GCC and Clang with ASan/UBSan.
 
+<img src="docs/assets/divider.svg" alt="" width="100%">
+
 ## Benchmarks
 
 Run the benchmark harness from the repository root:
@@ -226,6 +243,9 @@ conclusions. The workloads include setup and final scans inside the timed
 function. See [benchmarks/README.md](benchmarks/README.md) for timing
 boundaries, workload definitions, language notes and how to add a case.
 
+<details>
+<summary><strong>Compiler baseline and how to compare changes</strong></summary>
+
 ### Compiler baseline
 
 `levyc check` and `levyc build` times in milliseconds (`requires`, seven
@@ -251,6 +271,10 @@ python3 tools/bench.py --baseline target/bench/before.json --output target/bench
 
 Reports include raw samples, median, MAD, min/max, workload fingerprints, toolchain
 and host metadata, and `vs base` deltas (negative is faster).
+
+</details>
+
+<img src="docs/assets/divider.svg" alt="" width="100%">
 
 ## Releases
 
@@ -278,6 +302,9 @@ The compiler itself still runs in Rust.
 
 ## Repository layout
 
+<details>
+<summary>Show the folder map</summary>
+
 - `spec/` — normative spec and grammar (`LEVY_SPEC.md`, `grammar.ebnf`)
 - `runtime/` — C11 runtime headers and `.c` implementations
 - `std/` — five Levy standard-library projects and their local tests
@@ -298,6 +325,8 @@ The compiler itself still runs in Rust.
 - `skill/levy/` (linked from `.agents/skills/levy`) — coding-agent skill with
   language, project, advanced-feature and complete standard-library APIs
 
+</details>
+
 ## Documentation
 
 - [Progress](docs/PROGRESS.md) — milestone status and verification notes
@@ -310,3 +339,5 @@ The compiler itself still runs in Rust.
 - [Standard library](std/README.md) — project layout and Testy usage
 - [Testy design](std/testy/DESIGN.md) — complete testing-framework reference
 - [Levy coding skill](skill/levy/SKILL.md) — agent quick start and API guide
+
+<img src="docs/assets/divider.svg" alt="" width="100%">

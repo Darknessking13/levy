@@ -1,17 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="168" height="28" viewBox="0 0 168 28" role="img" aria-label="milestones: M0–M20">
-  <title>milestones: M0–M20</title>
-  <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
-    </linearGradient>
-  </defs>
-  <rect width="168" height="28" rx="6" fill="#0b1220"/>
-  <path d="M0 6a6 6 0 0 1 6-6h100 v28H6a6 6 0 0 1-6-6z" fill="#334155"/>
-  <path d="M100 0h62a6 6 0 0 1 6 6v16a6 6 0 0 1-6 6h-68V0z" fill="#d97706"/>
-  <rect width="168" height="14" rx="6" fill="url(#g)"/>
-  <g font-family="Verdana, Geneva, sans-serif" font-size="11" font-weight="700" fill="#f8fafc" text-anchor="middle">
-    <text x="50" y="18.5">milestones</text>
-    <text x="134" y="18.5">M0–M20</text>
-  </g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="154" height="26" role="img" aria-label="milestones: M0–M20"><rect width="154" height="26" rx="13" fill="#141238" stroke="#2c2a5e"/><g font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12"><text x="12" y="17" fill="#9aa0c8">milestones</text><text x="96" y="17" fill="#f6e7b0" font-weight="600">M0–M20</text></g></svg>
