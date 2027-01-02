@@ -75,6 +75,8 @@ pub struct Manifest {
     pub build: Settings,
     pub debug: Settings,
     pub release: Settings,
+    pub workspace_members: Option<Vec<PathBuf>>,
+    package_declared: bool,
     dependencies: BTreeMap<String, (PathBuf, usize)>,
 }
 
@@ -177,6 +179,29 @@ impl<'a> Line<'a> {
         }
         Ok(value.into())
     }
+
+    fn string_array(&mut self) -> Result<Vec<String>, String> {
+        self.expect("[")?;
+        let mut values = Vec::new();
+        self.trim();
+        if self.take("]") {
+            return Ok(values);
+        }
+        loop {
+            values.push(self.string()?);
+            self.trim();
+            if self.take(",") {
+                self.trim();
+                if self.take("]") {
+                    return Ok(values);
+                }
+            } else if self.take("]") {
+                return Ok(values);
+            } else {
+                return Err("expected `,` or `]` in string array".into());
+            }
+        }
+    }
 }
 
 impl Manifest {
@@ -226,6 +251,20 @@ impl Manifest {
                 }
             }
             ("build", "profile") => self.profile = Some(Profile::parse(&line.string()?)?),
+            ("workspace", "members") => {
+                let values = line.string_array()?;
+                let mut members = Vec::with_capacity(values.len());
+                for value in values {
+                    if value.trim().is_empty() || value.chars().any(char::is_control) {
+                        return Err(
+                            "workspace members must be nonempty paths without control characters"
+                                .into(),
+                        );
+                    }
+                    members.push(PathBuf::from(value));
+                }
+                self.workspace_members = Some(members);
+            }
             ("dependencies", alias) => {
                 if !identifier(alias) {
                     return Err(format!("invalid or reserved dependency alias `{alias}`").into());
@@ -319,12 +358,20 @@ impl Manifest {
                     section = table.trim_matches([' ', '\t']);
                     if !matches!(
                         section,
-                        "package" | "build" | "profile.debug" | "profile.release" | "dependencies"
+                        "package"
+                            | "build"
+                            | "profile.debug"
+                            | "profile.release"
+                            | "dependencies"
+                            | "workspace"
                     ) {
                         return Err(format!("unknown table `[{section}]`").into());
                     }
                     if !tables.insert(section) {
                         return Err(format!("duplicate table `[{section}]`").into());
+                    }
+                    if section == "package" {
+                        result.package_declared = true;
                     }
                     line.0 = rest;
                 } else {
@@ -343,7 +390,27 @@ impl Manifest {
             };
             parse_line().map_err(|e| e.context(format_args!("{}:{number}", path.display())))?;
         }
+        if tables.contains("workspace") && result.workspace_members.is_none() {
+            return Err(
+                ProjectError::from("workspace table requires `members = [...]`")
+                    .context(format_args!("{}", path.display())),
+            );
+        }
         Ok(result)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, ProjectError> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| ProjectError::from(format!("{}: {e}", path.display())))?;
+        Self::parse(path, &text)
+    }
+
+    pub fn is_workspace(&self) -> bool {
+        self.workspace_members.is_some()
+    }
+
+    pub fn is_virtual_workspace(&self) -> bool {
+        self.workspace_members.is_some() && !self.package_declared
     }
 }
 
@@ -417,6 +484,15 @@ impl Project {
             packages: Vec::new(),
         };
         project.load(&dir, &mut Vec::new())?;
+        if project.packages[0]
+            .manifest
+            .as_ref()
+            .is_some_and(Manifest::is_virtual_workspace)
+        {
+            return Err(
+                "workspace root has no `[package]`; run `levyc test` or select a package".into(),
+            );
+        }
         Ok(project)
     }
 
@@ -486,4 +562,193 @@ impl Project {
         stack.pop();
         Ok(id)
     }
+}
+
+#[derive(Debug)]
+pub struct WorkspaceMember {
+    pub name: String,
+    pub root: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct Workspace {
+    pub root: PathBuf,
+    pub members: Vec<WorkspaceMember>,
+}
+
+impl Workspace {
+    pub fn discover(dir: &Path) -> Result<Self, ProjectError> {
+        let root = dir
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !root.is_dir() {
+            return Err(format!("{} is not a workspace directory", root.display()).into());
+        }
+        let manifest_path = root.join("levy.toml");
+        let manifest = Manifest::load(&manifest_path)?;
+        let Some(patterns) = manifest.workspace_members.as_ref() else {
+            return Err(format!("{}: missing [workspace] members", manifest_path.display()).into());
+        };
+        let mut members = Vec::new();
+        let mut seen_paths = HashSet::new();
+        let mut seen_names = HashSet::new();
+        if manifest.package_declared {
+            let name = member_name(&root, &manifest);
+            seen_paths.insert(root.clone());
+            seen_names.insert(name.clone());
+            members.push(WorkspaceMember {
+                name,
+                root: root.clone(),
+            });
+        }
+        for pattern in patterns {
+            for member_root in expand_workspace_pattern(&root, pattern)? {
+                let canonical = member_root
+                    .canonicalize()
+                    .map_err(|e| format!("{}: {e}", member_root.display()))?;
+                if !canonical.starts_with(&root) {
+                    return Err(format!(
+                        "workspace member `{}` is outside workspace root `{}`",
+                        pattern.display(),
+                        root.display()
+                    )
+                    .into());
+                }
+                if !seen_paths.insert(canonical.clone()) {
+                    continue;
+                }
+                let member_manifest_path = canonical.join("levy.toml");
+                let manifest = Manifest::load(&member_manifest_path)?;
+                if manifest.is_workspace() {
+                    return Err(format!(
+                        "{}: nested workspaces are not supported",
+                        member_manifest_path.display()
+                    )
+                    .into());
+                }
+                let name = member_name(&canonical, &manifest);
+                if !seen_names.insert(name.clone()) {
+                    return Err(format!("duplicate workspace package name `{name}`").into());
+                }
+                members.push(WorkspaceMember {
+                    name,
+                    root: canonical,
+                });
+            }
+        }
+        Ok(Self { root, members })
+    }
+}
+
+fn member_name(root: &Path, manifest: &Manifest) -> String {
+    manifest.name.clone().unwrap_or_else(|| {
+        root.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| valid_name(name))
+            .unwrap_or_else(|| "app".into())
+    })
+}
+
+fn expand_workspace_pattern(root: &Path, pattern: &Path) -> Result<Vec<PathBuf>, ProjectError> {
+    if pattern.as_os_str().is_empty() {
+        return Err("workspace member path cannot be empty".into());
+    }
+    let mut parts = Vec::new();
+    for component in pattern.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "workspace member `{}` must be relative to the workspace root",
+                    pattern.display()
+                )
+                .into())
+            }
+        }
+    }
+    let has_glob = parts
+        .iter()
+        .any(|part| part.contains('*') || part.contains('?'));
+    let mut matches = Vec::new();
+    expand_workspace_parts(root, &parts, &mut matches);
+    matches.sort();
+    matches.dedup();
+    if matches.is_empty() {
+        if has_glob {
+            return Err(format!(
+                "workspace member pattern `{}` matched no packages",
+                pattern.display()
+            )
+            .into());
+        }
+        return Err(format!(
+            "workspace member `{}` not found (expected `{}`)",
+            pattern.display(),
+            root.join(pattern).join("levy.toml").display()
+        )
+        .into());
+    }
+    Ok(matches)
+}
+
+fn expand_workspace_parts(dir: &Path, parts: &[String], out: &mut Vec<PathBuf>) {
+    let Some((first, rest)) = parts.split_first() else {
+        if dir.join("levy.toml").is_file() {
+            out.push(dir.to_path_buf());
+        }
+        return;
+    };
+    if first.contains('*') || first.contains('?') {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        paths.sort();
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if wildcard_match(first, name) {
+                expand_workspace_parts(&path, rest, out);
+            }
+        }
+    } else {
+        let next = dir.join(first);
+        if next.is_dir() {
+            expand_workspace_parts(&next, rest, out);
+        }
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.chars().collect::<Vec<_>>();
+    let text = text.chars().collect::<Vec<_>>();
+    let (mut p, mut t) = (0, 0);
+    let mut star = None;
+    let mut mark = 0;
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            mark = t;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }

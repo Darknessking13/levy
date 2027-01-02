@@ -97,6 +97,7 @@ levyc init [directory] [--name NAME] [--lib]
 levyc check [file.levy|directory|levy.toml]
 levyc build [file.levy|directory|levy.toml] [-o <out>] [--header <file>]
 levyc run [file.levy|directory|levy.toml]
+levyc test [file.levy|directory|levy.toml] [-p|--package NAME]
 levyc --explain E0302
 ```
 
@@ -121,8 +122,17 @@ library:
 ./examples/project/build/release/greeting
 ```
 
+Each package can hold executable tests under `tests/`. `levyc test` discovers
+`tests/**/*.levy` recursively, compiles each file against the package's
+dependencies and runs it with the package root as its working directory. A
+monorepo root `levy.toml` can list packages with `[workspace] members =
+["packages/*"]`; `levyc test` at the root runs every member and `-p NAME`
+selects one. Failures continue through the remaining tests and the summary
+reports the totals.
+
 See [Projects and modules](docs/PROJECTS.md) for profiles, configuration
-precedence, library builds, local dependencies and public re-exports.
+precedence, library builds, local dependencies, workspaces, `levyc test` and
+public re-exports.
 
 <img src="docs/assets/divider.svg" alt="" width="100%">
 
@@ -146,6 +156,7 @@ Build or test a library project directly:
 ./target/release/levyc check std/io
 ./target/release/levyc build std/io --release
 ./target/release/levyc run std/str/tests/testy.levy --contracts=full
+./target/release/levyc test std/str --contracts=full
 ```
 
 Set `LEVY_STD_DIR` to override the standard-library directory (for example in
@@ -154,7 +165,8 @@ a relocated compiler checkout). See [std/README.md](std/README.md) and the
 
 ## Testing with `std::testy`
 
-Test programs are ordinary executable `.levy` files:
+Test programs are ordinary executable `.levy` files under `tests/`.
+`levyc test` compiles and runs each of them:
 
 ```levy
 import std::testy;
@@ -198,7 +210,8 @@ cargo test --locked --offline -p levyc --test m20
 ```
 
 `m20` builds every standard-library project in debug and release and exercises
-`std::testy`. The test workflow also covers GCC and Clang with ASan/UBSan.
+`std::testy`. `m21` covers workspaces and `levyc test`. The test workflow also
+covers GCC and Clang with ASan/UBSan.
 
 <img src="docs/assets/divider.svg" alt="" width="100%">
 

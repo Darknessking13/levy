@@ -9,11 +9,58 @@ Produce code that works with the project's `levyc`. Follow the surrounding
 module layout, naming, error policy and tests. Keep changes in Levy unless
 the task calls for compiler, runtime or C work.
 
+## Install Levy and the agent skill
+
+When `levyc` is not already on `PATH` and this is not a compiler checkout,
+install the latest release (Linux x86_64, macOS arm64, or Windows x86_64 under
+MINGW/MSYS/CYGWIN):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Darknessking13/levy/HEAD/install.sh | sh
+```
+
+The installer needs `curl`, `tar`, `uname` and `mktemp`. It unpacks tagged
+versions under `LEVY_HOME` (default `~/.levy/versions/<tag>`) and writes a
+`levyc` launcher into `LEVY_BIN_DIR` (default `~/.local/bin`) that points at
+the unpacked binary so its bundled `std/` and `runtime/` resolve. It verifies
+the release asset checksum when GitHub publishes one, prints a `PATH` hint
+when `LEVY_BIN_DIR` is not on `PATH`, and warns if no C compiler (`tcc`, `cc`,
+`gcc` or `clang`) is available. If another `levyc` is on `PATH`, the installer
+reports it and leaves it untouched; if `LEVY_BIN_DIR/levyc` exists but was not
+written by this installer, it asks before replacing it (`--yes` skips the
+prompt). On unsupported platforms build from source with
+`cargo build --release -p levyc`.
+
+To install only the agent skill into the current project's
+`.agents/skills/levy` (override with `LEVY_SKILL_DIR`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Darknessking13/levy/HEAD/install.sh | sh -s -- --skill
+```
+
+`--skill` fetches `skill/levy` for the installer-managed `levyc` version when
+one is installed, otherwise for the latest release; set `LEVY_VERSION=<tag>`
+to pin it. It refuses to replace a symlink and prompts before replacing an
+existing folder (add `--yes` to replace without prompting). A first-time
+interactive install also offers to install the skill into the current
+directory. In this repository, use the existing `.agents/skills/levy` symlink
+or `skill/levy` directly instead.
+
+Installer flags are `--update`, `--reinstall`, `--uninstall`, `--skill` and
+`-y`/`--yes`. For an installer-managed `levyc`, an interactive run asks what
+to do; without a TTY it updates automatically. `--uninstall` removes the
+installer-managed versions and launcher, asking first unless `--yes` is set.
+Environment variables: `LEVY_VERSION` (release tag), `LEVY_HOME`,
+`LEVY_BIN_DIR` and `LEVY_SKILL_DIR`.
+
 ## Start with the task
 
-1. Find the nearest `levy.toml`, its entry, and a caller or test. For a single
-   file without a manifest, use its directory as the module root. For a new
-   project use `levyc init demo` or `levyc init demo --lib`.
+1. Find the nearest `levy.toml` (or `[workspace]` root), its package entry,
+   dependencies, and a caller or `tests/` file. In a workspace, select the
+   member package with its directory or `-p NAME`; members keep their own
+   manifests and local path dependencies. For a single file without a
+   manifest, use its directory as the module root. For a new project use
+   `levyc init demo` or `levyc init demo --lib`.
 2. Decide who owns each buffer, whether the caller needs mutation, and how
    absence or invalid input reaches the caller. Write the signature first.
 3. Open the relevant guides below with the file reader. Resolve links from
@@ -23,7 +70,7 @@ the task calls for compiler, runtime or C work.
 
 | Task | Read |
 | --- | --- |
-| Projects, imports, profiles, CLI and compiler errors | [Build and diagnose](references/projects.md) |
+| Projects, workspaces, `levyc test`, imports, profiles, CLI and compiler errors | [Build and diagnose](references/projects.md) |
 | Types, control flow, slices, copying, generics, error handling | [Language patterns](references/language.md) |
 | All five `std::` projects, full APIs, Testy suites/traps/properties/snapshots | [Standard library](references/stdlib.md) |
 | Contracts, refinements, pools, recursion, workers, C calls | [Advanced features](references/advanced.md) |
@@ -93,16 +140,22 @@ behavior, examples and the complete `std::testy` API surface.
 
 ## Verify before handing back code
 
-Use `levyc` on PATH, or build it in the compiler checkout with
-`cargo build --locked --offline -p levyc` and use `target/debug/levyc` there.
+Use `levyc` on PATH (install it with the command above if missing), or build
+it in the compiler checkout with `cargo build --locked --offline -p levyc` and
+use `target/debug/levyc` there.
 Run commands from the user's project, using the compiler's full path as needed.
 
 1. Run `levyc check` on the project or `levyc check main.levy` for a file.
    Fix the first diagnostic and repeat. Preserve existing checks and contracts.
-2. Run `levyc run --contracts=full` for a safe executable. For a library,
-   use `levyc build` and run an executable test driver that imports the public
-   API. Exercise a normal case and relevant empty, invalid or boundary inputs.
-   Check output and exit status.
-3. Check release behavior when arithmetic, profiles or contracts matter.
+2. Run `levyc run --contracts=full` for a safe executable. Exercise a normal
+   case and relevant empty, invalid or boundary inputs. Check output and exit
+   status.
+3. Add executable test drivers under `tests/` and run `levyc test --contracts=full`
+   (or `levyc test tests/file.levy` for one file). At a workspace root this runs
+   every member; use `-p NAME` to select one. Each test runs with its package
+   root as the working directory. For a library without tests, use `levyc build`
+   and run an executable driver that imports the public API.
+4. Check release behavior when arithmetic, profiles or contracts matter.
+   `--release`, `--profile` and `--contracts` also work with `levyc test`.
    Report what changed and what ran. If a prerequisite is missing, state which
    checks remain unverified. `check` alone does not compile or run the C output.

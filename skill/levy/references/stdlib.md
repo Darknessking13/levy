@@ -11,8 +11,9 @@ projects under `std/<name>/` (`levy.toml`, `src/lib.levy`, `tests/`):
   search directory, `<name>/levy.toml` takes precedence over legacy
   `<name>.levy`.
 - Avoid private `__levy_*` runtime hooks in application code.
-- Build any project with `levyc build std/<name> --release`, or run its tests
-  with `levyc run std/<name>/tests/<file>.levy --contracts=full`.
+- Build any project with `levyc build std/<name> --release`, or run all its
+  tests with `levyc test std/<name> --contracts=full` (or one file with
+  `levyc run std/<name>/tests/<file>.levy --contracts=full`).
 
 Byte text is `[:]const u8` for input and `[+]u8` for owned/mutable results.
 Array lengths and indices are `i64`. Absence uses `T?` with `Some`/`null`;
@@ -404,5 +405,7 @@ ignore SGR escapes when aligning boxes and bars.
    for TAP v13.
 4. Import the public API as `import std::testy;`; do not import `src::...`
    internals.
-5. Run with `levyc run tests/your_test.levy --contracts=full`; use
-   `--release` when checking release-mode contract behavior.
+5. Run all package tests with `levyc test --contracts=full` (or one file with
+   `levyc run tests/your_test.levy --contracts=full`); use `--release` when
+   checking release-mode contract behavior. Tests run with the package root as
+   the working directory.

@@ -1147,6 +1147,8 @@ compiler:
   `std::arr`, `std::thread`, `Queue[T]`, `Pool[T]`, and `spawn_contained` +
   `wait_msg` (`M9`, `M13`, `M14`, `M16`).
 - String `\x1b` ANSI escapes (`M1`).
+- `levyc test` discovery of `tests/**/*.levy` per package and `[workspace]`
+  monorepo member selection (`M21`).
 
 ### 7.2 Minimal Compiler Prerequisites (2 Small Touchpoints)
 
@@ -1186,9 +1188,9 @@ deferred to v1.1 once their corresponding std modules exist:
 - **Automatic TTY / `NO_COLOR` detection**: Once `std::env` / `std::io::is_tty()`
   exists, add `ColorMode.Auto` that respects `NO_COLOR`, `FORCE_COLOR`, and
   `isatty(STDOUT_FILENO)`.
-- **CLI runner (`levyc test`)**: Discover `tests/**/*.levy` in a project,
-  compile and execute each binary, and aggregate suite results (optionally via
-  `OutputFormat.Jsonl`).
+- **Structured test aggregation**: `levyc test` compiles and runs each
+  `tests/**/*.levy` file and reports per-file pass/fail; merging Testy suite
+  records across files via `OutputFormat.Jsonl` remains a future enhancement.
 - **Source location intrinsics (`__file__`, `__line__`)**: When added to Levy,
   `FailureRecord` can automatically display `--> file.levy:42` without manual
   labels.

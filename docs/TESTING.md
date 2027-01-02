@@ -39,6 +39,11 @@ cargo test --workspace
   checks configuration, output paths, library builds, public imports,
   visibility, cycles and initialization order, and runs the shipped example.
   Generated C and the library host run under GCC and Clang ASan/UBSan.
+- **Workspaces and `levyc test`:** `cargo test -p levyc --test m21` creates
+  monorepo fixtures, checks `[workspace]` member globs and diagnostics,
+  recursive `tests/**/*.levy` discovery, package and file selection, per-package
+  working directories and dependencies, failure continuation, summaries and
+  profile/contract flag forwarding.
 - **Standard library projects:** `cargo test -p levyc --test m20` checks and
   builds all five [libraries](../std/README.md), runs their local programs,
   verifies the design examples, failure control, reports, snapshots,

@@ -20,6 +20,7 @@ cargo build -p levyc
 ./target/debug/levyc check std/arr
 ./target/debug/levyc build std/arr --release
 ./target/debug/levyc run std/arr/tests/sort.levy --contracts=full
+./target/debug/levyc test std/arr --contracts=full
 ```
 
 With `levyc` on `PATH`, you can also run `levyc check` and `levyc build`
@@ -42,7 +43,8 @@ the local tests and checks override handling. The original smoke tests use
 
 ## Writing tests
 
-Save a test as an executable file under `tests/` and use `levyc run`:
+Save a test as an executable file under `tests/` and run `levyc test` (or
+`levyc run` for one file):
 
 ```levy
 import std::testy;
@@ -66,8 +68,8 @@ case or unexpected pass. Use `run` to inspect a `Summary` yourself.
 `default_config()` uses ANSI, `plain_config()` produces ASCII, and
 `ci_config(title)` selects TAP v13. Set `Config.format` to `OutputFormat.Jsonl`
 for NDJSON on stdout. Set `jsonl_path` or `junit_path` to write a report
-alongside any stdout format. Snapshot and report paths are relative to the
-process working directory. Only enable `update_snapshots` to create or replace
+alongside any stdout format. `levyc test` runs each file with the package root as its working directory;
+snapshot and report paths are relative to that directory. Only enable `update_snapshots` to create or replace
 goldens intentionally. Property bodies can run repeatedly during shrinking;
 keep them deterministic. See the [API and examples](testy/DESIGN.md).
 

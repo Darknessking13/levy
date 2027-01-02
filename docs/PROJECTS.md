@@ -74,15 +74,19 @@ output = "dist/demo"
 
 [dependencies]
 math = { path = "../math" }
+
+[workspace]
+members = ["packages/*"]
 ```
 
 All tables and keys are optional. The compiler reads a UTF-8 TOML subset:
 one table header or assignment per line, bare keys, single-line basic
 strings with TOML escapes, single-quoted literal strings, `#` comments,
-integer optimization levels and inline path tables as shown. A UTF-8 BOM
-and CRLF are accepted. Unknown keys, repeated tables, duplicate keys and
-unsupported forms such as arrays or multiline strings produce diagnostics
-with the manifest path and line. Use the exact table names shown above.
+integer optimization levels, inline path tables and single-line string
+arrays for `[workspace].members`. A UTF-8 BOM and CRLF are accepted. Unknown
+keys, repeated tables, duplicate keys and unsupported forms such as other
+arrays or multiline strings produce diagnostics with the manifest path and
+line. Use the exact table names shown above.
 
 - `name` accepts ASCII letters, digits, `_` and `-`. The default artifact
   name is `app`. `version` is metadata with three decimal components and
@@ -152,3 +156,50 @@ packages and 128 modules along any one path.
 consumer's program. A standalone library build emits a C object; use
 `export fn` and `--header out.h` for a C host, and link the runtime with
 the object. `pub` and `pub import` only affect Levy visibility.
+
+## Workspaces and `levyc test`
+
+A monorepo root manifest can declare a workspace:
+
+```toml
+[workspace]
+members = ["packages/*"]
+```
+
+Member paths are relative to the workspace root, must stay inside it, and
+must contain their own `levy.toml`. Each segment may use `*` or `?`
+wildcards; patterns that match no packages are errors. A member keeps its
+own `[package]`, `[dependencies]` with local path dependencies and `tests/`
+directory. Workspace membership does not add implicit imports; consumers keep
+using `[dependencies]` with local `{ path = "../other-package" }` entries.
+Nested workspaces and duplicate member package names are rejected. The root
+manifest may also contain `[package]`: it then serves as
+both the workspace root and a member. Without `[package]`, it is a virtual
+workspace root; `check`, `build` and `run` require a package directory or an
+explicit source file.
+
+`levyc test` discovers and runs tests in the selected package or workspace:
+
+```sh
+levyc test                         # nearest package or workspace root
+levyc test packages/app            # one package directory or levy.toml
+levyc test packages/app/tests/add.levy
+levyc test -p math                 # workspace member(s), repeatable
+levyc test --release --contracts=off
+```
+
+Every `tests/**/*.levy` file under a selected package root is compiled as an
+executable against that package's imports and dependencies and run with the
+package directory as its working directory. Test files may use `std::testy`
+or plain `assert`; only `.levy` files are collected. At a workspace root all
+members run in deterministic order unless `-p NAME` / `--package NAME`
+selects specific members. An explicit test file runs alone. `--release`,
+`--profile` and `--contracts` are forwarded per package, using that package's
+profile settings. `-o`, `--header` and `--emit-*` are rejected.
+
+Results continue after compile or runtime failures. Each file prints
+`test <package> <relative-path> ... ok` or `FAILED (exit N)` to stderr,
+followed by a `test result: ...` summary. The exit status is `0` when every
+test passes (including a package with no tests), `1` when any test fails and
+`2` for usage or manifest errors. Child process output is not hidden or
+reformatted.
