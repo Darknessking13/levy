@@ -69,8 +69,8 @@ An empty slice takes the same `null` path as a slice with no positive values.
 - Use `T?` with `Some`/`null` for absence and `T ! E` with `Ok`/`Err` for
   failure. `?` propagates compatible failures; `??` deliberately supplies a
   default. Match errors that need reporting. Postfix `!` aborts on failure.
-- Use the four shipped modules `std::io`, `std::str`, `std::arr` and
-  `std::thread`. Check the public functions before proposing a new API.
+- Use the shipped modules `std::io`, `std::str`, `std::arr`, `std::thread`
+  and `std::testy`. Check the public functions before proposing a new API.
   In a compiler checkout, consult `std/<name>/src/lib.levy`, `tests/run/`,
   `docs/PROJECTS.md` and `spec/LEVY_SPEC.md`. Verify unfamiliar syntax with
   the compiler; the spec includes illustrative and future features.

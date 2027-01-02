@@ -1,0 +1,163 @@
+import std::str;
+import src::ascii::{escaped, hex};
+import src::ansi::{fill_n};
+
+fn first(a: [:]const u8, b: [:]const u8) -> i64 {
+    var i: i64 = 0;
+    while i < a.len && i < b.len && a[i] == b[i] { i += 1; }
+    return i;
+}
+
+pub fn underline(s: [:]const u8, i: i64, n: i64) -> [+]u8 {
+    var out = str("at byte ", i, ":\n", escaped(s), "\n");
+    fill_n(&out, ' ', escaped(s[..i]).len);
+    out.push('^');
+    fill_n(&out, '~', escaped(s[i..i + n]).len - 1);
+    return out;
+}
+
+pub fn caret(actual: [:]const u8, expected: [:]const u8) -> [+]u8 {
+    let i = first(actual, expected);
+    var out = str("diff (first mismatch at byte ", i, "):\n  expected (-): \"", escaped(expected),
+                  "\"\n  actual   (+): \"", escaped(actual), "\"\n                 ");
+    fill_n(&out, '-', escaped(actual[..i]).len);
+    out.push('^');
+    return out;
+}
+
+// Hirschberg LCS: reuse two score rows across the whole divide-and-conquer
+// traversal. A large snapshot never needs a quadratic table on the data stack.
+struct Lines {
+    a: [:]const [:]const u8, b: [:]const [:]const u8,
+    left: [:]i64, right: [:]i64, out: &[+]u8,
+}
+
+fn score(d: &Lines, a: i64, b: i64, m: i64, n: i64, dir: i64, row: [:]i64) {
+    for j in 0..=n { row[j] = 0; }
+    for i in 0..m {
+        var prev: i64 = 0;
+        for j in 0..n {
+            let old = row[j + 1];
+            if str::eq(d.a[a + dir * i], d.b[b + dir * j]) { row[j + 1] = prev + 1; }
+            else { row[j + 1] = max(old, row[j]); }
+            prev = old;
+        }
+    }
+}
+
+fn line(out: &[+]u8, mark: [:]const u8, index: i64, text: [:]const u8) {
+    format(out, "\n", mark, " ", index + 1, " | ", escaped(text));
+}
+
+recursive fn lcs(d: &Lines, a: i64, b: i64, m: i64, n: i64) {
+    if n == 0 {
+        for i in a..a + m { line(d.out, "-", i, d.a[i]); }
+    } else if m <= 1 {
+        var found = b + n;
+        if m == 1 {
+            for j in b..b + n {
+                if str::eq(d.a[a], d.b[j]) { found = j; break; }
+            }
+            if found == b + n { line(d.out, "-", a, d.a[a]); }
+        }
+        for j in b..b + n {
+            if j == found { line(d.out, " ", j, d.b[j]); }
+            else { line(d.out, "+", j, d.b[j]); }
+        }
+    } else {
+        let mid = m / 2;
+        score(d, a, b, mid, n, 1, d.left);
+        score(d, a + m - 1, b + n - 1, m - mid, n, -1, d.right);
+        var split: i64 = 0;
+        for j in 1..=n {
+            if d.left[j] + d.right[n - j] > d.left[split] + d.right[n - split] { split = j; }
+        }
+        lcs(d, a, b, mid, split);
+        lcs(d, a + mid, b + split, m - mid, n - split);
+    }
+}
+
+pub fn unified(actual: [:]const u8, expected: [:]const u8) -> [+]u8 {
+    let a = str::split(expected, '\n');
+    let b = str::split(actual, '\n');
+    let m: i64 = if expected.len == 0 { 0 } else { a.len };
+    let n: i64 = if actual.len == 0 { 0 } else { b.len };
+    var out = str("--- expected (", m, " lines)\n+++ actual   (", n, " lines)\n@@ -1,", m, " +1,", n, " @@");
+    var left: [+]i64 = [];
+    var right: [+]i64 = [];
+    for _ in 0..=n { left.push(0); right.push(0); }
+    var d = Lines { a: a[..], b: b[..], left: left[..], right: right[..], out: &out };
+    var start: i64 = 0;
+    while start < m && start < n && str::eq(a[start], b[start]) {
+        line(&out, " ", start, a[start]);
+        start += 1;
+    }
+    var tail: i64 = 0;
+    while tail < m - start && tail < n - start && str::eq(a[m - tail - 1], b[n - tail - 1]) { tail += 1; }
+    lcs(&d, start, start, m - start - tail, n - start - tail);
+    for j in n - tail..n { line(&out, " ", j, b[j]); }
+    return out;
+}
+
+pub fn slice[T](actual: [:]const T, expected: [:]const T) -> [+]u8 {
+    let n = max(actual.len, expected.len);
+    var idx = n;
+    var count: i64 = 0;
+    for i in 0..n {
+        if i >= actual.len || i >= expected.len || actual[i] != expected[i] {
+            count += 1;
+            idx = min(idx, i);
+        }
+    }
+    var out = str("len: expected ", expected.len, ", actual ", actual.len, "; ", count, " mismatch");
+    if count != 1 { out.append("es"); }
+    format(&out, "\ncontext around index ", idx, ":");
+    for i in max(idx - 1, 0)..min(n, idx + 2) {
+        format(&out, "\n  [", i, "] ", if i == idx { ">" } else { " " }, " expected: ");
+        if i < expected.len { out.append(escaped(str(expected[i]))); } else { out.append("<missing>"); }
+        out.append("  actual: ");
+        if i < actual.len { out.append(escaped(str(actual[i]))); } else { out.append("<missing>"); }
+        if i == idx { out.append("  <<< MISMATCH"); }
+    }
+    return out;
+}
+
+fn dump(out: &[+]u8, data: [:]const u8, start: i64, end: i64, text: bool) {
+    for i in start..end {
+        if !text && i > start { out.push(' '); }
+        if i >= data.len { out.push(' '); if !text { out.push(' '); } }
+        else if !text { hex(out, data[i] as u64, 2); }
+        else if data[i] < 32 || data[i] > 126 { out.push('.'); }
+        else { out.push(data[i]); }
+    }
+}
+
+pub fn bytes(actual: [:]const u8, expected: [:]const u8) -> [+]u8 {
+    let pos = first(actual, expected);
+    var out = str("first diff at offset 0x");
+    hex(&out, pos as u64, 4);
+    out.append("\noffset  expected bytes  | actual bytes");
+    let n = max(actual.len, expected.len);
+    var start = pos - pos % 16;
+    while start < n {
+        let end = min(start + 16, n);
+        out.push('\n');
+        hex(&out, start as u64, 4);
+        out.append(":   ");
+        dump(&out, expected, start, end, false);
+        out.append(" | ");
+        dump(&out, actual, start, end, false);
+        out.append("\n       ");
+        for i in start..end {
+            if i >= expected.len || i >= actual.len || actual[i] != expected[i] { out.append(" ^ "); }
+            else { out.append(" . "); }
+        }
+        out.append(" | |");
+        dump(&out, expected, start, end, true);
+        out.append("| vs |");
+        dump(&out, actual, start, end, true);
+        out.push('|');
+        start = end;
+    }
+    return out;
+}

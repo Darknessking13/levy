@@ -17,7 +17,7 @@ Relative paths in a running program start in the caller's working directory.
 `check` works without a C toolchain. `run` and `build` need a C11 compiler and
 the Levy runtime. For a relocated compiler, `LEVY_RUNTIME_DIR` points to the
 directory with `levy_rt.h` and the runtime sources. `LEVY_STD_DIR` points to
-the parent of `io/`, `str/`, `arr/` and `thread/`.
+the parent of `io/`, `str/`, `arr/`, `thread/` and `testy/`.
 
 ## Create or extend a package
 

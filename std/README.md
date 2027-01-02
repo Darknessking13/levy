@@ -9,6 +9,7 @@ project has its own `levy.toml`, `src/lib.levy` and `tests/` directory.
 | `std::io` | [Console and file I/O](io/src/lib.levy) | [Output streams](io/tests/console.levy) |
 | `std::str` | [Byte strings, UTF-8 and number parsing](str/src/lib.levy) | [Trimming and splitting](str/tests/text.levy) |
 | `std::thread` | [Processor count and sleep](thread/src/lib.levy) | [Hardware and sleep](thread/tests/hardware.levy) |
+| `std::testy` | [Testing framework](testy/src/lib.levy) | [Runner](testy/tests/core.levy), [assertions](testy/tests/assertions.levy), [properties](testy/tests/properties.levy), [traps](testy/tests/traps.levy), [formatting](testy/tests/formatting.levy) |
 
 ## Build and test
 
@@ -22,7 +23,7 @@ cargo build -p levyc
 ```
 
 With `levyc` on `PATH`, you can also run `levyc check` and `levyc build`
-inside any of the four projects. To build them all from the repository root:
+inside any project. To build them all from the repository root:
 
 ```sh
 for manifest in std/*/levy.toml; do
@@ -36,14 +37,43 @@ are specialized in the consuming program. Standalone objects do not provide
 a separately linkable Levy ABI.
 
 `cargo test -p levyc --test m20` builds every project in both profiles, runs
-the local tests and checks override handling. Each local test imports its
-own `src::lib` so it exercises the checked-out sources even if a different
-standard library is installed. The existing M16 suite exercises public
-`std::` imports together.
+the local tests and checks override handling. The original smoke tests use
+`src::lib` directly. Each project also exercises the `std::testy` facade.
+
+## Writing tests
+
+Save a test as an executable file under `tests/` and use `levyc run`:
+
+```levy
+import std::testy;
+import std::str;
+
+fn main() {
+    testy::run_and_exit(testy::plain_config(), |r| {
+        testy::test_try(r, "parse a number", |t| {
+            let n = testy::require_ok(t, str::parse_i64("42"))?;
+            testy::expect_eq(t, n, 42);
+            return Ok(());
+        });
+    });
+}
+```
+
+`expect_*` records a failure and continues. `require_*?` stops a fallible
+case and runs deferred cleanup. `run_and_exit` exits with code 1 for a failed
+case or unexpected pass. Use `run` to inspect a `Summary` yourself.
+
+`default_config()` uses ANSI, `plain_config()` produces ASCII, and
+`ci_config(title)` selects TAP v13. Set `Config.format` to `OutputFormat.Jsonl`
+for NDJSON on stdout. Set `jsonl_path` or `junit_path` to write a report
+alongside any stdout format. Snapshot and report paths are relative to the
+process working directory. Only enable `update_snapshots` to create or replace
+goldens intentionally. Property bodies can run repeatedly during shrinking;
+keep them deterministic. See the [API and examples](testy/DESIGN.md).
 
 ## Using a different standard library
 
-Set `LEVY_STD_DIR` to the directory containing the four projects. For
+Set `LEVY_STD_DIR` to the directory containing the projects. For
 example, `LEVY_STD_DIR=std ./target/debug/levyc run examples/01_hello.levy`
 uses this checkout. Resolution is per module. Within each search directory,
 `<name>/levy.toml` takes precedence over the legacy `<name>.levy` file.

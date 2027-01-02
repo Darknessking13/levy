@@ -33,8 +33,8 @@ or its subdirectories, run `levyc check`, `levyc run` or `levyc build`.
 See [Projects and modules](docs/PROJECTS.md) for profiles, configuration
 precedence, library builds, local dependencies and public re-exports.
 
-The [standard library](std/README.md) contains four independent projects:
-`std/arr`, `std/io`, `std/str` and `std/thread`. For example, run
+The [standard library](std/README.md) contains five independent projects:
+`std/arr`, `std/io`, `std/str`, `std/thread` and `std/testy`. For example, run
 `./target/release/levyc build std/io --release` to build the I/O library.
 Programs continue to use `import std::io;`.
 

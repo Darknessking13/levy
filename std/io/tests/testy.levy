@@ -1,0 +1,10 @@
+import src::lib as io;
+import std::testy;
+
+fn main() {
+    testy::run_and_exit(testy::plain_config(), |r| {
+        testy::test(r, "missing path preserves IoErr", |t| {
+            testy::expect_err_eq(t, io::read_file(""), io::IoErr.NotFound);
+        });
+    });
+}

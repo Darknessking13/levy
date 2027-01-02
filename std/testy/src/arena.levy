@@ -1,0 +1,270 @@
+import std::str;
+import src::config::{Config};
+
+pub struct Span { pub start: i64, pub len: i64 }
+pub enum TestFail { Failed }
+pub enum TestStatus { Pass, Fail, Skip, Todo, XFail, XPass, SnapUpdated }
+pub enum FailKind {
+    Assert, Eq, Ne, Order, Approx, StringDiff, BytesDiff, SliceDiff,
+    Optional, Result, Handle, Trap, Contract, Property, Snapshot, Custom,
+}
+
+pub struct TestRecord {
+    pub id: i64, pub depth: i64, pub status: TestStatus,
+    pub suite_path: Span, pub name: Span, pub reason: Span, pub tag: Span,
+    pub checks_run: i64, pub checks_failed: i64,
+    pub fail_start: i64, pub fail_count: i64,
+    pub note_start: i64, pub note_count: i64,
+    pub feature: Span = Span { .. }, pub detail: Span = Span { .. }, pub suite_id: i64 = 0,
+}
+
+pub struct FailureRecord {
+    pub kind: FailKind, pub label: Span, pub message: Span,
+    pub expected: Span, pub actual: Span, pub diff: Span, pub hint: Span,
+}
+
+pub struct NoteRecord { pub key: Span, pub val: Span, pub depth: i64 = 0, pub is_step: bool = false }
+pub struct SuiteFrame {
+    pub name: Span, pub passed: i64, pub failed: i64, pub skipped: i64,
+    pub todos: i64, pub xfailed: i64, pub xpassed: i64,
+    pub id: i64 = 0, pub parent: i64 = 0, pub path: Span = Span { .. }, pub depth: i64 = 0,
+    pub start: i64 = 0, pub end: i64 = 0, pub grid: Span = Span { .. },
+}
+
+pub struct Summary {
+    pub total: i64, pub passed: i64, pub failed: i64, pub skipped: i64,
+    pub todos: i64, pub xfailed: i64, pub xpassed: i64, pub snap_updated: i64,
+    pub assertions: i64, pub suites_run: i64,
+}
+
+// Only offsets escape a case. The backing arrays live in the run frame.
+pub struct Runner {
+    pub cfg: Config,
+    records: &[+]TestRecord,
+    failures: &[+]FailureRecord,
+    notes: &[+]NoteRecord,
+    text: &[+]u8,
+    suites: &[..32]SuiteFrame,
+    history: &[+]SuiteFrame,
+    summary: Summary,
+    halted: bool,
+    updates: i64,
+}
+
+pub struct Case {
+    runner: &Runner, pub depth: i64,
+    checks_run: i64, checks_failed: i64, fail_start: i64, note_start: i64,
+    step_depth: i64, aborted: bool, skipped: bool, updated: bool,
+    reason: Span, feature: Span, detail: Span, probe: bool,
+}
+
+pub fn init(cfg: Config, records: &[+]TestRecord, failures: &[+]FailureRecord,
+            notes: &[+]NoteRecord, text: &[+]u8, suites: &[..32]SuiteFrame,
+            history: &[+]SuiteFrame) -> Runner {
+    var r = Runner { cfg: cfg, records: records, failures: failures, notes: notes,
+                     text: text, suites: suites, history: history, .. };
+    if r.cfg.max_width < 60 { r.cfg.max_width = 60; }
+    if r.cfg.max_width > 140 { r.cfg.max_width = 140; }
+    return r;
+}
+
+pub fn summary(r: &const Runner) -> Summary { return r.summary; }
+pub fn depth(r: &const Runner) -> i64 { return r.suites.len; }
+pub fn updates(r: &const Runner) -> i64 { return r.updates; }
+pub fn record(r: &const Runner, i: i64) -> TestRecord { return r.records[i]; }
+pub fn failure(r: &const Runner, i: i64) -> FailureRecord { return r.failures[i]; }
+pub fn annotation(r: &const Runner, i: i64) -> NoteRecord { return r.notes[i]; }
+pub fn frame(r: &const Runner, i: i64) -> SuiteFrame { return r.history[i - 1]; }
+pub fn halted(r: &const Runner) -> bool { return r.halted; }
+pub fn view(r: &const Runner, s: Span) -> [:]const u8 {
+    return (*r.text)[s.start..s.start + s.len];
+}
+
+fn save(r: &Runner, s: [:]const u8) -> Span {
+    let start = r.text.len;
+    r.text.append(s);
+    return Span { start: start, len: s.len };
+}
+
+fn current(r: &const Runner) -> SuiteFrame {
+    if r.suites.len == 0 { return SuiteFrame { .. }; }
+    return r.suites[r.suites.len - 1];
+}
+
+pub fn enter(r: &Runner, name: [:]const u8) -> bool {
+    if r.halted { return false; }
+    if r.suites.len == 32 { abort("testy: maximum suite depth is 32"); }
+    let parent = current(r);
+    let start = r.text.len;
+    if parent.id > 0 {
+        r.text.append(view(r, parent.path));
+        r.text.append("::");
+    }
+    let label = save(r, name);
+    let path = Span { start: start, len: r.text.len - start };
+    r.summary.suites_run += 1;
+    let s = SuiteFrame { name: label, id: r.summary.suites_run, parent: parent.id,
+                         path: path, depth: r.suites.len, start: r.records.len, .. };
+    r.suites.push(s);
+    r.history.push(s);
+    return true;
+}
+
+pub fn leave(r: &Runner, grid: [:]const u8) {
+    var s = r.suites.pop();
+    s.end = r.records.len;
+    s.grid = save(r, grid);
+    r.history[s.id - 1] = s;
+}
+
+pub fn selected(r: &const Runner, name: [:]const u8, tag: [:]const u8) -> bool {
+    if r.halted { return false; }
+    if r.cfg.tag_filter.len > 0 && !str::eq(tag, r.cfg.tag_filter) { return false; }
+    if r.cfg.filter.len == 0 && r.cfg.exclude.len == 0 { return true; }
+    let suite = current(r);
+    var full: [+]u8 = [];
+    if suite.id > 0 { format(&full, view(r, suite.path), "::"); }
+    full.append(name);
+    return str::contains(full, r.cfg.filter) &&
+        (r.cfg.exclude.len == 0 || !str::contains(full, r.cfg.exclude));
+}
+
+pub fn begin(r: &Runner) -> Case {
+    return Case { runner: r, depth: r.suites.len, fail_start: r.failures.len,
+                  note_start: r.notes.len, .. };
+}
+
+pub fn config(t: &const Case) -> Config { return t.runner.cfg; }
+pub fn owner(t: &Case) -> &Runner { return t.runner; }
+pub fn has_failed(t: &const Case) -> bool { return t.checks_failed > 0; }
+pub fn checks(t: &const Case) -> i64 { return t.checks_run; }
+pub fn probing(t: &const Case) -> bool { return t.probe; }
+pub fn probe(t: &Case) -> Case { return Case { runner: t.runner, probe: true, .. }; }
+
+pub fn feature(t: &Case, badge: [:]const u8, detail: [:]const u8) {
+    if t.probe { return; }
+    t.feature = save(t.runner, badge);
+    t.detail = save(t.runner, detail);
+}
+
+pub fn updated(t: &Case) {
+    t.updated = true;
+    t.runner.updates += 1;
+}
+
+pub fn annotate(t: &Case, key: [:]const u8, val: [:]const u8) {
+    if t.probe { return; }
+    let n = NoteRecord { key: save(t.runner, key), val: save(t.runner, val), depth: t.step_depth, .. };
+    t.runner.notes.push(n);
+}
+
+pub fn note(t: &Case, msg: [:]const u8) { annotate(t, "", msg); }
+pub fn log_kv[T](t: &Case, key: [:]const u8, val: T) { annotate(t, key, str(val)); }
+pub fn push_step(t: &Case, name: [:]const u8) {
+    if !t.probe {
+        let n = NoteRecord { val: save(t.runner, name), depth: t.step_depth, is_step: true, .. };
+        t.runner.notes.push(n);
+    }
+    t.step_depth += 1;
+}
+pub fn pop_step(t: &Case) { t.step_depth -= 1; }
+
+pub fn pass(t: &Case) -> bool {
+    t.checks_run += 1;
+    return true;
+}
+
+pub fn mismatch(t: &Case, kind: FailKind, label: [:]const u8, message: [:]const u8,
+                expected: [:]const u8, actual: [:]const u8, diff: [:]const u8,
+                hint: [:]const u8) -> bool {
+    t.checks_run += 1;
+    t.checks_failed += 1;
+    if !t.probe {
+        let r = t.runner;
+        let f = FailureRecord { kind: kind, label: save(r, label), message: save(r, message),
+            expected: save(r, expected), actual: save(r, actual), diff: save(r, diff), hint: save(r, hint) };
+        r.failures.push(f);
+    }
+    return false;
+}
+
+pub fn hard(t: &Case, ok: bool) -> () ! TestFail {
+    if ok { return Ok(()); }
+    t.aborted = true;
+    return Err(TestFail.Failed);
+}
+
+pub fn skip_now(t: &Case, reason: [:]const u8) -> () ! TestFail {
+    if !has_failed(t) {
+        t.skipped = true;
+        t.reason = save(t.runner, reason);
+    }
+    return Err(TestFail.Failed);
+}
+
+pub fn returned_error(t: &Case) {
+    if !t.skipped && !has_failed(t) {
+        mismatch(t, FailKind.Custom, "test_try", "returned Err(TestFail.Failed)", "", "", "", "");
+    }
+}
+
+pub fn worker_checks(t: &Case, n: i64) { t.checks_run = n; }
+
+// Attach the trace to the first failed assertion, preserving its original
+// values and diff. Discarded probes never affect the report or check count.
+pub fn trace(t: &Case, details: [:]const u8, hint: [:]const u8) {
+    let r = t.runner;
+    let i = t.fail_start;
+    let f = r.failures[i];
+    var text = str(details, "\n  assertion      : ", view(r, f.label));
+    if f.diff.len > 0 { format(&text, "\n", view(r, f.diff)); }
+    r.failures[i].kind = FailKind.Property;
+    r.failures[i].diff = save(r, text);
+    r.failures[i].hint = save(r, hint);
+}
+
+pub fn finish(t: &Case, name: [:]const u8, tag: [:]const u8,
+              requested: TestStatus, reason: [:]const u8) -> TestStatus {
+    let r = t.runner;
+    var status = requested;
+    if t.skipped { status = TestStatus.Skip; }
+    else if requested == TestStatus.XFail {
+        if !has_failed(t) { status = TestStatus.XPass; }
+    } else if has_failed(t) { status = TestStatus.Fail; }
+    else if t.updated { status = TestStatus.SnapUpdated; }
+    if !t.skipped { t.reason = save(r, reason); }
+    let s = current(r);
+    let rec = TestRecord { id: r.records.len + 1, depth: t.depth, status: status,
+        suite_path: s.path, name: save(r, name), reason: t.reason, tag: save(r, tag),
+        checks_run: t.checks_run, checks_failed: t.checks_failed,
+        fail_start: t.fail_start, fail_count: r.failures.len - t.fail_start,
+        note_start: t.note_start, note_count: r.notes.len - t.note_start,
+        feature: t.feature, detail: t.detail, suite_id: s.id };
+    r.records.push(rec);
+    r.summary.total += 1;
+    r.summary.assertions += t.checks_run;
+    match status {
+        TestStatus.Pass => { r.summary.passed += 1; },
+        TestStatus.Fail => { r.summary.failed += 1; },
+        TestStatus.Skip => { r.summary.skipped += 1; },
+        TestStatus.Todo => { r.summary.todos += 1; },
+        TestStatus.XFail => { r.summary.xfailed += 1; },
+        TestStatus.XPass => { r.summary.xpassed += 1; },
+        TestStatus.SnapUpdated => { r.summary.snap_updated += 1; },
+    }
+    for i in 0..r.suites.len {
+        match status {
+            TestStatus.Pass | TestStatus.SnapUpdated => { r.suites[i].passed += 1; },
+            TestStatus.Fail => { r.suites[i].failed += 1; },
+            TestStatus.Skip => { r.suites[i].skipped += 1; },
+            TestStatus.Todo => { r.suites[i].todos += 1; },
+            TestStatus.XFail => { r.suites[i].xfailed += 1; },
+            TestStatus.XPass => { r.suites[i].xpassed += 1; },
+        }
+    }
+    let bad = r.summary.failed + r.summary.xpassed;
+    if (r.cfg.fail_fast && bad > 0) || (r.cfg.max_failures > 0 && bad >= r.cfg.max_failures) {
+        r.halted = true;
+    }
+    return status;
+}

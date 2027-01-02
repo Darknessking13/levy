@@ -1,0 +1,98 @@
+import std::testy;
+import std::str;
+import src::diff;
+
+struct Item { id: i32 }
+struct Bag { data: [+]i32 }
+
+fn main() {
+    testy::run_and_exit(testy::plain_config(), |r| {
+        testy::test_try(r, "structural comparisons", |t| {
+            testy::require(t, true, "condition")?;
+            testy::require_true(t, true)?;
+            testy::require_false(t, false)?;
+            testy::require_eq(t, (3, true), (3, true))?;
+            testy::require_eq_msg(t, Item { id: 4 }, Item { id: 4 }, "item")?;
+            let a = Bag { data: [2, 3] };
+            let b = Bag { data: [2, 3] };
+            testy::require_eq_ref(t, &const a, &const b)?;
+            testy::require_ne(t, [1, 2], [2, 1])?;
+            testy::require_lt(t, -2, 0)?;
+            testy::require_le(t, 1, 1)?;
+            testy::require_gt(t, 4, 0)?;
+            testy::require_ge(t, 4, 4)?;
+            testy::require_in_range(t, 4, -1, 4)?;
+            return Ok(());
+        });
+        testy::test_try(r, "IEEE 754", |t| {
+            testy::require_approx_f64(t, 0.1 + 0.2, 0.3, 0.0001)?;
+            testy::require_approx_f32(t, 0.2, 0.21, 0.02)?;
+            testy::require_rel_approx_f64(t, 100.0, 101.0, 0.02)?;
+            testy::require_finite_f64(t, 0.0)?;
+            let inf = 1e300 * 1e300;
+            testy::require_nan_f64(t, inf - inf)?;
+            return Ok(());
+        });
+        testy::test_try(r, "strings and slices", |t| {
+            testy::require_str_eq(t, "abc", "abc")?;
+            testy::require_str_ne(t, "abc", "ab")?;
+            testy::require_str_contains(t, "abc", "b")?;
+            testy::require_str_not_contains(t, "abc", "d")?;
+            testy::require_str_starts_with(t, "abc", "ab")?;
+            testy::require_str_ends_with(t, "abc", "bc")?;
+            testy::require_valid_utf8(t, "\xc3\xa9")?;
+            testy::require_bytes_eq(t, "\x00\xff", "\x00\xff")?;
+            let xs = [1, 2, 3];
+            let ys = [1, 2, 3];
+            testy::require_len(t, xs[..], 3)?;
+            testy::require_empty(t, xs[..0])?;
+            testy::require_slice_eq(t, xs[..], ys[..])?;
+            let threshold = 0;
+            testy::require_all(t, xs[..], |x| *x > threshold, "positive")?;
+            testy::require_any(t, xs[..], |x| *x == 2, "contains two")?;
+            return Ok(());
+        });
+        testy::test_try(r, "optionals and results", |t| {
+            testy::expect_some(t, str::find("a", "a"));
+            testy::require_none(t, str::find("a", "z"))?;
+            testy::require_some_eq(t, str::find("abc", "b"), 1)?;
+            let pos = testy::require_some(t, str::find("abc", "c"))?;
+            testy::expect_ok(t, str::parse_i64("1"));
+            testy::expect_err(t, str::parse_i64("xyz"));
+            testy::require_ok_eq(t, str::parse_i64("2"), pos)?;
+            testy::require_err_eq(t, str::parse_i64(""), str::ParseErr.Empty)?;
+            let n = testy::require_ok(t, str::parse_i64("2"))?;
+            let e = testy::require_err(t, str::parse_i64(""))?;
+            testy::expect_eq(t, n, pos);
+            testy::expect_eq(t, e, str::ParseErr.Empty);
+            return Ok(());
+        });
+        testy::test_try(r, "handles", |t| {
+            var pool = Pool.[Item].new();
+            let h = pool.alloc(Item { id: 1 });
+            testy::require_valid_handle(t, &const pool, h)?;
+            pool.free(h);
+            testy::require_stale_handle(t, &const pool, h)?;
+            return Ok(());
+        });
+        testy::test(r, "monochrome diffs", |t| {
+            testy::expect_str_eq(t, diff::caret("abc", "axc"),
+                "diff (first mismatch at byte 1):\n  expected (-): \"axc\"\n  actual   (+): \"abc\"\n                 -^");
+            testy::expect_str_eq(t, diff::unified("a\nc\nd", "a\nb\nd"),
+                "--- expected (3 lines)\n+++ actual   (3 lines)\n@@ -1,3 +1,3 @@\n  1 | a\n- 2 | b\n+ 2 | c\n  3 | d");
+            testy::expect_str_contains(t, diff::bytes("a\x01", "ab"), "|ab| vs |a.|");
+            let a = [1, 2];
+            let b = [1, 0, 4];
+            testy::expect_str_contains(t, diff::slice(a[..], b[..]), "2 mismatches\ncontext around index 1:");
+        });
+        testy::xfail(r, "multiple failures", "intentional", |t| {
+            testy::expect_valid_utf8(t, "a\xff");
+            testy::expect_str_not_contains(t, "abc", "bc");
+            testy::expect_str_eq(t, "a\nb", "a\nc");
+            testy::expect_bytes_eq(t, "x", "");
+            testy::expect_str_ends_with(t, "abc", "def");
+            let inf = 1e300 * 1e300;
+            testy::expect_approx_f64(t, inf - inf, 0.0, 1.0);
+        });
+    });
+}

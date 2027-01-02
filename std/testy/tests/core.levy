@@ -1,0 +1,67 @@
+import std::testy;
+
+thread fn job(q: Queue[testy::WorkerOutcome]) {
+    let sent = q.put(testy::worker_pass("worker", "parallel result", 3));
+    assert sent;
+}
+
+fn add(n: &i32, digit: i32) { *n = *n * 10 + digit; }
+
+fn main() {
+    var order = 0;
+    let cfg = testy::Config { title: "core", color: testy::ColorMode.Never, format: testy::OutputFormat.Verbose, .. };
+    let s = testy::run(cfg, |r| {
+        testy::suite(r, "outer", |r| {
+            testy::suite(r, "inner", |r| {
+                testy::test(r, "steps", |t| {
+                    testy::step(t, "prepare", |t| { testy::note(t, "ready"); });
+                    testy::expect_eq(t, t.depth, 2);
+                });
+                testy::test_try(r, "conditional", |t| {
+                    defer add(&order, 2);
+                    testy::step_try(t, "probe", |t| {
+                        defer add(&order, 1);
+                        testy::skip_now(t, "not available")?;
+                        return Ok(());
+                    })?;
+                    testy::fail(t, "skip must propagate");
+                    return Ok(());
+                });
+            });
+            testy::skip(r, "skip", "offline");
+            testy::todo(r, "todo", "later");
+            testy::xfail(r, "known issue", "tracked", |t| {
+                testy::expect_eq(t, 1, 2);
+                testy::expect_true(t, testy::has_failed(t));
+            });
+        });
+        testy::with_fixture(r, || 42, |x| { add(&order, 3); }, |r, x| {
+            testy::test(r, "fixture", |t| { testy::expect_eq(t, *x, 42); });
+        });
+        testy::repeat(r, "repeat", 4, |t, i| { testy::expect_in_range(t, i, 0, 3); });
+        let xs = [1, 2];
+        testy::table_indexed(r, "auto", xs[..], |t, x| { testy::expect_ge(t, *x, 1); });
+        testy::matrix(r, "product", xs[..], xs[..], |x| str(*x), |x| str(*x), |t, a, b| {
+            testy::expect_eq(t, *a + *b, *b + *a);
+        });
+        let q = Queue.[testy::WorkerOutcome].bounded(1);
+        let h = spawn job(q);
+        testy::collect_worker_results(r, q, 1);
+        let ok = h.wait();
+        assert ok;
+    });
+    assert order == 123;
+    assert s.total == 14 && s.passed == 10 && s.skipped == 2 && s.todos == 1 && s.xfailed == 1;
+    assert s.assertions == 17 && s.suites_run == 5;
+    let filtered = testy::run(testy::Config { filter: "group::", exclude: "omit", tag_filter: "fast",
+                                              format: testy::OutputFormat.Compact, color: testy::ColorMode.Never, .. }, |r| {
+        testy::suite(r, "group", |r| {
+            testy::test_tagged(r, "fast", "keep", |t| { testy::expect_true(t, true); });
+            testy::test_tagged(r, "fast", "omit", |t| { testy::fail(t, "excluded"); });
+            testy::test(r, "untagged", |t| { testy::fail(t, "untagged"); });
+        });
+        testy::test_tagged(r, "fast", "wrong path", |t| { testy::fail(t, "unfiltered"); });
+    });
+    assert filtered.total == 1 && filtered.passed == 1;
+    testy::exit_for_summary(&const s);
+}

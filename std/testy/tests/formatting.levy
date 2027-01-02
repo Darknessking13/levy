@@ -1,0 +1,30 @@
+import std::testy;
+
+fn main() {
+    testy::run_and_exit(testy::plain_config(), |r| {
+        testy::test(r, "ANSI alignment", |t| {
+            var a: [+]u8 = [];
+            testy::write_styled(&a, testy::ColorMode.HighContrast, testy::Style.Pass, "yes");
+            testy::expect_str_eq(t, a, "\x1b[1;92myes\x1b[0m");
+            testy::expect_eq(t, testy::visible_len(a), 3);
+            var b: [+]u8 = [];
+            testy::pad_right(&b, a, 6, '.');
+            testy::expect_str_eq(t, testy::strip_ansi(b), "yes...");
+            var row: [+]u8 = [];
+            testy::write_box_row(&row, testy::ColorMode.Always, 16, b, "ok");
+            testy::expect_str_eq(t, testy::strip_ansi(row), "| yes...    ok |");
+        });
+        testy::test(r, "plain snapshots", |t| {
+            let mode = testy::ColorMode.Never;
+            var out: [+]u8 = [];
+            testy::write_box_top(&out, mode, 12, '=');
+            testy::expect_str_eq(t, out, "+==========+");
+            out.clear();
+            testy::write_bar(&out, mode, 10, 4, 2, 1, 10);
+            testy::expect_str_eq(t, out, "[####!!~...]");
+            out.clear();
+            testy::write_bar(&out, mode, 4, 0, 0, 0, 0);
+            testy::expect_str_eq(t, out, "[....]");
+        });
+    });
+}

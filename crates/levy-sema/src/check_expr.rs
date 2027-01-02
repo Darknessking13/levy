@@ -1171,6 +1171,7 @@ fn check_unary(
                 }
             }
             let ty = match self.lit_value(module, node) {
+                Some(v) if IntTy::I32.fits(v) => Ty::Int(IntTy::I32),
                 Some(v) if v >= i64::MIN as i128 && v <= i64::MAX as i128 => Ty::Int(IntTy::I64),
                 Some(v) if v >= 0 && v <= u64::MAX as i128 => Ty::Int(IntTy::U64),
                 _ => Ty::Error,
@@ -3293,6 +3294,8 @@ fn check_builtin_call(
 
 fn is_printable(&self, t: &Ty) -> bool {
     match t.strip_refined() {
+        // Generic bodies are checked again with concrete types at specialization.
+        Ty::TypeParam { .. } => true,
         Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Bool | Ty::Unit | Ty::Never | Ty::Error => true,
         Ty::Slice { inner, .. } => {
             matches!(inner.as_ref(), Ty::Int(IntTy::U8)) || self.is_printable(inner)

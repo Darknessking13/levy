@@ -1,0 +1,37 @@
+import std::testy;
+import std::testy::{ContractBlame};
+
+fn positive(n: i32) -> i32 requires n > 0 { n }
+thread fn pre() { let _ = positive(0); }
+thread fn clean() {}
+thread fn stop() { abort("scoped stop"); }
+thread fn assertion() { assert false; }
+thread fn bounds(i: i32) { let a = [1]; let _ = a[i]; }
+thread fn unwrap() { let x: i32? = null; let _ = x!; }
+thread fn stale() {
+    var pool = Pool.[i32].new();
+    let h = pool.alloc(1);
+    pool.free(h);
+    let _ = pool[h];
+}
+
+fn main() {
+    testy::run_and_exit(testy::plain_config(), |r| {
+        testy::test_try(r, "abort and join", |t| {
+            testy::require_no_abort(t, spawn_contained clean())?;
+            testy::require_abort(t, spawn_contained stop(), "scoped stop")?;
+            testy::require_trap(t, spawn_contained stop(), ContractBlame.Any)?;
+            return Ok(());
+        });
+        testy::test(r, "requires", |t| {
+            testy::expect_trap_containing(t, spawn_contained pre(), ContractBlame.Requires, "positive");
+        });
+        testy::test(r, "assert", |t| { testy::expect_trap(t, spawn_contained assertion(), ContractBlame.Assert); });
+        testy::test(r, "bounds", |t| { testy::expect_trap(t, spawn_contained bounds(1), ContractBlame.Bounds); });
+        testy::test(r, "null", |t| { testy::expect_trap(t, spawn_contained unwrap(), ContractBlame.Unwrap); });
+        testy::test(r, "stale", |t| { testy::expect_trap(t, spawn_contained stale(), ContractBlame.PoolStale); });
+        testy::xfail(r, "wrong blame", "deliberate mismatch", |t| {
+            testy::expect_trap(t, spawn_contained assertion(), ContractBlame.Requires);
+        });
+    });
+}

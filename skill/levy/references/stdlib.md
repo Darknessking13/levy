@@ -88,3 +88,12 @@ fn main() {
 `import std::thread;` exposes `thread::hardware_threads()` returning `i64`
 and `thread::sleep_ms(ms)` taking `i64`. For workers and message passing,
 use the [language's concurrency primitives](advanced.md#workers-and-queues).
+
+## Test suites
+
+Use `import std::testy;` in an executable test. Call
+`testy::run_and_exit(testy::plain_config(), |r| { ... });` and put soft
+checks in `testy::test(r, "name", |t| { testy::expect_eq(t, actual, expected); });`.
+For early returns use `testy::test_try`, `testy::require_ok(t, result)?` and
+`return Ok(());`. See `std/testy/tests/` and `std/testy/DESIGN.md` in the
+compiler checkout for tables, properties, snapshots and contained traps.

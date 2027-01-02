@@ -1,0 +1,16 @@
+import src::lib as text;
+import std::testy;
+
+fn main() {
+    testy::run_and_exit(testy::plain_config(), |r| {
+        testy::test(r, "split preserves trailing empty field", |t| {
+            let parts = text::split("a,,", ',');
+            let expected = ["a", "", ""];
+            testy::expect_slice_eq(t, parts[..], expected[..]);
+        });
+        testy::test(r, "parse errors", |t| {
+            testy::expect_err_eq(t, text::parse_i64(""), text::ParseErr.Empty);
+            testy::expect_err_eq(t, text::parse_i64("9223372036854775808"), text::ParseErr.Overflow);
+        });
+    });
+}

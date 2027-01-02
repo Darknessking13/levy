@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 pub struct StackPlan {
     /// Every non-fixed local that owns backing storage gets a static stack id.
     pub local_stacks: HashMap<u32, u32>,
+    /// Function stack maps use program-wide definition IDs. AST node IDs
+    /// are local to a module, so using them aliases unrelated callers.
     pub fn_base: HashMap<u32, u32>,
     pub fn_count: HashMap<u32, u32>,
     pub temp_stack: HashMap<u32, u32>,
@@ -67,14 +69,13 @@ pub fn build_stack_plan(checked: &CheckedProgram) -> StackPlan {
         if info.body.is_none() {
             continue;
         }
-        let _ = i;
-        let fnode = def.node.0;
+        let function = i as u32;
         let mut ids: Vec<u32> = checked
             .locals
             .iter()
             .enumerate()
             .filter_map(|(i, l)| {
-                if l.fn_node == Some(def.node)
+                if l.module == def.module && l.fn_node == Some(def.node)
                     && !info.params.iter().any(|p| p.local.0 == i as u32)
                     && type_needs_stack(checked, &l.ty)
                 {
@@ -90,10 +91,10 @@ pub fn build_stack_plan(checked: &CheckedProgram) -> StackPlan {
             plan.local_stacks.insert(*lid, base + k as u32);
         }
         let temp = base + ids.len() as u32;
-        plan.temp_stack.insert(fnode, temp);
+        plan.temp_stack.insert(function, temp);
         let count = ids.len() as u32 + 1;
-        plan.fn_base.insert(fnode, fn_base);
-        plan.fn_count.insert(fnode, count);
+        plan.fn_base.insert(function, fn_base);
+        plan.fn_count.insert(function, count);
         base += count;
     }
     plan.n_stacks = base.max(1);

@@ -2026,7 +2026,7 @@ impl<'a> Lower<'a> {
         let span = info.span;
         let ret_stack_param = levy_analysis::type_needs_stack(self.checked, &info.ret);
         self.current_fn_has_ret_stack = ret_stack_param;
-        self.current_temp_stack = self.plan.temp_stack.get(&fn_node.0).copied().unwrap_or(0);
+        self.current_temp_stack = self.plan.temp_stack.get(&def_id).copied().unwrap_or(0);
         let ret = match self.ir_type(&info.ret, info.signature_span) {
             Some(t) => t,
             None => return None,
@@ -2308,9 +2308,9 @@ impl<'a> Lower<'a> {
             return None;
         }
         let is_entry = module == self.checked.loaded.entry && info.name == "main";
-        let stack_base = self.plan.fn_base.get(&fn_node.0).copied().unwrap_or(0);
-        let stack_count = self.plan.fn_count.get(&fn_node.0).copied().unwrap_or(1);
-        let temp_stack = self.plan.temp_stack.get(&fn_node.0).copied().unwrap_or(stack_base);
+        let stack_base = self.plan.fn_base.get(&def_id).copied().unwrap_or(0);
+        let stack_count = self.plan.fn_count.get(&def_id).copied().unwrap_or(1);
+        let temp_stack = self.plan.temp_stack.get(&def_id).copied().unwrap_or(stack_base);
         let linkage = match &info.linkage {
             FnLinkage::Normal => IrLinkage::Normal,
             FnLinkage::Extern { library, symbol } => IrLinkage::Extern {
@@ -3237,7 +3237,9 @@ impl<'a> Lower<'a> {
             .locals
             .iter()
             .enumerate()
-            .find(|(_, l)| l.module == module && l.name == name && l.decl_span == span)
+            // Clones of generic functions have identical loop binding spans.
+            .filter(|(_, l)| l.module == module && l.name == name && l.decl_span == span)
+            .min_by_key(|(_, l)| l.fn_node.map(|n| n.0) != Some(self.current_fn_node))
             .map(|(i, _)| LocalId(i as u32))
     }
 

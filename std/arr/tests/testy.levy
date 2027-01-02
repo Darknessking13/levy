@@ -1,0 +1,16 @@
+import src::lib as arr;
+import std::testy;
+
+fn main() {
+    testy::run_and_exit(testy::plain_config(), |r| {
+        testy::for_all_i64_slice(r, "sort is idempotent", 32, -20, 20, testy::PropConfig { .. }, |t, xs| {
+            var sorted: [+]i64 = [];
+            sorted.append(xs);
+            arr::sort(sorted[..], |a, b| *a < *b);
+            for i in 1..sorted.len { testy::expect_le(t, sorted[i - 1], sorted[i]); }
+            let once = copy(sorted);
+            arr::sort(sorted[..], |a, b| *a < *b);
+            testy::expect_slice_eq(t, sorted[..], once[..]);
+        });
+    });
+}

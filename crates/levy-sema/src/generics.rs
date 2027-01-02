@@ -146,6 +146,7 @@ impl Sema {
         callables: Vec<(u32, CallableArg)>,
         drop_args: Vec<u32>,
         capture_locals: Vec<LocalId>,
+        forward_capture_locals: Vec<LocalId>,
     ) {
         if !Self::args_are_concrete(&args) {
             return;
@@ -158,7 +159,7 @@ impl Sema {
                 def: DefId(u32::MAX),
                 drop_args,
                 capture_locals,
-                forward_capture_locals: Vec::new(),
+                forward_capture_locals,
             },
         );
         self.pending_call_meta.push(PendingCallMeta { key, module, node });
@@ -395,6 +396,13 @@ impl Sema {
                         CallableSubst { def: *target, forward_capture_locals: Vec::new() },
                     );
                 }
+                CallableArg::Forwarded(target, count) => {
+                    // The caller already holds references to these captures.
+                    // Preserve their order after any newly borrowed captures.
+                    subst_map.insert(old_param.name.clone(), CallableSubst {
+                        def: *target, forward_capture_locals: Vec::with_capacity(*count),
+                    });
+                }
                 CallableArg::Closure(info) => {
                     let (helper_id, cap_count) = self.synthesize_closure_helper(info);
                     let mut forward = Vec::new();
@@ -423,6 +431,14 @@ impl Sema {
         }
 
         // Substitute concrete parameter/return types for non-callable params.
+        for (idx, callable) in &req.callables {
+            if let CallableArg::Forwarded(target, count) = callable {
+                let DefKind::Fn(f) = &self.defs[target.0 as usize].kind else { unreachable!() };
+                for (i, cap) in f.params[f.params.len() - count..].iter().enumerate() {
+                    hidden_capture_params.push((format!("__levy_forward_{idx}_{i}"), cap.ty.clone(), template.span));
+                }
+            }
+        }
         let mut concrete_params: Vec<(String, Ty, bool, Option<NodeId>, Span)> = Vec::new();
         for (i, old) in template.params.iter().enumerate() {
             if dropped.contains(&(i as u32)) {
@@ -553,6 +569,13 @@ impl Sema {
                         sub.forward_capture_locals = forward_by_index[cidx..cidx + n].to_vec();
                     }
                     cidx += n;
+                }
+            }
+            for (pidx, callable) in &req.callables {
+                if let CallableArg::Forwarded(_, count) = callable {
+                    let sub = subst_map.get_mut(&template.params[*pidx as usize].name).unwrap();
+                    sub.forward_capture_locals = forward_by_index[cidx..cidx + count].to_vec();
+                    cidx += count;
                 }
             }
         }
@@ -1417,7 +1440,8 @@ impl Sema {
                 self.unify_generic_param(owner, pe, ae, bindings);
                 self.unify_const_param(owner, pl, al, bindings);
             }
-            (Ty::Optional(pi), Ty::Optional(ai)) => self.unify_generic_param(owner, pi, ai, bindings),
+            (Ty::Pool(pi), Ty::Pool(ai)) | (Ty::Handle(pi), Ty::Handle(ai))
+            | (Ty::Optional(pi), Ty::Optional(ai)) => self.unify_generic_param(owner, pi, ai, bindings),
             (Ty::ErrorUnion(po, pe), Ty::ErrorUnion(ao, ae)) => {
                 self.unify_generic_param(owner, po, ao, bindings);
                 self.unify_generic_param(owner, pe, ae, bindings);
@@ -1524,6 +1548,7 @@ fn template_generics_for_def(defs: &[Def], def_id: DefId) -> Vec<GenericParamInf
 #[derive(Clone, Debug)]
 enum CallableArg {
     Named(DefId),
+    Forwarded(DefId, usize),
     Closure(ClosureInfo),
 }
 
@@ -1531,6 +1556,7 @@ impl CallableArg {
     fn key_part(&self) -> String {
         match self {
             CallableArg::Named(d) => format!("fn{}", d.0),
+            CallableArg::Forwarded(d, n) => format!("forward{}_{}", d.0, n),
             CallableArg::Closure(c) => format!("cl{}_{}", c.module, c.node.0),
         }
     }
@@ -1708,6 +1734,7 @@ impl Sema {
         let explicit_ok = self.diagnostics.len() == before_explicit;
         let mut actual_tys: Vec<Option<Ty>> = vec![None; args.len()];
         let mut closure_infos: Vec<Option<ClosureInfo>> = vec![None; args.len()];
+        let mut forwarded = vec![None; args.len()];
         let mut callable_indices: Vec<Option<u32>> = vec![None; args.len()];
         for (i, p) in template.params.iter().enumerate() {
             if i < args.len() {
@@ -1732,6 +1759,27 @@ impl Sema {
             );
             if callable_indices[i].is_some() && is_closure_arg {
                 continue;
+            }
+            if let Some(gi) = callable_indices[i] {
+                if let ExprKind::Path { qual, .. } = self.loaded.modules[module].ast.expr(arg) {
+                    if qual.len() == 1 {
+                        if let Some(sub) = self.lookup_callable_subst(&qual[0].text) {
+                            let DefKind::Fn(f) = &self.defs[sub.def.0 as usize].kind else { unreachable!() };
+                            let ty = Ty::Fn {
+                                params: f.params[..f.params.len() - sub.forward_capture_locals.len()]
+                                    .iter().map(|p| p.ty.clone()).collect(),
+                                ret: Box::new(f.ret.clone()),
+                            };
+                            if let GenericParamKindInfo::Type { bound: Some(b) } = &gens[gi as usize].kind {
+                                self.unify_generic_param(def_id, b, &ty, &mut bindings);
+                            }
+                            bindings[gi as usize] = Some(GenericArg::Type(ty.clone()));
+                            actual_tys[i] = Some(ty);
+                            forwarded[i] = Some(sub);
+                            continue;
+                        }
+                    }
+                }
             }
             let arg_template = self.bindings_to_args(def_id, &bindings);
             let pty = subst_ty(&param.ty, def_id, &arg_template);
@@ -1797,6 +1845,7 @@ impl Sema {
         let mut callables: Vec<(u32, CallableArg)> = Vec::new();
         let mut drop_args: Vec<u32> = Vec::new();
         let mut capture_locals: Vec<LocalId> = Vec::new();
+        let mut forwarded_locals = Vec::new();
         let mut callable_error = false;
         for (i, &arg) in args.iter().enumerate() {
             let Some(param) = template.params.get(i) else { continue };
@@ -1814,7 +1863,10 @@ impl Sema {
                     }
                     _ => Ty::Fn { params: Vec::new(), ret: Box::new(Ty::Unit) },
                 };
-                if !self.fn_sig_matches(&actual, &expected_bound) {
+                // A callable parameter can be passed on to another HOF. The
+                // specialized body above supplies its direct target and captures.
+                let bound = fn_bound_of_ty(&self.defs, &actual);
+                if !self.fn_sig_matches(bound.as_ref().unwrap_or(&actual), &expected_bound) {
                     let sp = self.span_of(module, arg);
                     let e = self.ty_string(&expected_bound);
                     let a = self.ty_string(&actual);
@@ -1825,7 +1877,14 @@ impl Sema {
                     );
                     callable_error = true;
                 }
-                if let Some(info) = closure_infos[i].take() {
+                if bound.is_some() {
+                    // The enclosing generic template has no concrete target yet.
+                    continue;
+                } else if let Some(sub) = forwarded[i].take() {
+                    callables.push((i as u32, CallableArg::Forwarded(sub.def, sub.forward_capture_locals.len())));
+                    forwarded_locals.extend(sub.forward_capture_locals);
+                    drop_args.push(i as u32);
+                } else if let Some(info) = closure_infos[i].take() {
                     for c in &info.captures {
                         capture_locals.push(c.local);
                     }
@@ -1876,9 +1935,15 @@ impl Sema {
         if callable_indices.iter().any(|x| x.is_some()) {
             // Make sure callables with no recorded identity still fail gracefully.
             let callable_params = callable_indices.iter().filter(|x| x.is_some()).count();
-            if callables.len() < callable_params {
+            if callables.len() < callable_params && Self::args_are_concrete(&final_args) {
                 return Ty::Error;
             }
+        }
+        // A closure body is cloned and rechecked with its actual capture
+        // parameters. Queue nested calls only in that final body, otherwise
+        // each level of nested callbacks doubles the specialization work.
+        if ctx.capture_outer.is_some() {
+            return ret;
         }
         self.queue_generic_call_meta(
             module,
@@ -1888,6 +1953,7 @@ impl Sema {
             callables,
             drop_args,
             capture_locals,
+            forwarded_locals,
         );
         ret
     }

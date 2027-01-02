@@ -42,7 +42,7 @@ pub struct LoadedProgram {
     pub(crate) import_order: Vec<usize>,
 }
 
-pub const BUILTIN_STD_MODULES: &[&str] = &["io", "str", "arr", "thread"];
+pub const BUILTIN_STD_MODULES: &[&str] = &["io", "str", "arr", "thread", "testy"];
 
 /// Package indices are local to the project that declared the dependency.
 #[derive(Clone, Copy)]

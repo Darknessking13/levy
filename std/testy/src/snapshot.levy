@@ -1,0 +1,36 @@
+import std::io;
+import std::str;
+import src::arena::{Case, TestFail, FailKind, config, pass, mismatch, hard, updated, probing};
+import src::diff;
+
+pub fn expect_snapshot(t: &Case, path: [:]const u8, actual: [:]const u8) -> bool {
+    let cfg = config(t);
+    let update = cfg.update_snapshots && !probing(t);
+    let label = str("expect_snapshot (\"", path, "\")");
+    match io::read_file(path) {
+        Ok(golden) => {
+            if str::eq(actual, golden) { return pass(t); }
+            if !update {
+                return mismatch(t, FailKind.Snapshot, label, "", golden, actual, diff::unified(actual, golden),
+                                "re-run with Config { update_snapshots: true, .. } to accept");
+            }
+        },
+        Err(io::IoErr.NotFound) => {
+            if !update {
+                return mismatch(t, FailKind.Snapshot, label, str("missing snapshot '", path, "'"), "", "", "",
+                                "set update_snapshots = true to create");
+            }
+        },
+        Err(e) => { return mismatch(t, FailKind.Snapshot, label, str("cannot read snapshot: ", e), "", "", "", ""); },
+    }
+    if let Err(e) = io::write_file(path, actual) {
+        return mismatch(t, FailKind.Snapshot, label, str("cannot write snapshot: ", e), "", "", "", "");
+    }
+    updated(t);
+    return pass(t);
+}
+
+// Hard assertions share the soft check and propagate its recorded failure.
+pub fn require_snapshot(t: &Case, path: [:]const u8, actual: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_snapshot(t, path, actual));
+}

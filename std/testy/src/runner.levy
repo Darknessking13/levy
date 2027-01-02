@@ -1,0 +1,242 @@
+import src::config::{Config, default_config};
+import src::arena;
+import src::arena::{Runner, Case, Summary, TestFail, TestStatus, FailKind,
+    TestRecord, FailureRecord, NoteRecord, SuiteFrame, selected, begin};
+import src::report;
+import src::report::{finish, enter};
+import src::ansi::{fill_n, fit};
+import src::ascii::{escaped};
+
+pub fn run[F: fn(&Runner)](cfg: Config, body: F) -> Summary {
+    var text: [+]u8 = [];
+    var records: [+]TestRecord = [];
+    var failures: [+]FailureRecord = [];
+    var notes: [+]NoteRecord = [];
+    var suites: [..32]SuiteFrame = [];
+    var history: [+]SuiteFrame = [];
+    var line_buf: [+]u8 = [];
+    var r = arena::init(cfg, &records, &failures, &notes, &text, &suites, &history);
+    report::start(&r, &line_buf);
+    body(&r);
+    report::end(&r, &line_buf);
+    return arena::summary(&r);
+}
+
+pub fn run_default[F: fn(&Runner)](body: F) -> Summary {
+    return run(default_config(), body);
+}
+
+pub fn summary_ok(s: &const Summary) -> bool {
+    return s.failed == 0 && s.xpassed == 0;
+}
+
+pub fn exit_for_summary(s: &const Summary) -> never {
+    if summary_ok(s) { exit(0); }
+    exit(1);
+}
+
+pub fn run_and_exit[F: fn(&Runner)](cfg: Config, body: F) -> never {
+    let summary = run(cfg, body);
+    exit_for_summary(&const summary);
+}
+
+pub fn suite[F: fn(&Runner)](r: &Runner, name: [:]const u8, body: F) {
+    if !enter(r, name) { return; }
+    defer arena::leave(r, "");
+    body(r);
+}
+
+pub fn test[F: fn(&Case)](r: &Runner, name: [:]const u8, body: F) {
+    test_tagged(r, "", name, body);
+}
+
+pub fn test_tagged[F: fn(&Case)](r: &Runner, tag: [:]const u8, name: [:]const u8, body: F) {
+    if !selected(r, name, tag) { return; }
+    var t = begin(r);
+    body(&t);
+    finish(&t, name, tag, TestStatus.Pass, "");
+}
+
+pub fn test_try[F: fn(&Case) -> () ! TestFail](r: &Runner, name: [:]const u8, body: F) {
+    if !selected(r, name, "") { return; }
+    var t = begin(r);
+    if let Err(_) = body(&t) { arena::returned_error(&t); }
+    finish(&t, name, "", TestStatus.Pass, "");
+}
+
+pub fn step[F: fn(&Case)](t: &Case, name: [:]const u8, body: F) {
+    arena::push_step(t, name);
+    defer arena::pop_step(t);
+    body(t);
+}
+
+pub fn step_try[F: fn(&Case) -> () ! TestFail](t: &Case, name: [:]const u8, body: F) -> () ! TestFail {
+    arena::push_step(t, name);
+    defer arena::pop_step(t);
+    return body(t);
+}
+
+pub fn skip(r: &Runner, name: [:]const u8, reason: [:]const u8) {
+    if !selected(r, name, "") { return; }
+    var t = begin(r);
+    finish(&t, name, "", TestStatus.Skip, reason);
+}
+
+pub fn todo(r: &Runner, name: [:]const u8, reason: [:]const u8) {
+    if !selected(r, name, "") { return; }
+    var t = begin(r);
+    finish(&t, name, "", TestStatus.Todo, reason);
+}
+
+pub fn xfail[F: fn(&Case)](r: &Runner, name: [:]const u8, reason: [:]const u8, body: F) {
+    if !selected(r, name, "") { return; }
+    var t = begin(r);
+    body(&t);
+    finish(&t, name, "", TestStatus.XFail, reason);
+}
+
+pub fn with_fixture[Ctx, S: fn() -> Ctx, T: fn(&Ctx), B: fn(&Runner, &const Ctx)](
+    r: &Runner, setup: S, teardown: T, body: B,
+) {
+    if arena::halted(r) { return; }
+    var fixture = setup();
+    defer teardown(&fixture);
+    body(r, &const fixture);
+}
+
+pub fn repeat[F: fn(&Case, i64)](r: &Runner, name: [:]const u8, times: i64, body: F) {
+    if !selected(r, name, "") { return; }
+    var t = begin(r);
+    for i in 0..times {
+        body(&t, i);
+        if arena::has_failed(&t) { arena::log_kv(&t, "iteration", i); break; }
+    }
+    finish(&t, name, "", TestStatus.Pass, "");
+}
+
+pub fn table[Row, L: fn(&const Row) -> [+]u8, B: fn(&Case, &const Row)](
+    r: &Runner, suite_name: [:]const u8, rows: [:]const Row, label: L, body: B,
+) {
+    if !enter(r, suite_name) { return; }
+    defer arena::leave(r, "");
+    for i in 0..rows.len {
+        if arena::halted(r) { break; }
+        let name = label(&const rows[i]);
+        if !selected(r, name, "") { continue; }
+        var t = begin(r);
+        arena::feature(&t, "TBL", "");
+        body(&t, &const rows[i]);
+        finish(&t, name, "", TestStatus.Pass, "");
+    }
+}
+
+pub fn table_indexed[Row, B: fn(&Case, &const Row)](
+    r: &Runner, suite_name: [:]const u8, rows: [:]const Row, body: B,
+) {
+    if !enter(r, suite_name) { return; }
+    defer arena::leave(r, "");
+    for i in 0..rows.len {
+        if arena::halted(r) { break; }
+        let name = str("#", i);
+        if !selected(r, name, "") { continue; }
+        var t = begin(r);
+        arena::feature(&t, "TBL", "");
+        body(&t, &const rows[i]);
+        finish(&t, name, "", TestStatus.Pass, "");
+    }
+}
+
+fn rule(grid: &[+]u8, n: i64, size: i64) {
+    grid.append("+----------+");
+    for _ in 0..n { fill_n(grid, '-', size); grid.push('+'); }
+    grid.push('\n');
+}
+
+pub fn matrix[A, B, LA: fn(&const A) -> [+]u8, LB: fn(&const B) -> [+]u8,
+              F: fn(&Case, &const A, &const B)](
+    r: &Runner, suite_name: [:]const u8, rows: [:]const A, cols: [:]const B,
+    row_label: LA, col_label: LB, body: F,
+) {
+    if !enter(r, suite_name) { return; }
+    var grid: [+]u8 = [];
+    let size = max(3, min(12, (r.cfg.max_width - 14 - 4 * (arena::depth(r) - 1)) / max(cols.len, 1) - 1));
+    var names: [+]u8 = [];
+    var offsets: [+]i64 = [0];
+    rule(&grid, cols.len, size);
+    grid.append("| lhs\\rhs  |");
+    for j in 0..cols.len {
+        let col = col_label(&const cols[j]);
+        names.append(col);
+        offsets.push(names.len);
+        grid.push(' ');
+        fit(&grid, escaped(col), size - 1);
+        grid.push('|');
+    }
+    grid.push('\n');
+    rule(&grid, cols.len, size);
+    var passed: i64 = 0;
+    for i in 0..rows.len {
+        let row = row_label(&const rows[i]);
+        grid.append("| ");
+        fit(&grid, escaped(row), 9);
+        grid.push('|');
+        for j in 0..cols.len {
+            let name = str(row, " / ", names[offsets[j]..offsets[j + 1]]);
+            var mark: u8 = '-';
+            if selected(r, name, "") {
+                var t = begin(r);
+                arena::feature(&t, "MTX", "");
+                body(&t, &const rows[i], &const cols[j]);
+                let status = finish(&t, name, "", TestStatus.Pass, "");
+                if status == TestStatus.Fail || status == TestStatus.XPass { mark = 'X'; }
+                else if status != TestStatus.Skip && status != TestStatus.Todo {
+                    mark = '.'; passed += 1;
+                }
+            }
+            fill_n(&grid, ' ', size / 2);
+            grid.push(mark);
+            fill_n(&grid, ' ', size - size / 2 - 1);
+            grid.push('|');
+        }
+        grid.push('\n');
+    }
+    rule(&grid, cols.len, size);
+    format(&grid, "legend: '.' pass  'X' fail  '-' skip   (", passed, "/", rows.len * cols.len, " passed)");
+    arena::leave(r, grid);
+}
+
+pub struct WorkerOutcome {
+    pub suite: [..64]u8, pub name: [..96]u8, pub passed: bool,
+    pub checks: i64, pub detail: [..256]u8,
+}
+
+pub fn worker_fail(suite: [:]const u8, name: [:]const u8, checks: i64,
+                   detail: [:]const u8) -> WorkerOutcome {
+    var w = WorkerOutcome { passed: false, checks: checks, .. };
+    w.suite.append(suite[..min(suite.len, 64)]);
+    w.name.append(name[..min(name.len, 96)]);
+    w.detail.append(detail[..min(detail.len, 256)]);
+    return w;
+}
+
+pub fn worker_pass(suite: [:]const u8, name: [:]const u8, checks: i64) -> WorkerOutcome {
+    var w = worker_fail(suite, name, checks, "");
+    w.passed = true;
+    return w;
+}
+
+pub fn collect_worker_results(r: &Runner, q: Queue[WorkerOutcome], count: i64) {
+    for _ in 0..count {
+        let w = q.get();
+        if !enter(r, w.suite[..]) { continue; }
+        if selected(r, w.name[..], "") {
+            var t = begin(r);
+            if !w.passed {
+                arena::mismatch(&t, FailKind.Custom, "worker", w.detail[..], "", "", "", "");
+            }
+            arena::worker_checks(&t, max(w.checks, arena::checks(&t)));
+            finish(&t, w.name[..], "", TestStatus.Pass, "");
+        }
+        arena::leave(r, "");
+    }
+}

@@ -1,0 +1,70 @@
+import src::config::{ColorMode};
+import src::ansi::{Style, visible_len, write_styled, fill_n, fit, sgr};
+
+pub fn write_box_top(out: &[+]u8, mode: ColorMode, width: i64, border: u8) {
+    out.append(sgr(mode, Style.Dim));
+    out.push('+');
+    fill_n(out, border, width - 2);
+    out.push('+');
+    out.append(sgr(mode, Style.Reset));
+}
+
+pub fn write_box_row(out: &[+]u8, mode: ColorMode, width: i64,
+                     left: [:]const u8, right: [:]const u8) {
+    write_styled(out, mode, Style.Dim, "|");
+    out.push(' ');
+    let n = min(visible_len(right), max(0, width - 4));
+    fit(out, left, width - 4 - n);
+    fit(out, right, n);
+    out.push(' ');
+    write_styled(out, mode, Style.Dim, "|");
+}
+
+fn segment(out: &[+]u8, mode: ColorMode, style: Style, c: u8, count: i64) {
+    if count <= 0 { return; }
+    out.append(sgr(mode, style));
+    fill_n(out, c, count);
+    out.append(sgr(mode, Style.Reset));
+}
+
+pub fn write_bar(out: &[+]u8, mode: ColorMode, width: i64,
+                 pass: i64, fail: i64, skip: i64, total: i64) {
+    let size = max(width, 0);
+    let denominator = max(total, 1);
+    let a = min(size, max(pass, 0) * size / denominator);
+    let b = min(size, max(pass + fail, 0) * size / denominator);
+    let c = min(size, max(pass + fail + skip, 0) * size / denominator);
+    out.push('[');
+    segment(out, mode, Style.Pass, '#', a);
+    segment(out, mode, Style.Fail, '!', b - a);
+    segment(out, mode, Style.Skip, '~', c - b);
+    segment(out, mode, Style.Dim, '.', size - c);
+    out.push(']');
+}
+
+pub fn hex(out: &[+]u8, value: u64, digits: i64) {
+    let alphabet = "0123456789abcdef";
+    var n = value;
+    var buf: [..16]u8 = [];
+    loop {
+        buf.push(alphabet[(n & 15) as i64]);
+        n = n >> 4;
+        if n == 0 && buf.len >= digits { break; }
+    }
+    var i = buf.len;
+    while i > 0 { i -= 1; out.push(buf[i]); }
+}
+
+// Escape control bytes and non-ASCII data before inserting user text in a
+// terminal line. Only the renderer may introduce SGR or structural newlines.
+pub fn escaped(s: [:]const u8) -> [+]u8 {
+    var out: [+]u8 = [];
+    for c in s {
+        if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c < 32 || c > 126 { out.append("\\x"); hex(&out, c as u64, 2); }
+        else { out.push(c); }
+    }
+    return out;
+}

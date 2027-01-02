@@ -1,0 +1,25 @@
+pub enum ColorMode { Always, Never, HighContrast }
+pub enum OutputFormat { Tree, Compact, Verbose, Tap, Jsonl, Quiet }
+
+pub struct Config {
+    pub title: [:]const u8 = "testy",
+    pub color: ColorMode = ColorMode.Always,
+    pub format: OutputFormat = OutputFormat.Tree,
+    pub max_width: i64 = 80,
+    pub filter: [:]const u8 = "",
+    pub exclude: [:]const u8 = "",
+    pub tag_filter: [:]const u8 = "",
+    pub fail_fast: bool = false,
+    pub max_failures: i64 = 0,
+    pub show_notes_on_pass: bool = false,
+    pub update_snapshots: bool = false,
+    pub junit_path: [:]const u8 = "",
+    pub jsonl_path: [:]const u8 = "",
+    pub default_seed: u64 = 0x9E37_79B9_7F4A_7C15,
+}
+
+pub fn default_config() -> Config { return Config { .. }; }
+pub fn plain_config() -> Config { return Config { color: ColorMode.Never, .. }; }
+pub fn ci_config(title: [:]const u8) -> Config {
+    return Config { title: title, color: ColorMode.Never, format: OutputFormat.Tap, .. };
+}

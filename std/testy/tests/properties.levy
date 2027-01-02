@@ -1,0 +1,46 @@
+import std::testy;
+
+fn main() {
+    let cfg = testy::PropConfig { trials: 32, .. };
+    // The body observes the probes, while assertions only count real trials.
+    var probes: i64 = 0;
+    var smallest: i64 = 100;
+    let fail = testy::run(testy::Config { format: testy::OutputFormat.Quiet, color: testy::ColorMode.Never, .. }, |r| {
+        testy::for_all_i64(r, "deliberate counterexample", -100, 100, cfg, |t, x| {
+            probes += 1;
+            if !testy::expect_lt(t, x, 17) { smallest = min(smallest, x); }
+        });
+    });
+    testy::run_and_exit(testy::plain_config(), |r| {
+        testy::test(r, "shrink probes are isolated", |t| {
+            testy::expect_eq(t, fail.failed, 1);
+            testy::expect_eq(t, fail.assertions, 5);
+            testy::expect_gt(t, probes, fail.assertions);
+            testy::expect_eq(t, smallest, 17);
+        });
+        testy::test(r, "known stream", |t| {
+            var rng = testy::rng_new(0);
+            testy::expect_eq(t, testy::rng_u64(&rng), 0x7bbcb40d550682d0);
+            testy::expect_eq(t, testy::rng_u64(&rng), 0xde7fe413d00cc9fd);
+            testy::expect_eq(t, testy::rng_u64(&rng), 0xb3c638353c668c91);
+            let low: i64 = -9223372036854775808;
+            let _ = testy::rng_i64_range(&rng, low, 9223372036854775807);
+            testy::expect_eq(t, testy::rng_i64_range(&rng, 3, 3), 3);
+        });
+        testy::prop(r, "generator bounds", cfg, |t, rng| {
+            let x = testy::rng_f64_unit(rng);
+            testy::expect(t, x >= 0.0 && x < 1.0, "unit interval");
+            let _ = testy::rng_bool(rng);
+            let s = testy::rng_ascii_str(rng, 10);
+            testy::expect_all(t, s[..], |c| *c >= 32 && *c <= 126, "printable");
+            let b = testy::rng_bytes(rng, 25);
+            testy::expect_le(t, b.len, 25);
+            let a = testy::rng_i64_array(rng, 16, -2, 2);
+            testy::expect_all(t, a[..], |n| *n >= -2 && *n <= 2, "bounded");
+        });
+        testy::for_all_i64(r, "edges", -100, 100, cfg, |t, x| { testy::expect_in_range(t, x, -100, 100); });
+        testy::for_all_i64_pair(r, "commutative", 1, 9, cfg, |t, a, b| { testy::expect_eq(t, a + b, b + a); });
+        testy::for_all_bytes(r, "bytes", 16, cfg, |t, xs| { testy::expect_le(t, xs.len, 16); });
+        testy::for_all_i64_slice(r, "slice", 16, 0, 9, cfg, |t, xs| { testy::expect_le(t, xs.len, 16); });
+    });
+}

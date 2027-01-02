@@ -1,0 +1,13 @@
+import src::lib as threads;
+import std::testy;
+
+thread fn yield_once() { threads::sleep_ms(0); }
+
+fn main() {
+    testy::run_and_exit(testy::plain_config(), |r| {
+        testy::test(r, "worker yields and exits", |t| {
+            testy::expect_ge(t, threads::hardware_threads(), 1);
+            testy::expect_no_abort(t, spawn_contained yield_once());
+        });
+    });
+}

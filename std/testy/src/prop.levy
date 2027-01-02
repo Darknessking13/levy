@@ -1,0 +1,255 @@
+import src::arena::{Runner, Case, TestStatus, begin, selected, has_failed, probe, feature, trace};
+import src::report::{finish};
+import src::ascii::{hex};
+
+pub struct Rng { state: u64 }
+pub struct PropConfig {
+    pub trials: i64 = 100,
+    pub seed: u64 = 0,
+    pub max_shrinks: i64 = 128,
+}
+
+// SplitMix64 initialization followed by xorshift64*. Zero is a fixed point
+// of xorshift, so remap the single seed that mixes to zero.
+pub fn rng_new(seed: u64) -> Rng {
+    var z = seed +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z = z ^ (z >> 31);
+    if z == 0 { z = 1; }
+    return Rng { state: z };
+}
+
+pub fn rng_u64(rng: &Rng) -> u64 {
+    var x = rng.state;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    rng.state = x;
+    return x *% 0x2545f4914f6cdd1d;
+}
+pub fn rng_bool(rng: &Rng) -> bool { return (rng_u64(rng) & 1) != 0; }
+pub fn rng_i64_range(rng: &Rng, lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo; }
+    let width = wrap.[u64](hi -% lo) +% 1;
+    var x = rng_u64(rng);
+    if width == 0 { return wrap.[i64](x); }
+    // Discard the incomplete bucket instead of biasing smaller residues.
+    let threshold = (0 -% width) % width;
+    while x < threshold { x = rng_u64(rng); }
+    return lo +% wrap.[i64](x % width);
+}
+pub fn rng_u8_range(rng: &Rng, lo: u8, hi: u8) -> u8 {
+    return rng_i64_range(rng, lo as i64, hi as i64) as u8;
+}
+pub fn rng_f64_unit(rng: &Rng) -> f64 {
+    return ((rng_u64(rng) >> 11) as f64) / 9007199254740992.0;
+}
+pub fn rng_ascii_str(rng: &Rng, max_len: i64) -> [+]u8 {
+    var out: [+]u8 = [];
+    let n = rng_i64_range(rng, 0, max_len);
+    for _ in 0..n { out.push(rng_u8_range(rng, 32, 126)); }
+    return out;
+}
+pub fn rng_bytes(rng: &Rng, max_len: i64) -> [+]u8 {
+    var out: [+]u8 = [];
+    let n = rng_i64_range(rng, 0, max_len);
+    for _ in 0..n { out.push(rng_u8_range(rng, 0, 255)); }
+    return out;
+}
+pub fn rng_i64_array(rng: &Rng, max_len: i64, lo: i64, hi: i64) -> [+]i64 {
+    var out: [+]i64 = [];
+    let n = rng_i64_range(rng, 0, max_len);
+    for _ in 0..n { out.push(rng_i64_range(rng, lo, hi)); }
+    return out;
+}
+
+fn init(r: &Runner, cfg: PropConfig, t: &Case) -> u64 {
+    feature(t, "PROP", str(cfg.trials, " trials"));
+    if cfg.seed == 0 { return r.cfg.default_seed; }
+    return cfg.seed;
+}
+
+fn report(t: &Case, seed: u64, cfg: PropConfig, trial: i64, steps: i64,
+          original: [:]const u8, minimal: [:]const u8) {
+    var details = str("failed on trial ", trial, " / ", cfg.trials);
+    if original.len > 0 {
+        format(&details, " (shrunk in ", steps, " steps)\n  original input : ", original, "\n  minimal  input : ", minimal);
+    }
+    var hint = str("replay: PropConfig { seed: 0x");
+    hex(&hint, seed, 16);
+    format(&hint, ", trials: ", cfg.trials, ", .. }");
+    trace(t, details, hint);
+}
+
+pub fn prop[F: fn(&Case, &Rng)](r: &Runner, name: [:]const u8, cfg: PropConfig, body: F) {
+    if !selected(r, name, "") { return; }
+    var t = begin(r);
+    let seed = init(r, cfg, &t);
+    var rng = rng_new(seed);
+    for i in 0..cfg.trials {
+        body(&t, &rng);
+        if has_failed(&t) { report(&t, seed, cfg, i, 0, "", ""); break; }
+    }
+    finish(&t, name, "", TestStatus.Pass, "");
+}
+
+fn draw(rng: &Rng, i: i64, lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo; }
+    let edges: [i64; 7] = [0, 1, -1, lo, hi, lo + 1, hi - 1];
+    var next: i64 = 0;
+    for x in edges {
+        if lo <= x && x <= hi {
+            if i == next { return x; }
+            next += 1;
+        }
+    }
+    return rng_i64_range(rng, lo, hi);
+}
+
+// The target is zero clamped to the generator domain. All probes run in
+// isolated Cases, so discarded candidates cannot add failures or notes.
+struct Search { good: i64, bad: i64, first: bool }
+fn search(x: i64, lo: i64, hi: i64) -> Search {
+    let target = if hi <= lo { lo } else { min(max(lo, 0), hi) };
+    return Search { good: target, bad: x, first: true };
+}
+fn candidate(s: &Search) -> i64? {
+    if s.bad == s.good { return null; }
+    if s.first { s.first = false; return Some(s.good); }
+    let delta = (s.bad - s.good) / 2;
+    if delta == 0 { return null; }
+    return Some(s.good + delta);
+}
+fn accept(s: &Search, x: i64, p: &const Case) {
+    if has_failed(p) { s.bad = x; } else { s.good = x; }
+}
+
+pub fn for_all_i64[F: fn(&Case, i64)](r: &Runner, name: [:]const u8, lo: i64, hi: i64, cfg: PropConfig, body: F) {
+    if !selected(r, name, "") { return; }
+    var t = begin(r);
+    let seed = init(r, cfg, &t);
+    var rng = rng_new(seed);
+    for i in 0..cfg.trials {
+        let x = draw(&rng, i, lo, hi);
+        body(&t, x);
+        if has_failed(&t) {
+            var s = search(x, lo, hi);
+            var steps: i64 = 0;
+            while steps < cfg.max_shrinks {
+                guard let Some(v) = candidate(&s) else { break; };
+                var p = probe(&t);
+                body(&p, v);
+                accept(&s, v, &p);
+                steps += 1;
+            }
+            report(&t, seed, cfg, i, steps, str(x), str(s.bad));
+            break;
+        }
+    }
+    finish(&t, name, "", TestStatus.Pass, "");
+}
+
+pub fn for_all_i64_pair[F: fn(&Case, i64, i64)](r: &Runner, name: [:]const u8, lo: i64, hi: i64, cfg: PropConfig, body: F) {
+    if !selected(r, name, "") { return; }
+    var t = begin(r);
+    let seed = init(r, cfg, &t);
+    var rng = rng_new(seed);
+    for i in 0..cfg.trials {
+        let x = draw(&rng, i, lo, hi);
+        let y = draw(&rng, if i < 7 { (i + 1) % 7 } else { i }, lo, hi);
+        body(&t, x, y);
+        if has_failed(&t) {
+            var pair = [x, y];
+            var steps: i64 = 0;
+            for k in 0..2 {
+                var s = search(pair[k], lo, hi);
+                while steps < cfg.max_shrinks {
+                    guard let Some(v) = candidate(&s) else { break; };
+                    pair[k] = v;
+                    var p = probe(&t);
+                    body(&p, pair[0], pair[1]);
+                    accept(&s, v, &p);
+                    steps += 1;
+                }
+                pair[k] = s.bad;
+            }
+            report(&t, seed, cfg, i, steps, str((x, y)), str((pair[0], pair[1])));
+            break;
+        }
+    }
+    finish(&t, name, "", TestStatus.Pass, "");
+}
+
+fn render[T](xs: [:]const T) -> [+]u8 {
+    var out = str("[");
+    for x, i in xs {
+        if i > 0 { out.append(", "); }
+        format(&out, x as i64);
+    }
+    out.push(']');
+    return out;
+}
+
+fn slices[T, F: fn(&Case, [:]const T)](r: &Runner, name: [:]const u8, max_len: i64, lo: i64, hi: i64,
+                                       cfg: PropConfig, xs: &[+]T, body: F) {
+    if !selected(r, name, "") { return; }
+    var t = begin(r);
+    let seed = init(r, cfg, &t);
+    var rng = rng_new(seed);
+    for trial in 0..cfg.trials {
+        xs.clear();
+        let size: i64 = match trial {
+            0 => 0, 1 => min(1, max_len), 2 => max_len, _ => rng_i64_range(&rng, 0, max_len),
+        };
+        for _ in 0..size { xs.push(rng_i64_range(&rng, lo, hi) as T); }
+        body(&t, (*xs)[..]);
+        if !has_failed(&t) { continue; }
+        let original = render((*xs)[..]);
+        var steps: i64 = 0;
+        var chunk = xs.len;
+        var tmp: [+]T = [];
+        while chunk > 0 && steps < cfg.max_shrinks {
+            var start: i64 = 0;
+            while start < xs.len && steps < cfg.max_shrinks {
+                tmp.clear();
+                tmp.append((*xs)[..start]);
+                tmp.append((*xs)[min(start + chunk, xs.len)..]);
+                var p = probe(&t);
+                body(&p, tmp[..]);
+                steps += 1;
+                if has_failed(&p) {
+                    xs.clear();
+                    xs.append(tmp[..]);
+                    start = 0;
+                } else { start += chunk; }
+            }
+            chunk = chunk / 2;
+        }
+        for k in 0..xs.len {
+            var s = search(xs[k] as i64, lo, hi);
+            while steps < cfg.max_shrinks {
+                guard let Some(v) = candidate(&s) else { break; };
+                xs[k] = v as T;
+                var p = probe(&t);
+                body(&p, (*xs)[..]);
+                accept(&s, v, &p);
+                steps += 1;
+            }
+            xs[k] = s.bad as T;
+        }
+        report(&t, seed, cfg, trial, steps, original, render((*xs)[..]));
+        break;
+    }
+    finish(&t, name, "", TestStatus.Pass, "");
+}
+
+pub fn for_all_bytes[F: fn(&Case, [:]const u8)](r: &Runner, name: [:]const u8, max_len: i64, cfg: PropConfig, body: F) {
+    var xs: [+]u8 = [];
+    slices(r, name, max_len, 0, 255, cfg, &xs, body);
+}
+pub fn for_all_i64_slice[F: fn(&Case, [:]const i64)](r: &Runner, name: [:]const u8, max_len: i64,
+                                                   lo: i64, hi: i64, cfg: PropConfig, body: F) {
+    var xs: [+]i64 = [];
+    slices(r, name, max_len, lo, hi, cfg, &xs, body);
+}

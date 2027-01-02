@@ -1180,7 +1180,7 @@ static inline void levy_b_append_bool(levy_builder *b, bool v) {
                 let elem = info.elem;
                 let out = self.tmp_name("popv");
                 let et = self.c_type(elem);
-                pre.push(Self::line(depth, &format!("{} {} = 0;", et, out)));
+                pre.push(Self::line(depth, &format!("{} {} = {};", et, out, self.zero_value(elem))));
                 if is_dyn {
                     pre.push(Self::line(
                         depth,
@@ -5354,7 +5354,7 @@ static inline void levy_b_append_bool(levy_builder *b, bool v) {
                             if *v == min_mag {
                                 // -(MAX) - 1 written without overflowing a C literal.
                                 let (_, mx) = int_limits(e.ty);
-                                format!("(({}) -((({}){}) + 1))", self.c_type(e.ty), self.c_type(e.ty), mx)
+                                format!("(({})(-({}) - 1))", self.c_type(e.ty), mx)
                             } else {
                                 format!("(({})(-(({}){})))", self.c_type(e.ty), self.c_type(e.ty), c_int_literal(*v, e.ty))
                             }

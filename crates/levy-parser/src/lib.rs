@@ -306,7 +306,12 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.advance();
-            path.push(self.expect_contextual_name());
+            // A path component after `::` cannot start an assert statement.
+            if let Some(token) = self.eat(TokenKind::KwAssert) {
+                path.push(Name::new(self.text(token.span), token.span));
+            } else {
+                path.push(self.expect_contextual_name());
+            }
         }
         path
     }

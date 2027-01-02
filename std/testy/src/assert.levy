@@ -1,0 +1,347 @@
+import std::str;
+import src::arena::{Case, TestFail, FailKind, pass, mismatch, hard};
+import src::diff;
+import src::ascii::{hex};
+
+fn check(t: &Case, ok: bool, kind: FailKind, label: [:]const u8, msg: [:]const u8) -> bool {
+    if ok { return pass(t); }
+    return mismatch(t, kind, label, msg, "", "", "", "");
+}
+
+pub fn expect(t: &Case, cond: bool, msg: [:]const u8) -> bool {
+    return check(t, cond, FailKind.Assert, "expect", msg);
+}
+pub fn expect_true(t: &Case, cond: bool) -> bool {
+    return check(t, cond, FailKind.Assert, "expect_true", "expected true, got false");
+}
+pub fn expect_false(t: &Case, cond: bool) -> bool {
+    return check(t, !cond, FailKind.Assert, "expect_false", "expected false, got true");
+}
+pub fn fail(t: &Case, msg: [:]const u8) -> bool {
+    return check(t, false, FailKind.Custom, "fail", msg);
+}
+
+pub fn expect_eq[T](t: &Case, actual: T, expected: T) -> bool {
+    if actual == expected { return pass(t); }
+    return mismatch(t, FailKind.Eq, "expect_eq", "values differ", str(expected), str(actual), "", "");
+}
+
+pub fn expect_eq_msg[T](t: &Case, actual: T, expected: T, msg: [:]const u8) -> bool {
+    if actual == expected { return pass(t); }
+    return mismatch(t, FailKind.Eq, "expect_eq_msg", msg, str(expected), str(actual), "", "");
+}
+pub fn expect_eq_ref[T](t: &Case, actual: &const T, expected: &const T) -> bool {
+    if *actual == *expected { return pass(t); }
+    return mismatch(t, FailKind.Eq, "expect_eq_ref", "values differ", str(*expected), str(*actual), "", "");
+}
+pub fn expect_ne[T](t: &Case, actual: T, unexpected: T) -> bool {
+    if actual != unexpected { return pass(t); }
+    return mismatch(t, FailKind.Ne, "expect_ne", "values are equal", "", str(actual), "", "");
+}
+pub fn expect_lt[T](t: &Case, a: T, b: T) -> bool {
+    if a < b { return pass(t); }
+    return mismatch(t, FailKind.Order, "expect_lt", "", str("< ", b), str(a), "", "");
+}
+pub fn expect_le[T](t: &Case, a: T, b: T) -> bool {
+    if a <= b { return pass(t); }
+    return mismatch(t, FailKind.Order, "expect_le", "", str("<= ", b), str(a), "", "");
+}
+pub fn expect_gt[T](t: &Case, a: T, b: T) -> bool {
+    if a > b { return pass(t); }
+    return mismatch(t, FailKind.Order, "expect_gt", "", str("> ", b), str(a), "", "");
+}
+pub fn expect_ge[T](t: &Case, a: T, b: T) -> bool {
+    if a >= b { return pass(t); }
+    return mismatch(t, FailKind.Order, "expect_ge", "", str(">= ", b), str(a), "", "");
+}
+pub fn expect_in_range[T](t: &Case, v: T, lo: T, hi: T) -> bool {
+    if lo <= v && v <= hi { return pass(t); }
+    return mismatch(t, FailKind.Order, "expect_in_range", "", str("[", lo, ", ", hi, "]"), str(v), "", "");
+}
+
+fn abs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+fn approx(t: &Case, label: [:]const u8, a: f64, b: f64, eps: f64, rel: bool) -> bool {
+    let finite_a = a - a == 0.0;
+    let finite_b = b - b == 0.0;
+    if finite_a && finite_b && eps >= 0.0 {
+        if !rel && abs(a - b) <= eps { return pass(t); }
+        if rel {
+            let aa = abs(a);
+            let bb = abs(b);
+            let scale = if aa > bb { aa } else { bb };
+            if scale == 0.0 || abs(a / scale - b / scale) <= eps { return pass(t); }
+        }
+    }
+    let value = if a != a { str("NaN") } else { str(a) };
+    return mismatch(t, FailKind.Approx, label, str("tolerance: ", eps), str(b), value, "", "");
+}
+pub fn expect_approx_f64(t: &Case, actual: f64, expected: f64, abs_eps: f64) -> bool {
+    return approx(t, "expect_approx_f64", actual, expected, abs_eps, false);
+}
+pub fn expect_approx_f32(t: &Case, actual: f32, expected: f32, abs_eps: f32) -> bool {
+    return approx(t, "expect_approx_f32", actual as f64, expected as f64, abs_eps as f64, false);
+}
+pub fn expect_rel_approx_f64(t: &Case, actual: f64, expected: f64, rel_eps: f64) -> bool {
+    return approx(t, "expect_rel_approx_f64", actual, expected, rel_eps, true);
+}
+pub fn expect_nan_f64(t: &Case, v: f64) -> bool {
+    return check(t, v != v, FailKind.Approx, "expect_nan_f64", "expected NaN");
+}
+pub fn expect_finite_f64(t: &Case, v: f64) -> bool {
+    return check(t, v - v == 0.0, FailKind.Approx, "expect_finite_f64", "expected finite value");
+}
+
+pub fn expect_str_eq(t: &Case, actual: [:]const u8, expected: [:]const u8) -> bool {
+    if str::eq(actual, expected) { return pass(t); }
+    if str::contains(actual, "\n") || str::contains(expected, "\n") {
+        return mismatch(t, FailKind.StringDiff, "expect_str_eq", "", expected, actual, diff::unified(actual, expected), "");
+    }
+    return mismatch(t, FailKind.StringDiff, "expect_str_eq", "", expected, actual, diff::caret(actual, expected), "");
+}
+pub fn expect_str_ne(t: &Case, actual: [:]const u8, unexpected: [:]const u8) -> bool {
+    if !str::eq(actual, unexpected) { return pass(t); }
+    return mismatch(t, FailKind.Ne, "expect_str_ne", "strings are identical", "", actual, "", "");
+}
+pub fn expect_str_contains(t: &Case, haystack: [:]const u8, needle: [:]const u8) -> bool {
+    if str::contains(haystack, needle) { return pass(t); }
+    return mismatch(t, FailKind.StringDiff, "expect_str_contains", "missing substring", needle, haystack, "", "");
+}
+pub fn expect_str_not_contains(t: &Case, haystack: [:]const u8, needle: [:]const u8) -> bool {
+    if let Some(i) = str::find(haystack, needle) {
+        return mismatch(t, FailKind.StringDiff, "expect_str_not_contains", "unexpected substring", "", haystack,
+                        diff::underline(haystack, i, needle.len), "");
+    }
+    return pass(t);
+}
+pub fn expect_str_starts_with(t: &Case, s: [:]const u8, prefix: [:]const u8) -> bool {
+    if str::starts_with(s, prefix) { return pass(t); }
+    return mismatch(t, FailKind.StringDiff, "expect_str_starts_with", "prefix differs", prefix, s,
+                    diff::caret(s[..min(prefix.len, s.len)], prefix), "");
+}
+pub fn expect_str_ends_with(t: &Case, s: [:]const u8, suffix: [:]const u8) -> bool {
+    if str::ends_with(s, suffix) { return pass(t); }
+    return mismatch(t, FailKind.StringDiff, "expect_str_ends_with", "suffix differs", suffix, s,
+                    diff::caret(s[max(0, s.len - suffix.len)..], suffix), "");
+}
+pub fn expect_valid_utf8(t: &Case, s: [:]const u8) -> bool {
+    if str::is_valid_utf8(s) { return pass(t); }
+    var i: i64 = 0;
+    while i < s.len {
+        let c = s[i];
+        let width: i64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 };
+        if !str::is_valid_utf8(s[i..min(s.len, i + width)]) { break; }
+        i += width;
+    }
+    var msg = str("invalid UTF-8 at offset 0x");
+    hex(&msg, i as u64, 4);
+    msg.append(": 0x");
+    hex(&msg, s[i] as u64, 2);
+    return mismatch(t, FailKind.BytesDiff, "expect_valid_utf8", msg, "", "", "", "");
+}
+pub fn expect_bytes_eq(t: &Case, actual: [:]const u8, expected: [:]const u8) -> bool {
+    if str::eq(actual, expected) { return pass(t); }
+    return mismatch(t, FailKind.BytesDiff, "expect_bytes_eq", "", expected, actual, diff::bytes(actual, expected), "");
+}
+
+pub fn expect_len[T](t: &Case, xs: [:]const T, want: i64) -> bool {
+    if xs.len == want { return pass(t); }
+    return mismatch(t, FailKind.SliceDiff, "expect_len", "length differs", str(want), str(xs.len), "", "");
+}
+pub fn expect_empty[T](t: &Case, xs: [:]const T) -> bool {
+    if xs.len == 0 { return pass(t); }
+    return mismatch(t, FailKind.SliceDiff, "expect_empty", "expected empty slice", "0", str(xs.len), "", "");
+}
+pub fn expect_slice_eq[T](t: &Case, actual: [:]const T, expected: [:]const T) -> bool {
+    if actual == expected { return pass(t); }
+    return mismatch(t, FailKind.SliceDiff, "expect_slice_eq", "", "", "", diff::slice(actual, expected), "");
+}
+pub fn expect_all[T, F: fn(&const T) -> bool](t: &Case, xs: [:]const T, pred: F, desc: [:]const u8) -> bool {
+    for i in 0..xs.len {
+        if !pred(&const xs[i]) {
+            return mismatch(t, FailKind.Assert, "expect_all", str("failed at index ", i), desc, str(xs[i]), "", "");
+        }
+    }
+    return pass(t);
+}
+pub fn expect_any[T, F: fn(&const T) -> bool](t: &Case, xs: [:]const T, pred: F, desc: [:]const u8) -> bool {
+    for i in 0..xs.len { if pred(&const xs[i]) { return pass(t); } }
+    return mismatch(t, FailKind.Assert, "expect_any", "no match", desc, "", "", "");
+}
+
+pub fn expect_some[T](t: &Case, opt: T?) -> bool {
+    if let Some(_) = opt { return pass(t); }
+    return check(t, false, FailKind.Optional, "expect_some", "expected Some, got null");
+}
+pub fn expect_none[T](t: &Case, opt: T?) -> bool {
+    if let Some(v) = opt { return mismatch(t, FailKind.Optional, "expect_none", "", "null", str("Some(", v, ")"), "", ""); }
+    return pass(t);
+}
+pub fn expect_some_eq[T](t: &Case, opt: T?, expected: T) -> bool {
+    if let Some(v) = opt {
+        if v == expected { return pass(t); }
+        return mismatch(t, FailKind.Optional, "expect_some_eq", "", str(expected), str(v), "", "");
+    }
+    return mismatch(t, FailKind.Optional, "expect_some_eq", "expected Some", str(expected), "null", "", "");
+}
+pub fn require_some[T](t: &Case, opt: T?) -> T ! TestFail {
+    if let Some(v) = opt { pass(t); return Ok(v); }
+    check(t, false, FailKind.Optional, "require_some", "expected Some, got null");
+    return Err(TestFail.Failed);
+}
+pub fn expect_ok[T, E](t: &Case, res: T ! E) -> bool {
+    if let Err(e) = res { return mismatch(t, FailKind.Result, "expect_ok", "", "Ok", str("Err(", e, ")"), "", ""); }
+    return pass(t);
+}
+pub fn expect_err[T, E](t: &Case, res: T ! E) -> bool {
+    if let Err(_) = res { return pass(t); }
+    return check(t, false, FailKind.Result, "expect_err", "expected Err, got Ok");
+}
+pub fn expect_ok_eq[T, E](t: &Case, res: T ! E, expected: T) -> bool {
+    match res {
+        Ok(v) => {
+            if v == expected { return pass(t); }
+            mismatch(t, FailKind.Result, "expect_ok_eq", "", str(expected), str(v), "", "")
+        },
+        Err(e) => mismatch(t, FailKind.Result, "expect_ok_eq", "expected Ok", str(expected), str("Err(", e, ")"), "", ""),
+    }
+}
+pub fn expect_err_eq[T, E](t: &Case, res: T ! E, expected: E) -> bool {
+    if let Err(e) = res {
+        if e == expected { return pass(t); }
+        return mismatch(t, FailKind.Result, "expect_err_eq", "", str(expected), str(e), "", "");
+    }
+    return mismatch(t, FailKind.Result, "expect_err_eq", "expected Err", str(expected), "Ok", "", "");
+}
+pub fn require_ok[T, E](t: &Case, res: T ! E) -> T ! TestFail {
+    match res {
+        Ok(v) => { pass(t); Ok(v) },
+        Err(e) => {
+            mismatch(t, FailKind.Result, "require_ok", "", "Ok", str("Err(", e, ")"), "", "");
+            Err(TestFail.Failed)
+        },
+    }
+}
+pub fn require_err[T, E](t: &Case, res: T ! E) -> E ! TestFail {
+    if let Err(e) = res { pass(t); return Ok(e); }
+    check(t, false, FailKind.Result, "require_err", "expected Err, got Ok");
+    return Err(TestFail.Failed);
+}
+pub fn expect_valid_handle[T](t: &Case, pool: &const Pool[T], h: T@) -> bool {
+    return check(t, pool.valid(h), FailKind.Handle, "expect_valid_handle", "stale or mismatched pool handle");
+}
+pub fn expect_stale_handle[T](t: &Case, pool: &const Pool[T], h: T@) -> bool {
+    return check(t, !pool.valid(h), FailKind.Handle, "expect_stale_handle", "handle is still valid");
+}
+
+// Hard assertions share the soft check and propagate its recorded failure.
+pub fn require(t: &Case, cond: bool, msg: [:]const u8) -> () ! TestFail {
+    return hard(t, expect(t, cond, msg));
+}
+pub fn require_true(t: &Case, cond: bool) -> () ! TestFail {
+    return hard(t, expect_true(t, cond));
+}
+pub fn require_false(t: &Case, cond: bool) -> () ! TestFail {
+    return hard(t, expect_false(t, cond));
+}
+pub fn fail_now(t: &Case, msg: [:]const u8) -> () ! TestFail {
+    return hard(t, fail(t, msg));
+}
+pub fn require_eq[T](t: &Case, actual: T, expected: T) -> () ! TestFail {
+    return hard(t, expect_eq(t, actual, expected));
+}
+pub fn require_eq_msg[T](t: &Case, actual: T, expected: T, msg: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_eq_msg(t, actual, expected, msg));
+}
+pub fn require_eq_ref[T](t: &Case, actual: &const T, expected: &const T) -> () ! TestFail {
+    return hard(t, expect_eq_ref(t, actual, expected));
+}
+pub fn require_ne[T](t: &Case, actual: T, unexpected: T) -> () ! TestFail {
+    return hard(t, expect_ne(t, actual, unexpected));
+}
+pub fn require_lt[T](t: &Case, a: T, b: T) -> () ! TestFail {
+    return hard(t, expect_lt(t, a, b));
+}
+pub fn require_le[T](t: &Case, a: T, b: T) -> () ! TestFail {
+    return hard(t, expect_le(t, a, b));
+}
+pub fn require_gt[T](t: &Case, a: T, b: T) -> () ! TestFail {
+    return hard(t, expect_gt(t, a, b));
+}
+pub fn require_ge[T](t: &Case, a: T, b: T) -> () ! TestFail {
+    return hard(t, expect_ge(t, a, b));
+}
+pub fn require_in_range[T](t: &Case, v: T, lo: T, hi: T) -> () ! TestFail {
+    return hard(t, expect_in_range(t, v, lo, hi));
+}
+pub fn require_approx_f64(t: &Case, actual: f64, expected: f64, abs_eps: f64) -> () ! TestFail {
+    return hard(t, expect_approx_f64(t, actual, expected, abs_eps));
+}
+pub fn require_approx_f32(t: &Case, actual: f32, expected: f32, abs_eps: f32) -> () ! TestFail {
+    return hard(t, expect_approx_f32(t, actual, expected, abs_eps));
+}
+pub fn require_rel_approx_f64(t: &Case, actual: f64, expected: f64, rel_eps: f64) -> () ! TestFail {
+    return hard(t, expect_rel_approx_f64(t, actual, expected, rel_eps));
+}
+pub fn require_nan_f64(t: &Case, v: f64) -> () ! TestFail {
+    return hard(t, expect_nan_f64(t, v));
+}
+pub fn require_finite_f64(t: &Case, v: f64) -> () ! TestFail {
+    return hard(t, expect_finite_f64(t, v));
+}
+pub fn require_str_eq(t: &Case, actual: [:]const u8, expected: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_str_eq(t, actual, expected));
+}
+pub fn require_str_ne(t: &Case, actual: [:]const u8, unexpected: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_str_ne(t, actual, unexpected));
+}
+pub fn require_str_contains(t: &Case, haystack: [:]const u8, needle: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_str_contains(t, haystack, needle));
+}
+pub fn require_str_not_contains(t: &Case, haystack: [:]const u8, needle: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_str_not_contains(t, haystack, needle));
+}
+pub fn require_str_starts_with(t: &Case, s: [:]const u8, prefix: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_str_starts_with(t, s, prefix));
+}
+pub fn require_str_ends_with(t: &Case, s: [:]const u8, suffix: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_str_ends_with(t, s, suffix));
+}
+pub fn require_valid_utf8(t: &Case, s: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_valid_utf8(t, s));
+}
+pub fn require_bytes_eq(t: &Case, actual: [:]const u8, expected: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_bytes_eq(t, actual, expected));
+}
+pub fn require_len[T](t: &Case, xs: [:]const T, want: i64) -> () ! TestFail {
+    return hard(t, expect_len(t, xs, want));
+}
+pub fn require_empty[T](t: &Case, xs: [:]const T) -> () ! TestFail {
+    return hard(t, expect_empty(t, xs));
+}
+pub fn require_slice_eq[T](t: &Case, actual: [:]const T, expected: [:]const T) -> () ! TestFail {
+    return hard(t, expect_slice_eq(t, actual, expected));
+}
+pub fn require_all[T, F: fn(&const T) -> bool](t: &Case, xs: [:]const T, pred: F, desc: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_all(t, xs, pred, desc));
+}
+pub fn require_any[T, F: fn(&const T) -> bool](t: &Case, xs: [:]const T, pred: F, desc: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_any(t, xs, pred, desc));
+}
+pub fn require_none[T](t: &Case, opt: T?) -> () ! TestFail {
+    return hard(t, expect_none(t, opt));
+}
+pub fn require_some_eq[T](t: &Case, opt: T?, expected: T) -> () ! TestFail {
+    return hard(t, expect_some_eq(t, opt, expected));
+}
+pub fn require_ok_eq[T, E](t: &Case, res: T ! E, expected: T) -> () ! TestFail {
+    return hard(t, expect_ok_eq(t, res, expected));
+}
+pub fn require_err_eq[T, E](t: &Case, res: T ! E, expected: E) -> () ! TestFail {
+    return hard(t, expect_err_eq(t, res, expected));
+}
+pub fn require_valid_handle[T](t: &Case, pool: &const Pool[T], h: T@) -> () ! TestFail {
+    return hard(t, expect_valid_handle(t, pool, h));
+}
+pub fn require_stale_handle[T](t: &Case, pool: &const Pool[T], h: T@) -> () ! TestFail {
+    return hard(t, expect_stale_handle(t, pool, h));
+}

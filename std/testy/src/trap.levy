@@ -1,0 +1,71 @@
+import std::str;
+import src::arena::{Case, TestFail, FailKind, pass, mismatch, hard, feature};
+
+pub enum ContractBlame {
+    Any, Requires, Ensures, EnsuresErr, Refinement, Invariant, Decreases,
+    Assert, Bounds, Overflow, Unwrap, PoolStale,
+}
+
+fn name(kind: ContractBlame) -> [:]const u8 {
+    match kind {
+        ContractBlame.Any => "any",
+        ContractBlame.Requires => "requires",
+        ContractBlame.Ensures => "ensures",
+        ContractBlame.EnsuresErr => "ensures_err",
+        ContractBlame.Refinement => "refinement",
+        ContractBlame.Invariant => "invariant",
+        ContractBlame.Decreases => "decreases",
+        ContractBlame.Assert => "assert",
+        ContractBlame.Bounds => "bounds",
+        ContractBlame.Overflow => "overflow",
+        ContractBlame.Unwrap => "unwrap",
+        ContractBlame.PoolStale => "pool_stale",
+    }
+}
+
+fn matches(msg: [:]const u8, kind: ContractBlame) -> bool {
+    match kind {
+        ContractBlame.Any => true,
+        ContractBlame.Bounds => str::ends_with(msg, ": out-of-bounds access"),
+        ContractBlame.Overflow => str::ends_with(msg, ": signed integer overflow"),
+        ContractBlame.Unwrap => str::contains(msg, ": unwrap failed:"),
+        ContractBlame.PoolStale => str::ends_with(msg, ": stale or mismatched pool handle"),
+        _ => str::starts_with(msg, "levy: contract violation") && str::contains(msg, str("\n  check: ", name(kind), "\n")),
+    }
+}
+
+pub fn expect_trap_containing(t: &Case, handle: Thread, blame: ContractBlame, expected_substr: [:]const u8) -> bool {
+    var msg: [+]u8 = [];
+    let ok = handle.wait_msg(&msg);
+    feature(t, "TRAP", str("blame: ", name(blame)));
+    if !ok && matches(msg, blame) && str::contains(msg, expected_substr) { return pass(t); }
+    let kind = if blame == ContractBlame.Any { FailKind.Trap } else { FailKind.Contract };
+    let what = if ok { "worker exited cleanly" } else { "unexpected abort" };
+    return mismatch(t, kind, "expect_trap", what, str(name(blame), " ", expected_substr), msg, "", "");
+}
+pub fn expect_abort(t: &Case, handle: Thread, expected_substr: [:]const u8) -> bool {
+    return expect_trap_containing(t, handle, ContractBlame.Any, expected_substr);
+}
+pub fn expect_no_abort(t: &Case, handle: Thread) -> bool {
+    var msg: [+]u8 = [];
+    feature(t, "TRAP", "");
+    if handle.wait_msg(&msg) { return pass(t); }
+    return mismatch(t, FailKind.Trap, "expect_no_abort", "unexpected abort", "clean exit", msg, "", "");
+}
+pub fn expect_trap(t: &Case, handle: Thread, blame: ContractBlame) -> bool {
+    return expect_trap_containing(t, handle, blame, "");
+}
+
+// Hard assertions share the soft check and propagate its recorded failure.
+pub fn require_trap_containing(t: &Case, handle: Thread, blame: ContractBlame, expected_substr: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_trap_containing(t, handle, blame, expected_substr));
+}
+pub fn require_abort(t: &Case, handle: Thread, expected_substr: [:]const u8) -> () ! TestFail {
+    return hard(t, expect_abort(t, handle, expected_substr));
+}
+pub fn require_no_abort(t: &Case, handle: Thread) -> () ! TestFail {
+    return hard(t, expect_no_abort(t, handle));
+}
+pub fn require_trap(t: &Case, handle: Thread, blame: ContractBlame) -> () ! TestFail {
+    return hard(t, expect_trap(t, handle, blame));
+}

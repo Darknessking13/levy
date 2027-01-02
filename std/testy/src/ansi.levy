@@ -1,0 +1,84 @@
+import src::config::{ColorMode};
+
+pub enum Style { Reset, Bold, Dim, Pass, Fail, Skip, Todo, XFail, Suite, Tag,
+                 DiffDel, DiffAdd, DiffCaret, NoteKey }
+
+pub fn sgr(mode: ColorMode, style: Style) -> [:]const u8 {
+    if mode == ColorMode.Never { return ""; }
+    let bright = mode == ColorMode.HighContrast;
+    match style {
+        Style.Reset => "\x1b[0m",
+        Style.Bold => "\x1b[1m",
+        Style.Dim => if bright { "\x1b[37m" } else { "\x1b[90m" },
+        Style.Pass => if bright { "\x1b[1;92m" } else { "\x1b[1;32m" },
+        Style.Fail => if bright { "\x1b[1;91m" } else { "\x1b[1;31m" },
+        Style.Skip | Style.DiffCaret => if bright { "\x1b[1;93m" } else { "\x1b[1;33m" },
+        Style.Todo => if bright { "\x1b[1;96m" } else { "\x1b[1;36m" },
+        Style.XFail => if bright { "\x1b[1;95m" } else { "\x1b[1;35m" },
+        Style.Suite => if bright { "\x1b[1;97m" } else { "\x1b[1;37m" },
+        Style.Tag => if bright { "\x1b[94m" } else { "\x1b[34m" },
+        Style.DiffDel => if bright { "\x1b[91m" } else { "\x1b[31m" },
+        Style.DiffAdd => if bright { "\x1b[92m" } else { "\x1b[32m" },
+        Style.NoteKey => if bright { "\x1b[96m" } else { "\x1b[36m" },
+    }
+}
+
+pub fn write_styled(out: &[+]u8, mode: ColorMode, style: Style, text: [:]const u8) {
+    out.append(sgr(mode, style));
+    out.append(text);
+    out.append(sgr(mode, Style.Reset));
+}
+
+fn skip_sgr(s: [:]const u8, start: i64) -> i64 {
+    if start + 2 >= s.len || s[start] != 27 || s[start + 1] != '[' { return start; }
+    var i = start + 2;
+    while i < s.len && ((s[i] >= '0' && s[i] <= '9') || s[i] == ';') { i += 1; }
+    if i < s.len && s[i] == 'm' { return i + 1; }
+    return start;
+}
+
+pub fn visible_len(s: [:]const u8) -> i64 {
+    var i: i64 = 0;
+    var width: i64 = 0;
+    while i < s.len {
+        let end = skip_sgr(s, i);
+        if end == i { width += 1; i += 1; } else { i = end; }
+    }
+    return width;
+}
+
+pub fn strip_ansi(s: [:]const u8) -> [+]u8 {
+    var out: [+]u8 = [];
+    var i: i64 = 0;
+    while i < s.len {
+        let end = skip_sgr(s, i);
+        if end == i { out.push(s[i]); i += 1; } else { i = end; }
+    }
+    return out;
+}
+
+pub fn fill_n(out: &[+]u8, fill: u8, count: i64) {
+    for _ in 0..count { out.push(fill); }
+}
+
+pub fn pad_right(out: &[+]u8, s: [:]const u8, width: i64, fill: u8) {
+    out.append(s);
+    fill_n(out, fill, width - visible_len(s));
+}
+
+// Clip at a visible column, preserving complete escape sequences and resetting
+// any style that would otherwise bleed into the border.
+pub fn fit(out: &[+]u8, s: [:]const u8, width: i64) {
+    if width <= 0 { return; }
+    if visible_len(s) <= width { pad_right(out, s, width, ' '); return; }
+    let dots = min(width, 3);
+    var i: i64 = 0;
+    var used: i64 = 0;
+    while used < width - dots {
+        let end = skip_sgr(s, i);
+        if end == i { used += 1; i += 1; } else { i = end; }
+    }
+    out.append(s[..i]);
+    fill_n(out, '.', dots);
+    if i > used { out.append("\x1b[0m"); }
+}
