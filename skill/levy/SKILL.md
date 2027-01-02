@@ -25,7 +25,7 @@ the task calls for compiler, runtime or C work.
 | --- | --- |
 | Projects, imports, profiles, CLI and compiler errors | [Build and diagnose](references/projects.md) |
 | Types, control flow, slices, copying, generics, error handling | [Language patterns](references/language.md) |
-| Text, parsing, I/O, array algorithms, actual `std::` APIs | [Standard library](references/stdlib.md) |
+| All five `std::` projects, full APIs, Testy suites/traps/properties/snapshots | [Standard library](references/stdlib.md) |
 | Contracts, refinements, pools, recursion, workers, C calls | [Advanced features](references/advanced.md) |
 | Build a library and exercise its public API | [Example manifest](examples/scores/levy.toml), [source](examples/scores/src/lib.levy), [test](examples/scores/tests/count.levy) |
 
@@ -71,9 +71,25 @@ An empty slice takes the same `null` path as a slice with no positive values.
   default. Match errors that need reporting. Postfix `!` aborts on failure.
 - Use the shipped modules `std::io`, `std::str`, `std::arr`, `std::thread`
   and `std::testy`. Check the public functions before proposing a new API.
-  In a compiler checkout, consult `std/<name>/src/lib.levy`, `tests/run/`,
+  [Standard library](references/stdlib.md) documents every project's
+  signatures, error behavior, and the full Testy configuration, assertions,
+  tables, traps, properties, snapshots, workers and reports. In a compiler
+  checkout, consult `std/<name>/src/lib.levy`, `std/<name>/tests/`,
   `docs/PROJECTS.md` and `spec/LEVY_SPEC.md`. Verify unfamiliar syntax with
   the compiler; the spec includes illustrative and future features.
+
+## Standard library at a glance
+
+| Import | Core APIs |
+| --- | --- |
+| `std::arr` | `swap`, `find`, `filter`, `map`, `fold`, `sort` over slices and callbacks |
+| `std::io` | `print`, `println`, `eprintln`, `read_file`, `write_file`, `append_file`, `read_line`, `IoErr` |
+| `std::str` | `len`, `eq`, `trim`, `starts_with`, `ends_with`, `find`, `contains`, `split`, `words`, `is_valid_utf8`, `parse_i64`, `parse_f64`, `ParseErr` |
+| `std::thread` | `hardware_threads`, `sleep_ms` |
+| `std::testy` | `run`/`run_and_exit`, `suite`, `test`/`test_try`, assertions (`expect_*`/`require_*`), `table`, `matrix`, `with_fixture`, `repeat`, trap blame checks, RNG properties and shrinking, snapshots, worker outcomes, Tree/Compact/Verbose/Quiet/TAP/NDJSON/JUnit reports |
+
+Read [references/stdlib.md](references/stdlib.md) for exact signatures,
+behavior, examples and the complete `std::testy` API surface.
 
 ## Verify before handing back code
 

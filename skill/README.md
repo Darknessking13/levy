@@ -2,7 +2,11 @@
 
 [levy/SKILL.md](levy/SKILL.md) teaches a coding agent how to write and check
 Levy v1. It includes a quick start, focused references and a runnable library
-with tests for valid, empty, malformed and overflowing input.
+with tests for valid, empty, malformed and overflowing input. The
+[standard-library reference](levy/references/stdlib.md) documents all five
+shipped projects (`std::arr`, `std::io`, `std::str`, `std::thread` and
+`std::testy`), including every public Testy API for suites, assertions,
+tables, matrices, traps, properties, snapshots, worker outcomes and reports.
 
 In OpenCode in this checkout, mention `@levy` in a prompt. For example:
 
